@@ -1,18 +1,21 @@
 <script lang="ts">
-  import { ChevronDown, ChevronUp, Minimize2, Search, TriangleAlert, X } from "lucide-svelte";
+  import { Bell, ChevronDown, ChevronUp, FolderUp, Minimize2, RefreshCw, Search, TriangleAlert, X } from "lucide-svelte";
   import type { Connection } from "$lib/types";
   import { appState } from "$lib/stores/appState.svelte";
+  import { requestFilesHost } from "$lib/stores/filesHost.svelte";
   import { HOST_SHORTCUTS, TERMINAL_SHORTCUTS } from "$lib/shortcuts";
   import {
     cancelConnect,
     closeTerminalSearch,
     disconnectTab,
+    dismissTriggerAlert,
     getTerminalState,
     retryConnect,
     unsplitTab,
     type TerminalTab,
   } from "$lib/stores/terminal.svelte";
   import { cssPercent, type Rect } from "$lib/utils/split-layout";
+  import { isBastionOrKerberos } from "$lib/utils/terminal-safety";
   import { focusOnMount, hostLine, statusDot } from "$lib/utils/terminal-status";
 
   interface Props {
@@ -32,6 +35,40 @@
   const CONNECT_CLI = HOST_SHORTCUTS.find((s) => s.id === "host-connect")?.cli ?? "bssh connect <host>";
 
   let searchQuery = $state("");
+  let dragOverFiles = $state(false);
+  let droppedFileNames = $state<string[]>([]);
+  let dropRemoteDir = $state("~");
+
+  const isBroadcasting = $derived(
+    terminalState.broadcastMode !== "off" && terminalState.broadcastTargetIds.includes(tab.id),
+  );
+  const usesBastionOrKrb = $derived(isBastionOrKerberos(tab.conn));
+
+  function handleDragOver(e: DragEvent) {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragOverFiles = true;
+  }
+
+  function handleDragLeave() {
+    dragOverFiles = false;
+  }
+
+  function handleDrop(e: DragEvent) {
+    if (!e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    dragOverFiles = false;
+    droppedFileNames = Array.from(e.dataTransfer.files).map((f) => f.name);
+    dropRemoteDir = tab.remoteCwd ?? "~";
+  }
+
+  function openFilesForHost() {
+    if (tab.conn) {
+      requestFilesHost(tab.conn.id);
+      appState.activeTab = "sftp";
+    }
+    droppedFileNames = [];
+  }
 
   // Ticks once a second while connecting, for the elapsed time.
   let now = $state(Date.now());
@@ -88,15 +125,20 @@
 <div
   class="absolute box-border overflow-hidden {rect ? 'split-pane p-1' : 'inset-0 p-2'}"
   class:split-pane-focused={!!rect && active}
+  class:split-pane-broadcast={isBroadcasting}
   class:hidden={!rect && !active}
   style:left={rect ? cssPercent(rect.x) : undefined}
   style:top={rect ? cssPercent(rect.y) : undefined}
   style:width={rect ? cssPercent(rect.w) : undefined}
   style:height={rect ? cssPercent(rect.h) : undefined}
   role="tabpanel"
+  tabindex="-1"
   aria-label={tab.remoteTitle ?? tab.name}
   onfocusin={activate}
   onpointerdowncapture={activate}
+  ondragover={handleDragOver}
+  ondragleave={handleDragLeave}
+  ondrop={handleDrop}
 >
   {#if tab.showSearch}
     <div class="popover absolute right-4 top-2 z-10 flex items-center gap-0.5 focus-within:border-border-focus focus-within:ring-2 focus-within:ring-accent/30">
@@ -151,6 +193,22 @@
         <span class="status-dot status-dot-sm {statusDot(tab.status)}" aria-hidden="true"></span>
         <span class="sr-only">{tab.status}</span>
         <span class="min-w-0 flex-1 truncate font-medium">{tab.remoteTitle?.trim() || tab.name}</span>
+        {#if tab.remoteCwd}
+          <span class="hidden max-w-44 truncate font-mono text-[11px] text-muted sm:inline" title={tab.remoteCwd}>
+            {tab.remoteCwd}
+          </span>
+        {/if}
+        {#if tab.triggerAlert}
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded bg-warning/15 px-1.5 py-0.5 text-[11px] font-medium text-warning"
+            title="Dismiss output trigger alert"
+            onclick={() => dismissTriggerAlert(tab.id)}
+          >
+            <Bell size={11} aria-hidden="true" />
+            {tab.triggerAlert}
+          </button>
+        {/if}
         <button
           type="button"
           class="btn-icon btn-icon-sm size-6"
@@ -175,6 +233,62 @@
         <button type="button" class="btn btn-ghost btn-sm" onclick={() => cancelConnect(tab.id)}>
           Cancel
           <kbd class="kbd">{CANCEL_KEY}</kbd>
+        </button>
+      </div>
+    {/if}
+    {#if tab.status === "exited" && tab.disconnectedUnexpectedly}
+      <div
+        class="mb-2 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-1.5 text-sm text-primary"
+        role="status"
+      >
+        <TriangleAlert size={14} class="shrink-0 text-warning" aria-hidden="true" />
+        <span class="min-w-0 flex-1">
+          Session disconnected from {target}.{usesBastionOrKrb
+            ? " Kerberos ticket and bastion route will be checked before reconnecting."
+            : ""}
+        </span>
+        <button type="button" class="btn btn-primary btn-sm" onclick={() => retryConnect(tab.id)}>
+          <RefreshCw size={12} aria-hidden="true" />
+          Reconnect
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm" onclick={() => disconnectTab(tab.id)}>
+          Close tab
+        </button>
+      </div>
+    {/if}
+    {#if dragOverFiles}
+      <div
+        class="pointer-events-none mb-2 flex shrink-0 items-center gap-2 rounded-md border border-dashed border-accent bg-accent/10 px-3 py-2 text-xs text-primary"
+      >
+        <FolderUp size={14} class="shrink-0 text-accent" aria-hidden="true" />
+        <span>Drop files to transfer to {tab.name} ({tab.remoteCwd ?? "~"})</span>
+      </div>
+    {/if}
+    {#if droppedFileNames.length > 0}
+      <div
+        class="mb-2 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-border bg-surface px-3 py-1.5 text-xs text-primary"
+        role="region"
+        aria-label="Confirm file transfer"
+      >
+        <FolderUp size={14} class="shrink-0 text-accent" aria-hidden="true" />
+        <span class="min-w-0 flex-1">
+          Transfer {droppedFileNames.length === 1 ? droppedFileNames[0] : `${droppedFileNames.length} files`} to
+          <code class="font-mono">{tab.name}:{dropRemoteDir}</code>
+          {#if tab.conn?.bastion}
+            <span class="text-muted"> · via bastion ({tab.conn.bastion})</span>
+          {/if}
+        </span>
+        <input
+          type="text"
+          aria-label="Remote target directory"
+          class="h-6 w-36 rounded border border-border bg-surface-raised px-1.5 font-mono text-xs text-primary"
+          bind:value={dropRemoteDir}
+        />
+        <button type="button" class="btn btn-primary btn-sm" onclick={openFilesForHost} disabled={!tab.conn}>
+          Open Files
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm" onclick={() => (droppedFileNames = [])}>
+          Dismiss
         </button>
       </div>
     {/if}
@@ -223,5 +337,9 @@
   }
   .split-pane-focused {
     outline-color: color-mix(in srgb, var(--color-accent) 60%, transparent);
+  }
+  .split-pane-broadcast {
+    outline: 2px solid var(--color-warning);
+    outline-offset: -2px;
   }
 </style>

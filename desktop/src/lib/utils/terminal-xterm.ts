@@ -36,10 +36,15 @@ function writePty(sessionId: string, data: string): void {
   });
 }
 
-/** Wire xterm keyboard output to the backend PTY session. */
-export function attachXtermIo(sessionId: string, term: Terminal): void {
-  term.onData((data) => writePty(sessionId, data));
-  term.onBinary((data) => writePty(sessionId, data));
+/** Wire xterm keyboard output to the backend PTY session (or a custom router such as broadcast). */
+export function attachXtermIo(
+  sessionId: string,
+  term: Terminal,
+  onInput?: (data: string) => void,
+): void {
+  const send = onInput ?? ((data: string) => writePty(sessionId, data));
+  term.onData((data) => send(data));
+  term.onBinary((data) => send(data));
 }
 
 /** Tell the backend PTY the terminal's current size. */
@@ -510,6 +515,7 @@ export interface XtermSessionOptions {
   signals?: TerminalSignalHandlers;
   onZoom?: (delta: 1 | -1) => void;
   getConnectionName?: () => string;
+  onInput?: (data: string) => void;
 }
 
 export interface XtermSessionHandle {
@@ -612,12 +618,14 @@ export function createXtermSession(
       onTitle: (title) => options.signals?.onTitle(title),
       onBell: () => options.signals?.onBell(),
       onProgress: (state, value) => options.signals?.onProgress(state, value),
+      onCwd: (cwd) => options.signals?.onCwd?.(cwd),
+      onCommandDone: (exitCode) => options.signals?.onCommandDone?.(exitCode),
     });
   }
 
   attachXtermKeyHandler(term, options?.onOpenSearch, options?.onShortcut);
   attachXtermPtyResize(sessionId, term);
-  attachXtermIo(sessionId, term);
+  attachXtermIo(sessionId, term, options?.onInput);
 
   let fitRaf: number | null = null;
   const scheduleFit = () => {

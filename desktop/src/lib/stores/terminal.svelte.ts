@@ -36,6 +36,10 @@ import {
   type ConnectFailure,
 } from "$lib/utils/connect-failure";
 import {
+  looksLikeInteractiveAuthPrompt,
+  matchOutputTriggers,
+} from "$lib/utils/terminal-safety";
+import {
   createRuntime,
   disposeRuntime,
   flushRuntime,
@@ -64,6 +68,12 @@ import {
 } from "$lib/stores/tab-groups.svelte";
 
 export type TerminalTabStatus = "connecting" | "connected" | "exited" | "error";
+export type BroadcastMode = "off" | "splits" | "group";
+
+let broadcastMode = $state<BroadcastMode>("off");
+/** Per-tab cooldown for passive output trigger notifications (ms since epoch). */
+const lastTriggerNotifyAt = new Map<string, number>();
+const TRIGGER_NOTIFY_COOLDOWN_MS = 10_000;
 
 export interface PendingChangePrompt {
   tabId: string;
@@ -102,6 +112,10 @@ export interface TerminalTab {
   readonly searchAddon: SearchAddon | undefined;
   ensureSearchAddon(): Promise<SearchAddon | undefined>;
   remoteTitle: string | null;
+  remoteCwd: string | null;
+  lastExitCode: number | null;
+  triggerAlert: string | null;
+  disconnectedUnexpectedly: boolean;
   bell: boolean;
   progress: { state: ProgressState; value: number } | null;
 }
@@ -117,6 +131,10 @@ class TabState implements TerminalTab {
   connectStartedAt = $state(Date.now());
   failure = $state.raw<ConnectFailure | null>(null);
   remoteTitle = $state<string | null>(null);
+  remoteCwd = $state<string | null>(null);
+  lastExitCode = $state<number | null>(null);
+  triggerAlert = $state<string | null>(null);
+  disconnectedUnexpectedly = $state(false);
   bell = $state(false);
   progress = $state<{ state: ProgressState; value: number } | null>(null);
   groupId = $state<string | null>(null);
@@ -293,8 +311,35 @@ function deliverPtyOutput(sessionId: string, data: string, bytes: number) {
   // past connecting; its text also explains a failure.
   const tab = findTab(sessionId);
   if (tab?.status === "connecting") tab.status = "connected";
+  const stripped = stripTerminalControls(data);
   if (tab && Date.now() - tab.connectStartedAt < CONNECT_WINDOW_MS) {
-    rt.recentOutput = (rt.recentOutput + stripTerminalControls(data)).slice(-4000);
+    rt.recentOutput = (rt.recentOutput + stripped).slice(-4000);
+  }
+
+  // Bastion/Kerberos guardrail: if any pane receiving broadcast input displays
+  // an interactive password/OTP/bastion prompt, pause broadcast immediately.
+  if (
+    broadcastMode !== "off" &&
+    tab &&
+    getBroadcastTargetIds().includes(sessionId) &&
+    looksLikeInteractiveAuthPrompt(stripped)
+  ) {
+    stopBroadcast(`Broadcast paused: auth or bastion prompt detected on ${tab.name}`);
+  }
+
+  // Passive output triggers on background tabs (rate-limited).
+  if (tab && !(terminalsVisible && shownIds.includes(sessionId))) {
+    const match = matchOutputTriggers(stripped);
+    if (match) {
+      tab.triggerAlert = match.label;
+      const nowMs = Date.now();
+      const prevMs = lastTriggerNotifyAt.get(sessionId) ?? 0;
+      if (nowMs - prevMs >= TRIGGER_NOTIFY_COOLDOWN_MS) {
+        lastTriggerNotifyAt.set(sessionId, nowMs);
+        notify(`${tab.name}: ${match.label}`, match.severity === "error" ? "error" : "info");
+        void requestAttentionIfUnfocused();
+      }
+    }
   }
 
   if (rt.session && terminalsVisible && shownIds.includes(sessionId)) {
@@ -377,10 +422,28 @@ async function openTerminalInstance(
     onZoom: (delta) => {
       updateTerminalFontSize(getTerminalFontSize() + delta);
     },
+    onInput: (data) => {
+      routeTerminalInput(tabId, data);
+    },
     signals: {
       onTitle: (title) => {
         if (tab) {
           tab.remoteTitle = title ? title.trim() : null;
+        }
+      },
+      onCwd: (cwd) => {
+        if (tab) {
+          tab.remoteCwd = cwd;
+        }
+      },
+      onCommandDone: (exitCode) => {
+        if (!tab) return;
+        tab.lastExitCode = exitCode;
+        const isTabActive = shownIds.includes(tabId) && terminalsVisible;
+        if (!isTabActive) {
+          const codeText = exitCode === null ? "" : ` (exit ${exitCode})`;
+          notify(`Command finished on ${tab.name}${codeText}`, exitCode && exitCode !== 0 ? "error" : "info");
+          void requestAttentionIfUnfocused();
         }
       },
       onBell: () => {
@@ -609,6 +672,9 @@ export async function initTerminalListeners(onHistoryChanged?: HistoryCallback) 
 
             const tab = findTab(sessionId);
             const rt = runtimes.get(sessionId);
+            if (broadcastMode !== "off" && tab && getBroadcastTargetIds().includes(sessionId)) {
+              stopBroadcast(`Broadcast paused: ${tab.name} disconnected`);
+            }
             if (
               tab &&
               exitCode === SSH_ERROR_EXIT &&
@@ -623,9 +689,11 @@ export async function initTerminalListeners(onHistoryChanged?: HistoryCallback) 
               void syncActiveSessionCount();
               return;
             }
+            const unexpectedDrop = Boolean(tab?.conn && exitCode !== undefined && exitCode !== 0);
             if (tab) {
               tab.status = "exited";
               tab.progress = null;
+              tab.disconnectedUnexpectedly = unexpectedDrop;
               if (tab.id === activeTabId) {
                 void setWindowProgress(0, 0);
               }
@@ -634,6 +702,12 @@ export async function initTerminalListeners(onHistoryChanged?: HistoryCallback) 
               // Flush pending output first so the disconnect notice lands after it.
               flushRuntime(rt);
               xtermMod?.safeWrite(rt.term, "\n\x1b[1;33mSession disconnected.\x1b[0m\r\n");
+            }
+
+            if (unexpectedDrop) {
+              // Keep the pane open with a Bastion/Kerberos-safe Reconnect bar.
+              void syncActiveSessionCount();
+              return;
             }
 
             setTimeout(() => {
@@ -897,15 +971,75 @@ export async function connectSSH(conn: Connection, options: ConnectOptions = {})
   await startSession(newTab, conn);
 }
 
-/** Try the same host again in the same tab, after a failed connect. */
+/** Return connected tab IDs that currently receive broadcast input. */
+export function getBroadcastTargetIds(): string[] {
+  if (broadcastMode === "off" || !activeTabId) return [];
+  let candidateIds: string[] = [];
+  if (broadcastMode === "splits") {
+    const activeSplit = splitOf(activeTabId);
+    candidateIds = activeSplit ? paneIds(activeSplit) : [];
+  } else if (broadcastMode === "group") {
+    const active = findTab(activeTabId);
+    if (active?.groupId) {
+      candidateIds = tabs.filter((t) => t.groupId === active.groupId).map((t) => t.id);
+    }
+  }
+  return candidateIds.filter((id) => findTab(id)?.status === "connected");
+}
+
+export function setBroadcastMode(mode: BroadcastMode): void {
+  if (mode === "off") {
+    broadcastMode = "off";
+    return;
+  }
+  broadcastMode = mode;
+  const targets = getBroadcastTargetIds();
+  if (targets.length < 2) {
+    broadcastMode = "off";
+    notify("Need at least two connected sessions to broadcast input", "info");
+    return;
+  }
+  notify(`Broadcasting input to ${targets.length} connected sessions`, "info");
+}
+
+export function stopBroadcast(reason?: string): void {
+  if (broadcastMode === "off") return;
+  broadcastMode = "off";
+  if (reason) notify(reason, "info");
+}
+
+function routeTerminalInput(sourceSessionId: string, data: string): void {
+  const targets =
+    broadcastMode !== "off" ? getBroadcastTargetIds() : [];
+  const recipients =
+    targets.length >= 2 && targets.includes(sourceSessionId)
+      ? targets
+      : [sourceSessionId];
+  for (const sessionId of recipients) {
+    invoke("write_pty", { sessionId, data }).catch((err) => {
+      console.error("write_pty failed:", err);
+    });
+  }
+}
+
+/** Try the same host again in the same tab, after a failed connect or unexpected drop.
+ *  Always runs the non-interactive Kerberos ticket check first so expired tickets
+ *  prompt for renewal instead of looping against a bastion or KDC. */
 export async function retryConnect(tabId: string): Promise<void> {
   const tab = findTab(tabId);
-  if (!tab?.conn || tab.status !== "error") return;
+  if (!tab?.conn || (tab.status !== "error" && tab.status !== "exited")) return;
   const allowed = await ensureKerberosForConnection(tab.conn);
   if (!allowed) return;
+  tab.disconnectedUnexpectedly = false;
+  tab.triggerAlert = null;
   runtimes.get(tabId)?.term?.reset();
   await startSession(tab, tab.conn);
   runtimes.get(tabId)?.term?.focus();
+}
+
+export function dismissTriggerAlert(tabId: string): void {
+  const tab = findTab(tabId);
+  if (tab) tab.triggerAlert = null;
 }
 
 /** Abort a connection that is still in progress and close its tab. */
@@ -1350,6 +1484,12 @@ export function getTerminalState() {
     },
     get totalSessionCount() {
       return activeSessionCount;
+    },
+    get broadcastMode(): BroadcastMode {
+      return broadcastMode;
+    },
+    get broadcastTargetIds(): string[] {
+      return getBroadcastTargetIds();
     },
   };
 }

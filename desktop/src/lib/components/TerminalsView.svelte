@@ -12,6 +12,7 @@
     MoreHorizontal,
     OctagonX,
     Plus,
+    Radio,
     Rows2,
     Search,
     Unlink,
@@ -55,12 +56,16 @@
     openTabGroup,
     popOutTab,
     runTerminalShortcut,
+    setBroadcastMode,
     splitTab,
+    stopBroadcast,
     toggleTabGroupCollapsed,
     toggleTerminalSearch,
+    type BroadcastMode,
     type ConnectOptions,
     type TerminalTab,
   } from "$lib/stores/terminal.svelte";
+  import { isBastionOrKerberos, isProductionHost } from "$lib/utils/terminal-safety";
 
   interface Props {
     connections: Connection[];
@@ -153,6 +158,43 @@
   const splitLayout = $derived(terminalState.activeSplit ? layoutBoxes(terminalState.activeSplit) : null);
   const paneRects = $derived(new Map(splitLayout?.panes.map((p) => [p.tabId, p.rect]) ?? []));
   const splitTabIds = $derived(new Set(terminalState.splits.flatMap(paneIds)));
+
+  let pendingBroadcastConfirm = $state<BroadcastMode | null>(null);
+  const canBroadcastSplits = $derived(
+    (splitLayout?.panes.filter((p) => terminalState.tabs.find((t) => t.id === p.tabId)?.status === "connected").length ?? 0) >= 2,
+  );
+  const canBroadcastGroup = $derived.by(() => {
+    const gid = activeTab?.groupId;
+    if (!gid) return false;
+    return terminalState.tabs.filter((t) => t.groupId === gid && t.status === "connected").length >= 2;
+  });
+  const broadcastTargets = $derived(
+    terminalState.broadcastTargetIds
+      .map((id) => terminalState.tabs.find((t) => t.id === id))
+      .filter((t): t is TerminalTab => Boolean(t)),
+  );
+  const broadcastHasBastionOrKrb = $derived(broadcastTargets.some((t) => isBastionOrKerberos(t.conn)));
+
+  function toggleBroadcast() {
+    if (terminalState.broadcastMode !== "off") {
+      pendingBroadcastConfirm = null;
+      stopBroadcast();
+      return;
+    }
+    const mode: BroadcastMode = canBroadcastSplits ? "splits" : canBroadcastGroup ? "group" : "off";
+    if (mode === "off") return;
+    const candidateTabs =
+      mode === "splits"
+        ? (splitLayout?.panes
+            .map((p) => terminalState.tabs.find((t) => t.id === p.tabId))
+            .filter((t): t is TerminalTab => Boolean(t && t.status === "connected")) ?? [])
+        : terminalState.tabs.filter((t) => t.groupId === activeTab?.groupId && t.status === "connected");
+    if (candidateTabs.some((t) => isProductionHost(t.conn))) {
+      pendingBroadcastConfirm = mode;
+      return;
+    }
+    setBroadcastMode(mode);
+  }
 
   // Keep the active tab visible in an overflowing strip.
   $effect(() => {
@@ -536,6 +578,23 @@
           >
             <Rows2 size={14} />
           </button>
+
+          {#if canBroadcastSplits || canBroadcastGroup || terminalState.broadcastMode !== "off"}
+            <button
+              type="button"
+              class="btn-icon {terminalState.broadcastMode !== 'off' ? 'bg-warning/20 text-warning' : ''}"
+              aria-label={terminalState.broadcastMode !== "off" ? "Stop broadcast input" : "Broadcast input to panes"}
+              aria-pressed={terminalState.broadcastMode !== "off"}
+              title={terminalState.broadcastMode !== "off"
+                ? "Broadcast active — click to stop"
+                : canBroadcastSplits
+                  ? "Broadcast input to visible split panes"
+                  : "Broadcast input to connected tabs in this group"}
+              onclick={toggleBroadcast}
+            >
+              <Radio size={14} />
+            </button>
+          {/if}
         {/if}
 
         {#if terminalState.externalSessionCount > 0}
@@ -679,6 +738,47 @@
         {/key}
       {/if}
     </div>
+
+    {#if !homeActive && pendingBroadcastConfirm}
+      <div
+        class="flex shrink-0 flex-wrap items-center gap-2 border-b border-warning/40 bg-warning/10 px-3 py-1.5 text-xs text-primary"
+        role="alert"
+      >
+        <Radio size={14} class="shrink-0 text-warning" aria-hidden="true" />
+        <span class="min-w-0 flex-1">
+          Broadcast target includes a <strong>production</strong> host. Keystrokes will be sent to all connected panes simultaneously (auto-pauses on bastion/auth prompts or disconnects).
+        </span>
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          onclick={() => {
+            const mode = pendingBroadcastConfirm;
+            pendingBroadcastConfirm = null;
+            if (mode) setBroadcastMode(mode);
+          }}
+        >
+          Start broadcast
+        </button>
+        <button type="button" class="btn btn-sm btn-ghost" onclick={() => (pendingBroadcastConfirm = null)}>
+          Cancel
+        </button>
+      </div>
+    {:else if !homeActive && terminalState.broadcastMode !== "off" && broadcastTargets.length >= 2}
+      <div
+        class="flex shrink-0 flex-wrap items-center gap-2 border-b border-warning/40 bg-warning/10 px-3 py-1 text-xs text-primary"
+        role="status"
+      >
+        <Radio size={14} class="shrink-0 text-warning" aria-hidden="true" />
+        <span class="min-w-0 flex-1">
+          <strong>Broadcast active</strong> ({broadcastTargets.length} connected sessions){broadcastHasBastionOrKrb
+            ? " · Bastion/Kerberos guard on (auto-pauses on auth prompts or drops)"
+            : ""}
+        </span>
+        <button type="button" class="btn btn-sm btn-ghost" onclick={() => stopBroadcast()}>
+          Stop
+        </button>
+      </div>
+    {/if}
 
     <!-- Terminal surfaces stay mounted (xterm buffers) and keep their size:
          the home surface is layered above them, never replacing them. -->

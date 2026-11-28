@@ -1,6 +1,7 @@
 import type { Terminal } from "@xterm/xterm";
 import { ProgressAddon } from "@xterm/addon-progress";
 import type { ProgressState } from "$lib/utils/window-signals";
+import { parseOsc133, parseOsc7Cwd } from "$lib/utils/terminal-safety";
 export {
   requestAttentionIfUnfocused,
   setWindowProgress,
@@ -11,10 +12,15 @@ export interface TerminalSignalHandlers {
   onTitle(title: string): void;
   onBell(): void;
   onProgress(state: ProgressState, value: number): void; // value 0-100
+  onCwd?(cwd: string): void;
+  onCommandDone?(exitCode: number | null): void;
 }
 
-/** Loads @xterm/addon-progress and wires term.onTitleChange / term.onBell / progress.onChange.
- *  Returns cleanup disposing all of them. */
+/**
+ * Loads @xterm/addon-progress and wires term.onTitleChange / term.onBell /
+ * progress.onChange, plus passive OSC 7 (remote CWD) and OSC 133 (shell
+ * integration command completion) handlers. Returns cleanup disposing all.
+ */
 export function attachXtermSignals(term: Terminal, handlers: TerminalSignalHandlers): () => void {
   const progressAddon = new ProgressAddon();
   term.loadAddon(progressAddon);
@@ -31,18 +37,25 @@ export function attachXtermSignals(term: Terminal, handlers: TerminalSignalHandl
     handlers.onProgress(event.state, event.value);
   });
 
+  const dOsc7 = term.parser.registerOscHandler(7, (data) => {
+    const cwd = parseOsc7Cwd(data);
+    if (cwd) handlers.onCwd?.(cwd);
+    return true;
+  });
+
+  const dOsc133 = term.parser.registerOscHandler(133, (data) => {
+    const ev = parseOsc133(data);
+    if (ev?.kind === "command-done") {
+      handlers.onCommandDone?.(ev.exitCode);
+    }
+    return true;
+  });
+
   return () => {
-    try {
-      dTitle.dispose();
-    } catch {}
-    try {
-      dBell.dispose();
-    } catch {}
-    try {
-      dProgress.dispose();
-    } catch {}
-    try {
-      progressAddon.dispose();
-    } catch {}
+    for (const d of [dTitle, dBell, dProgress, dOsc7, dOsc133, progressAddon]) {
+      try {
+        d.dispose();
+      } catch {}
+    }
   };
 }
