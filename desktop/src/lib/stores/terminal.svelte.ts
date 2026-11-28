@@ -988,19 +988,20 @@ export interface ConnectOptions {
 /**
  * Connect to a host. Without `newTab`, a tab already open (or connecting) to
  * the same host is brought forward instead of starting a second session.
+ * Returns the active or newly-created tab ID, or null if cancelled/closed.
  */
-export async function connectSSH(conn: Connection, options: ConnectOptions = {}): Promise<void> {
+export async function connectSSH(conn: Connection, options: ConnectOptions = {}): Promise<string | null> {
   if (!options.newTab && !options.split) {
     const open = tabs.find((t) => t.conn?.id === conn.id && (t.status === "connected" || t.status === "connecting"));
     if (open) {
       setActiveTab(open.id);
       requestAnimationFrame(() => focusActiveTerminal());
-      return;
+      return open.id;
     }
   }
 
   const allowed = await ensureKerberosForConnection(conn);
-  if (!allowed) return;
+  if (!allowed) return null;
 
   const tabId = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
   const newTab = new TabState(tabId, conn.name, conn.name, "connecting", conn);
@@ -1014,9 +1015,10 @@ export async function connectSSH(conn: Connection, options: ConnectOptions = {})
     target && options.split ? { split: { targetId: target, side: options.split } } : undefined,
   );
   // Closed before the terminal finished mounting.
-  if (!term) return;
+  if (!term) return null;
 
   await startSession(newTab, conn);
+  return findTab(tabId) ? tabId : null;
 }
 
 /** Return connected tab IDs that currently receive broadcast input. */
@@ -1458,6 +1460,43 @@ export function unsplitTab(tabId: string) {
 
 export function resizeSplit(splitId: string, ratio: number) {
   splits = splits.map((root) => setSplitRatio(root, splitId, ratio));
+}
+
+/**
+ * Apply reconstructed split trees (e.g. when reopening a saved workspace),
+ * detaching participating tabs from any prior splits first so every tab lives
+ * in at most one split tree, then focusing `focusTabId`.
+ */
+export function applyWorkspaceSplits(newSplits: SplitNode[], focusTabId?: string | null) {
+  const claimed = new Set<string>();
+  const validTrees: SplitNode[] = [];
+
+  for (const tree of newSplits) {
+    if (tree.kind !== "split") continue;
+    const ids = paneIds(tree);
+    if (ids.length < 2) continue;
+    if (ids.some((id) => !findTab(id) || claimed.has(id))) continue;
+    for (const id of ids) claimed.add(id);
+    validTrees.push(tree);
+  }
+
+  if (validTrees.length > 0) {
+    for (const id of claimed) {
+      leaveSplit(id);
+    }
+    splits = [...splits, ...validTrees];
+  }
+
+  if (focusTabId && findTab(focusTabId)) {
+    if (activeTabId === focusTabId) {
+      updateShownTerminals();
+    } else {
+      setActiveTab(focusTabId);
+    }
+  } else {
+    updateShownTerminals();
+  }
+  fitActiveTerminal();
 }
 
 // ---- Tab groups --------------------------------------------------------

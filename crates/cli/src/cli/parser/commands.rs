@@ -8,6 +8,7 @@ use super::snippet::SnippetCommands;
 use super::source::SourceCommands;
 use super::teams::TeamsCommands;
 use super::tunnel::TunnelCommands;
+use super::workspace::WorkspaceCommands;
 use crate::cli::parser_ai::AiCommands;
 use clap::Subcommand;
 
@@ -507,6 +508,22 @@ pub enum Commands {
     Env {
         #[command(subcommand)]
         command: EnvCommands,
+    },
+
+    /// Manage saved Desktop Console workspace layouts (list, remove)
+    #[command(
+        display_order = 609,
+        long_about = "Inspect or remove saved Desktop Console workspace layouts.\n\n\
+            Workspaces persist split-pane geometry, tab groups, and pinned host\n\
+            references inside the active environment's database.\n\n\
+            Examples:\n\
+              bssh workspace list\n\
+              bssh workspace list --json\n\
+              bssh workspace remove oncall"
+    )]
+    Workspace {
+        #[command(subcommand)]
+        command: WorkspaceCommands,
     },
 
     /// Generate shell completion script for bash, zsh, fish, or powershell

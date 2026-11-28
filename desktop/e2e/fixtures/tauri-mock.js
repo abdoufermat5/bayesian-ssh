@@ -159,6 +159,31 @@
   let newId = 100;
   const findConn = (idOrName) => conns.find((c) => c.id === idOrName || c.name === idOrName);
 
+  const WORKSPACES_STORAGE_KEY = "__bssh_mock_workspaces__";
+  const loadMockWorkspaces = () => {
+    try {
+      const stored = sessionStorage.getItem(WORKSPACES_STORAGE_KEY);
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    if (Array.isArray(window.__MOCK_WORKSPACES)) {
+      return window.__MOCK_WORKSPACES.map((w) => ({ ...w }));
+    }
+    return [];
+  };
+  const saveMockWorkspaces = (list) => {
+    try {
+      sessionStorage.setItem(WORKSPACES_STORAGE_KEY, JSON.stringify(list));
+    } catch {}
+  };
+  let workspaces = null;
+  const getMockWorkspaces = () => {
+    if (workspaces === null) workspaces = loadMockWorkspaces();
+    return workspaces;
+  };
+
   // ── Upload simulation ──────────────────────────────────────────────────────
   // Mirrors `start_upload` in `crates/gui/src/commands/upload.rs`: progress and
   // completion arrive as Tauri events, not as the invoke's return value.
@@ -652,6 +677,48 @@
       return { plan: mockPrunePlan(a.req), log_bytes_after: 1200, archive_dir, verify_ok: window.__MOCK_AI_VERIFY_OK !== false };
     },
     ai_pick_archive_dir: () => (window.__MOCK_AI_ARCHIVE_DIR === undefined ? "/home/user/archives" : window.__MOCK_AI_ARCHIVE_DIR),
+    list_workspaces: () => getMockWorkspaces(),
+    save_workspace: (a) => {
+      const name = String((a && a.name) || "").trim();
+      if (!name) throw "Workspace name cannot be empty.";
+      const layoutJson = String((a && (a.layoutJson ?? a.layout_json)) || "");
+      if (layoutJson.length > 256 * 1024) throw "Workspace layout exceeds the 256 KiB limit.";
+      let parsed;
+      try {
+        parsed = JSON.parse(layoutJson);
+      } catch (e) {
+        throw `Invalid workspace layout JSON: ${e}`;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw "Workspace layout must be a JSON object.";
+      }
+      const description = a && typeof a.description === "string" && a.description.trim() ? a.description.trim() : null;
+      const nowIso = new Date().toISOString();
+      const current = getMockWorkspaces();
+      const existing = current.find((w) => w.name === name);
+      const saved = existing
+        ? { ...existing, description, layout_json: layoutJson, updated_at: nowIso }
+        : {
+            id: "ws-" + newId++,
+            name,
+            description,
+            layout_json: layoutJson,
+            created_at: nowIso,
+            updated_at: nowIso,
+          };
+      workspaces = [saved, ...current.filter((w) => w.name !== name)];
+      saveMockWorkspaces(workspaces);
+      return saved;
+    },
+    delete_workspace: (a) => {
+      const target = String((a && (a.nameOrId ?? a.name_or_id)) || "").trim();
+      const current = getMockWorkspaces();
+      const before = current.length;
+      workspaces = current.filter((w) => w.id !== target && w.name !== target);
+      if (workspaces.length === before) throw `Workspace '${target}' not found.`;
+      saveMockWorkspaces(workspaces);
+      return null;
+    },
   };
 
   function mockPrunePlan(req) {

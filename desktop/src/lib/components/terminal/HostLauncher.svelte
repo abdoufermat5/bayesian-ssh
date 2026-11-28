@@ -1,7 +1,15 @@
 <script lang="ts">
-  import { Search, X } from "lucide-svelte";
-  import type { Connection } from "$lib/types";
+  import { onMount } from "svelte";
+  import { BookmarkPlus, LayoutGrid, Search, X } from "lucide-svelte";
+  import type { Connection, SavedWorkspace } from "$lib/types";
   import { getTerminalState, ungroupTabGroup } from "$lib/stores/terminal.svelte";
+  import {
+    deleteWorkspace,
+    formatWorkspaceSummary,
+    getWorkspacesState,
+    loadWorkspaces,
+    summarizeWorkspaceLayout,
+  } from "$lib/stores/workspaces.svelte";
   import type { SplitSide } from "$lib/utils/split-layout";
   import { tabGroupColorVar, tabGroupLabel } from "$lib/utils/tab-groups";
   import { focusOnMount, hostLine } from "$lib/utils/terminal-status";
@@ -15,11 +23,24 @@
     onConnect: (conn: Connection) => void;
     /** Connect to every remembered host of a saved group. */
     onOpenGroup: (groupId: string) => void;
+    /** Open the save-workspace dialog for the current Console layout. */
+    onSaveWorkspace?: () => void;
+    /** Reopen a saved Console workspace layout. */
+    onOpenWorkspace?: (workspace: SavedWorkspace) => void;
   }
 
-  let { connections, split, anchor = null, onConnect, onOpenGroup }: Props = $props();
+  let {
+    connections,
+    split,
+    anchor = null,
+    onConnect,
+    onOpenGroup,
+    onSaveWorkspace,
+    onOpenWorkspace,
+  }: Props = $props();
 
   const terminalState = getTerminalState();
+  const workspacesState = getWorkspacesState();
 
   const POPOVER_W = 288;
   const PAD = 8;
@@ -29,6 +50,10 @@
   let posStyle = $state("");
   let query = $state("");
   let index = $state(0);
+
+  onMount(() => {
+    void loadWorkspaces();
+  });
 
   function computePosition(): string {
     const w = popoverEl?.offsetWidth || POPOVER_W;
@@ -54,6 +79,7 @@
     void anchor;
     void split;
     void results.length;
+    void matchingWorkspaces.length;
     updatePosition();
   });
 
@@ -72,6 +98,22 @@
   /** Remembered groups with no open session. */
   const closedGroups = $derived(
     terminalState.groups.filter((g) => g.hosts.length > 0 && !terminalState.tabs.some((t) => t.groupId === g.id)),
+  );
+
+  const hasPinnedTabs = $derived(terminalState.tabs.some((t) => Boolean(t.conn?.id)));
+
+  const matchingWorkspaces = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return workspacesState.items;
+    return workspacesState.items.filter(
+      (w) => w.name.toLowerCase().includes(q) || (w.description?.toLowerCase().includes(q) ?? false),
+    );
+  });
+
+  const showWorkspacesSection = $derived(
+    !split &&
+      ((!query.trim() && (hasPinnedTabs || matchingWorkspaces.length > 0)) ||
+        (Boolean(query.trim()) && matchingWorkspaces.length > 0)),
   );
 
   const SIDE_TEXT: Record<SplitSide, string> = { right: "right of", left: "left of", top: "above", bottom: "below" };
@@ -164,6 +206,44 @@
           aria-label="Forget group {label}"
           title="Forget group"
           onclick={() => ungroupTabGroup(group.id)}
+        >
+          <X size={14} />
+        </button>
+      </div>
+    {/each}
+  {/if}
+  {#if showWorkspacesSection}
+    <div class="menu-separator"></div>
+    <div class="section-label px-2 pt-1">Workspaces</div>
+    {#if !query.trim() && hasPinnedTabs && onSaveWorkspace}
+      <button
+        type="button"
+        class="menu-item"
+        onclick={onSaveWorkspace}
+      >
+        <BookmarkPlus size={14} class="shrink-0 text-accent" aria-hidden="true" />
+        <span class="min-w-0 flex-1 truncate">Save current layout…</span>
+      </button>
+    {/if}
+    {#each matchingWorkspaces as ws (ws.id)}
+      {@const summary = formatWorkspaceSummary(summarizeWorkspaceLayout(ws.layout_json))}
+      <div class="flex items-center gap-0.5">
+        <button
+          type="button"
+          class="menu-item min-w-0 flex-1"
+          title={ws.description || `Open workspace ${ws.name}`}
+          onclick={() => onOpenWorkspace?.(ws)}
+        >
+          <LayoutGrid size={14} class="shrink-0 text-muted" aria-hidden="true" />
+          <span class="min-w-0 flex-1 truncate">Open {ws.name}</span>
+          <span class="shrink-0 text-xs text-muted">{summary}</span>
+        </button>
+        <button
+          type="button"
+          class="btn-icon btn-icon-sm shrink-0"
+          aria-label="Delete workspace {ws.name}"
+          title="Delete workspace"
+          onclick={() => void deleteWorkspace(ws.id)}
         >
           <X size={14} />
         </button>

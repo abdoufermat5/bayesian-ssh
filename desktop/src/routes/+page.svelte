@@ -34,6 +34,11 @@
     stopKerberosMonitoring,
   } from "$lib/stores/kerberos.svelte";
   import { stopTeamsAttentionPoller } from "$lib/stores/teamsAttention.svelte";
+  import {
+    closeSaveWorkspaceModal,
+    getWorkspacesState,
+    loadWorkspaces,
+  } from "$lib/stores/workspaces.svelte";
   import { appState } from "$lib/stores/appState.svelte";
 
   // Cached lazy loaders for secondary views and modals so they stay off the initial
@@ -63,6 +68,7 @@
     batchExecModal: () => import("$lib/components/modals/BatchExecModal.svelte"),
     uploadModal: () => import("$lib/components/modals/UploadModal.svelte"),
     quitConfirmModal: () => import("$lib/components/modals/QuitConfirmModal.svelte"),
+    saveWorkspaceModal: () => import("$lib/components/modals/SaveWorkspaceModal.svelte"),
     commandPalette: () => import("$lib/components/CommandPalette.svelte"),
   } as const;
 
@@ -86,6 +92,16 @@
   const terminalState = getTerminalState();
   const pendingPrompt = $derived(terminalState.pendingChange);
   const kerberosState = getKerberosState();
+  const workspacesState = getWorkspacesState();
+
+  let lastWorkspaceEnv: string | null = null;
+  $effect(() => {
+    const env = appState.activeEnv;
+    if (lastWorkspaceEnv !== null && env !== lastWorkspaceEnv) {
+      void loadWorkspaces(true);
+    }
+    lastWorkspaceEnv = env;
+  });
 
   $effect(() => {
     // Keep the selected index in range when the list shrinks, but do NOT
@@ -156,6 +172,7 @@
     if (showBatchExecModal) ensureLoaded("batchExecModal");
     if (showUploadModal) ensureLoaded("uploadModal");
     if (showQuitConfirmModal) ensureLoaded("quitConfirmModal");
+    if (workspacesState.showSaveModal) ensureLoaded("saveWorkspaceModal");
     if (showCommandPalette) ensureLoaded("commandPalette");
   });
 
@@ -623,6 +640,14 @@
         notify(`Failed to quit application: ${String(err)}`, "error");
       }
     }}
+  />
+{/if}
+
+{#if workspacesState.showSaveModal && loaded.saveWorkspaceModal}
+  {@const SaveWorkspaceModal = loaded.saveWorkspaceModal}
+  <SaveWorkspaceModal
+    open={true}
+    onClose={closeSaveWorkspaceModal}
   />
 {/if}
 

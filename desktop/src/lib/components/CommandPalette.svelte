@@ -1,6 +1,8 @@
 <script lang="ts">
   import {
+    BookmarkPlus,
     FolderOpen,
+    LayoutGrid,
     Lock,
     LockOpen,
     Palette,
@@ -20,7 +22,7 @@
     ShieldAlert,
   } from "lucide-svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import type {
     AppTab,
     Connection,
@@ -42,6 +44,14 @@
   import { THEME_OPTIONS } from "$lib/utils/theme";
   import { toSshCommand } from "$lib/utils/sshCommand";
   import { notify } from "$lib/stores/notifications.svelte";
+  import {
+    formatWorkspaceSummary,
+    getWorkspacesState,
+    loadWorkspaces,
+    openSaveWorkspaceModal,
+    openWorkspace,
+    summarizeWorkspaceLayout,
+  } from "$lib/stores/workspaces.svelte";
 
   interface Props {
     open: boolean;
@@ -227,6 +237,8 @@
     return items;
   }
 
+  const workspacesState = getWorkspacesState();
+
   const staticItems = $derived.by((): CommandItem[] => {
     const nav = VIEW_ORDER.filter((tab) => viewEnabled(tab, settings)).map((tab) => ({
       tab,
@@ -285,6 +297,33 @@
         icon: TerminalSquare,
         action: () => run(onOpenSessionManager),
       },
+      {
+        id: "act-save-workspace",
+        title: "Save current layout…",
+        subtitle: "Save open tabs, groups and splits as a workspace",
+        keywords: "workspace layout save panes splits tabs",
+        category: "Actions",
+        icon: BookmarkPlus,
+        action: () =>
+          run(() => {
+            openSaveWorkspaceModal();
+          }),
+      },
+      ...workspacesState.items.map((ws): Omit<CommandItem, "searchText"> => {
+        const summary = formatWorkspaceSummary(summarizeWorkspaceLayout(ws.layout_json));
+        return {
+          id: `workspace-${ws.id}`,
+          title: `Open workspace: ${ws.name}`,
+          subtitle: ws.description ? `${ws.description} · ${summary}` : summary,
+          keywords: `workspace layout open ${ws.name} ${ws.description ?? ""}`,
+          category: "Actions",
+          icon: LayoutGrid,
+          action: () =>
+            run(() => {
+              void openWorkspace(ws, connections);
+            }),
+        };
+      }),
       {
         id: "act-fix-perms",
         title: "Fix key permissions",
@@ -543,6 +582,9 @@
     selectedIndex = 0;
     hoveredVerb = null;
     let cancelled = false;
+    untrack(() => {
+      void loadWorkspaces();
+    });
     invoke<Prediction[]>("predict_connections", { limit: 3 })
       .then((list) => {
         if (!cancelled) {

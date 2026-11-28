@@ -135,6 +135,16 @@ export interface WorkspaceInfo {
   max_history_size: number;
 }
 
+/** Persistent Console workspace layout preset stored in SQLite (`workspaces`). */
+export interface SavedWorkspace {
+  id: string;
+  name: string;
+  description?: string | null;
+  layout_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface OnboardingPayload {
   profile_name: string;
   create_profile: boolean;

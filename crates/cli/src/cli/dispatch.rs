@@ -189,6 +189,7 @@ impl Cli {
             } => commands::ping::execute(target, all, tag, timeout, config).await,
             Commands::Groups { group_name } => commands::groups::execute(group_name, config).await,
             Commands::Env { command } => commands::env::execute(command).await,
+            Commands::Workspace { command } => commands::workspace::execute(command, config).await,
             Commands::Import {
                 file,
                 no_bastion,

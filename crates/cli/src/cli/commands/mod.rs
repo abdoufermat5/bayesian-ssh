@@ -36,3 +36,4 @@ pub mod teams;
 pub mod transfer;
 pub mod tunnel;
 pub mod why;
+pub mod workspace;

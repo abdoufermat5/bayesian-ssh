@@ -10,6 +10,7 @@ mod snippet;
 mod source;
 mod teams;
 mod tunnel;
+mod workspace;
 #[cfg(test)]
 mod tests;
 
@@ -23,3 +24,4 @@ pub use snippet::SnippetCommands;
 pub use source::SourceCommands;
 pub use teams::{TeamsAgentCommands, TeamsCommands, TeamsDeviceCommands};
 pub use tunnel::TunnelCommands;
+pub use workspace::WorkspaceCommands;

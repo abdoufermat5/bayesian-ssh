@@ -17,9 +17,10 @@
     Search,
     Unlink,
   } from "lucide-svelte";
-  import type { Connection } from "$lib/types";
+  import type { Connection, SavedWorkspace } from "$lib/types";
   import { notify } from "$lib/stores/notifications.svelte";
   import { appState } from "$lib/stores/appState.svelte";
+  import { openSaveWorkspaceModal, openWorkspace } from "$lib/stores/workspaces.svelte";
   import { downloadTerminalScrollback, terminalShortcutId } from "$lib/utils/terminal-xterm";
   import type { TabDragHandlers } from "$lib/actions/tabDrag";
   import { tabBarReattachDrop } from "$lib/actions/tabBarReattachDrop";
@@ -237,6 +238,20 @@
     closeMenus();
     try {
       await openTabGroup(groupId, connections);
+    } catch (e: unknown) {
+      notify(String(e), "error");
+    }
+  }
+
+  function handleSaveWorkspace() {
+    closeMenus();
+    openSaveWorkspaceModal();
+  }
+
+  async function handleOpenWorkspace(ws: SavedWorkspace) {
+    closeMenus();
+    try {
+      await openWorkspace(ws, connections);
     } catch (e: unknown) {
       notify(String(e), "error");
     }
@@ -734,6 +749,8 @@
             anchor={launcherAnchor}
             onConnect={handleConnect}
             onOpenGroup={handleOpenGroup}
+            onSaveWorkspace={handleSaveWorkspace}
+            onOpenWorkspace={handleOpenWorkspace}
           />
         {/key}
       {/if}

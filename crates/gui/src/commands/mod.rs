@@ -27,6 +27,7 @@ pub mod sftp;
 pub mod sources;
 pub mod teams;
 pub mod upload;
+pub mod workspaces;
 
 pub use agent::*;
 pub use allowed_paths::AllowedPaths;
@@ -44,6 +45,7 @@ pub use sftp::*;
 pub use sources::*;
 pub use teams::*;
 pub use upload::*;
+pub use workspaces::*;
 
 // State for active PTY sessions
 pub struct PtyState {
