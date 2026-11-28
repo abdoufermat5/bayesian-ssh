@@ -377,7 +377,7 @@
             {
               id: "act-why-rank",
               title: "Why this rank?",
-              subtitle: `Inspect Bayesian score for ${suggestions[0]?.connection.name ?? connections[0].name}`,
+              subtitle: "Inspect Bayesian ranking signals for top host",
               keywords: "why rank score bayesian explain prediction",
               category: "Actions" as Category,
               icon: BarChart3,

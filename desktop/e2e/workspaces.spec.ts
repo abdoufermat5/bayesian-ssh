@@ -139,8 +139,9 @@ test.describe("console — saved workspaces", () => {
     await app.gotoApp();
     await app.nav("Console");
 
-    // Open prod-api-01 first.
+    // Open prod-api-01 first and wait for its initial spawn_pty before clearing IPC logs.
     const [existingTabId] = await openSessions(page, ["prod-api-01"]);
+    await app.waitForIpc("spawn_pty");
     await app.clearIpc();
 
     // Reopen "api-pair" from HostLauncher.
