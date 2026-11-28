@@ -179,3 +179,212 @@ fn forward_agent_flags_parse() {
     );
     assert!(Cli::try_parse_from(["bssh", "confirm", "db-prod"]).is_ok());
 }
+
+#[test]
+fn forward_local_and_remote_parse_and_exclude_each_other() {
+    let cli = Cli::try_parse_from(["bssh", "forward", "db01", "-L", "5432:localhost:5432"]).unwrap();
+    match cli.command {
+        Some(Commands::Forward {
+            target,
+            local,
+            remote,
+        }) => {
+            assert_eq!(target, "db01");
+            assert_eq!(local.as_deref(), Some("5432:localhost:5432"));
+            assert_eq!(remote, None);
+        }
+        _ => panic!("expected `forward -L`"),
+    }
+
+    let cli =
+        Cli::try_parse_from(["bssh", "forward", "app01", "-R", "8080:127.0.0.1:3000"]).unwrap();
+    match cli.command {
+        Some(Commands::Forward {
+            target,
+            local,
+            remote,
+        }) => {
+            assert_eq!(target, "app01");
+            assert_eq!(local, None);
+            assert_eq!(remote.as_deref(), Some("8080:127.0.0.1:3000"));
+        }
+        _ => panic!("expected `forward -R`"),
+    }
+
+    // Mutually exclusive, and at least one is required.
+    assert!(
+        Cli::try_parse_from([
+            "bssh",
+            "forward",
+            "db01",
+            "-L",
+            "5432:localhost:5432",
+            "-R",
+            "8080:127.0.0.1:3000"
+        ])
+        .is_err()
+    );
+    assert!(Cli::try_parse_from(["bssh", "forward", "db01"]).is_err());
+}
+
+#[test]
+fn tunnel_subcommands_parse() {
+    let cli = Cli::try_parse_from([
+        "bssh",
+        "tunnel",
+        "add",
+        "pg",
+        "db01",
+        "-L",
+        "5432:localhost:5432",
+        "--auto-reconnect",
+        "--description",
+        "Prod Postgres",
+    ])
+    .unwrap();
+    match cli.command {
+        Some(Commands::Tunnel {
+            command:
+                TunnelCommands::Add {
+                    name,
+                    host,
+                    local,
+                    remote,
+                    dynamic,
+                    auto_reconnect,
+                    description,
+                },
+        }) => {
+            assert_eq!(name, "pg");
+            assert_eq!(host, "db01");
+            assert_eq!(local.as_deref(), Some("5432:localhost:5432"));
+            assert_eq!(remote, None);
+            assert_eq!(dynamic, None);
+            assert!(auto_reconnect);
+            assert_eq!(description.as_deref(), Some("Prod Postgres"));
+        }
+        _ => panic!("expected `tunnel add -L`"),
+    }
+
+    let cli = Cli::try_parse_from([
+        "bssh",
+        "tunnel",
+        "add",
+        "hook",
+        "app01",
+        "-R",
+        "0.0.0.0:8080:127.0.0.1:3000",
+    ])
+    .unwrap();
+    match cli.command {
+        Some(Commands::Tunnel {
+            command:
+                TunnelCommands::Add {
+                    name,
+                    host,
+                    local,
+                    remote,
+                    dynamic,
+                    auto_reconnect,
+                    description,
+                },
+        }) => {
+            assert_eq!(name, "hook");
+            assert_eq!(host, "app01");
+            assert_eq!(local, None);
+            assert_eq!(remote.as_deref(), Some("0.0.0.0:8080:127.0.0.1:3000"));
+            assert_eq!(dynamic, None);
+            assert!(!auto_reconnect);
+            assert_eq!(description, None);
+        }
+        _ => panic!("expected `tunnel add -R`"),
+    }
+
+    let cli =
+        Cli::try_parse_from(["bssh", "tunnel", "add", "socks", "bastion", "-D", "[::1]:1080"])
+            .unwrap();
+    match cli.command {
+        Some(Commands::Tunnel {
+            command: TunnelCommands::Add { dynamic, .. },
+        }) => assert_eq!(dynamic.as_deref(), Some("[::1]:1080")),
+        _ => panic!("expected `tunnel add -D`"),
+    }
+
+    // Exactly one of -L / -R / -D is required.
+    assert!(Cli::try_parse_from(["bssh", "tunnel", "add", "bad", "db01"]).is_err());
+    assert!(
+        Cli::try_parse_from([
+            "bssh",
+            "tunnel",
+            "add",
+            "bad",
+            "db01",
+            "-L",
+            "5432:localhost:5432",
+            "-R",
+            "8080:127.0.0.1:3000"
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "bssh",
+            "tunnel",
+            "add",
+            "bad",
+            "db01",
+            "-L",
+            "5432:localhost:5432",
+            "-D",
+            "1080"
+        ])
+        .is_err()
+    );
+
+    // `tunnel list`
+    let cli =
+        Cli::try_parse_from(["bssh", "tunnel", "list", "--host", "db01", "--json"]).unwrap();
+    match cli.command {
+        Some(Commands::Tunnel {
+            command: TunnelCommands::List { host, json },
+        }) => {
+            assert_eq!(host.as_deref(), Some("db01"));
+            assert!(json);
+        }
+        _ => panic!("expected `tunnel list`"),
+    }
+    assert!(Cli::try_parse_from(["bssh", "tunnel", "list"]).is_ok());
+
+    // `tunnel up`
+    let cli = Cli::try_parse_from(["bssh", "tunnel", "up", "pg", "redis"]).unwrap();
+    match cli.command {
+        Some(Commands::Tunnel {
+            command: TunnelCommands::Up { names, host },
+        }) => {
+            assert_eq!(names, vec!["pg", "redis"]);
+            assert_eq!(host, None);
+        }
+        _ => panic!("expected `tunnel up`"),
+    }
+    let cli = Cli::try_parse_from(["bssh", "tunnel", "up", "--host", "db01"]).unwrap();
+    match cli.command {
+        Some(Commands::Tunnel {
+            command: TunnelCommands::Up { names, host },
+        }) => {
+            assert!(names.is_empty());
+            assert_eq!(host.as_deref(), Some("db01"));
+        }
+        _ => panic!("expected `tunnel up --host`"),
+    }
+    assert!(Cli::try_parse_from(["bssh", "tunnel", "up"]).is_err());
+
+    // `tunnel remove`
+    let cli = Cli::try_parse_from(["bssh", "tunnel", "remove", "pg"]).unwrap();
+    match cli.command {
+        Some(Commands::Tunnel {
+            command: TunnelCommands::Remove { name },
+        }) => assert_eq!(name, "pg"),
+        _ => panic!("expected `tunnel remove`"),
+    }
+    assert!(Cli::try_parse_from(["bssh", "tunnel", "remove"]).is_err());
+}

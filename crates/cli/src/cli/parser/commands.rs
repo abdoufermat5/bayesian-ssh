@@ -6,6 +6,7 @@ use super::key::KeyCommands;
 use super::org::OrgCommands;
 use super::source::SourceCommands;
 use super::teams::TeamsCommands;
+use super::tunnel::TunnelCommands;
 use crate::cli::parser_ai::AiCommands;
 use clap::Subcommand;
 
@@ -694,24 +695,59 @@ pub enum Commands {
         recursive: bool,
     },
 
-    /// Forward a local port to a remote address through an SSH tunnel
+    /// Forward a local (-L) or remote (-R) port through an SSH tunnel
     #[command(
         display_order = 204,
-        alias = "tunnel",
-        long_about = "Create an SSH local port-forward (-L style).\n\
-            Traffic to the local bind address is tunneled to the remote target.\n\n\
-            Spec format: [bind_addr:]bind_port:remote_host:remote_port\n\
-            (bind_addr defaults to 127.0.0.1 when omitted)\n\n\
+        long_about = "Create an SSH local (-L) or remote (-R) port-forward tunnel.\n\
+            With -L, traffic to the local bind address is tunneled to the remote target.\n\
+            With -R, traffic to the remote bind address is tunneled back to a local target.\n\n\
+            Spec format:\n\
+              -L [bind_addr:]bind_port:remote_host:remote_port\n\
+              -R [remote_bind:]remote_port:local_host:local_port\n\
+            (bind address defaults to 127.0.0.1 when omitted; wrap IPv6 addresses in [brackets])\n\n\
             Examples:\n\
               bssh forward db01 -L 5432:localhost:5432\n\
-              bssh tunnel web-prod -L 0.0.0.0:8080:internal-api:80"
+              bssh forward web-prod -L 0.0.0.0:8080:internal-api:80\n\
+              bssh forward app01 -R 8080:127.0.0.1:3000"
     )]
     Forward {
         /// Connection name, alias, or hostname to tunnel through
         target: String,
-        /// Forward spec: [bind_addr:]bind_port:remote_host:remote_port
-        #[arg(short = 'L', value_name = "SPEC")]
-        local: String,
+        /// Local forward spec: [bind_addr:]bind_port:remote_host:remote_port
+        #[arg(
+            short = 'L',
+            value_name = "SPEC",
+            conflicts_with = "remote",
+            required_unless_present = "remote"
+        )]
+        local: Option<String>,
+        /// Remote forward spec: [remote_bind:]remote_port:local_host:local_port
+        #[arg(
+            short = 'R',
+            value_name = "SPEC",
+            conflicts_with = "local",
+            required_unless_present = "local"
+        )]
+        remote: Option<String>,
+    },
+
+    /// Manage saved SSH tunnels (add, list, up, remove)
+    #[command(
+        display_order = 205,
+        long_about = "Save and launch named SSH port-forwarding profiles (-L, -R, or -D).\n\n\
+            Saved tunnels are stored in the active environment database and shared with\n\
+            the desktop console. Bring up one or multiple tunnels together with `bssh tunnel up`.\n\n\
+            Examples:\n\
+              bssh tunnel add pg db01 -L 5432:localhost:5432 --description 'Prod Postgres'\n\
+              bssh tunnel add webhook app01 -R 8080:127.0.0.1:3000\n\
+              bssh tunnel add socks bastion -D 1080 --auto-reconnect\n\
+              bssh tunnel list --host db01\n\
+              bssh tunnel up pg socks\n\
+              bssh tunnel remove pg"
+    )]
+    Tunnel {
+        #[command(subcommand)]
+        command: TunnelCommands,
     },
 
     /// Start a SOCKS5 dynamic proxy through an SSH connection

@@ -33,4 +33,5 @@ pub mod source;
 pub mod stats;
 pub mod teams;
 pub mod transfer;
+pub mod tunnel;
 pub mod why;

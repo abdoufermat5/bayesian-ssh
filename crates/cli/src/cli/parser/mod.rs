@@ -8,6 +8,7 @@ mod key;
 mod org;
 mod source;
 mod teams;
+mod tunnel;
 #[cfg(test)]
 mod tests;
 
@@ -19,3 +20,4 @@ pub use key::KeyCommands;
 pub use org::{OrgCommands, OrgOwnerCommands};
 pub use source::SourceCommands;
 pub use teams::{TeamsAgentCommands, TeamsCommands, TeamsDeviceCommands};
+pub use tunnel::TunnelCommands;

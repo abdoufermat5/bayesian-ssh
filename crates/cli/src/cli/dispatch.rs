@@ -269,9 +269,12 @@ impl Cli {
                 };
                 commands::transfer::execute_download(args, config).await
             }
-            Commands::Forward { target, local } => {
-                commands::forward::execute(target, local, config).await
-            }
+            Commands::Forward {
+                target,
+                local,
+                remote,
+            } => commands::forward::execute(target, local, remote, config).await,
+            Commands::Tunnel { command } => commands::tunnel::execute(command, config).await,
             Commands::Proxy {
                 target,
                 dynamic,

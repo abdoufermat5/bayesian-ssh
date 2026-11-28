@@ -40,7 +40,8 @@ Remote Execution, Transfers & Tunnels:
   exec         Run a command on remote host(s) and print output locally [alias: run]
   upload       Upload a file or directory to one or many remote hosts in parallel
   download     Download a file or directory from a remote host
-  forward      Forward a local port to a remote address through an SSH tunnel [alias: tunnel]
+  forward      Forward a local (-L) or remote (-R) port through an SSH tunnel
+  tunnel       Manage saved SSH tunnels (add, list, up, remove)
   proxy        Start a SOCKS5 dynamic proxy through an SSH connection [alias: socks]
   close        Close active SSH sessions or clean up stale ones [alias: kill]
 
@@ -110,6 +111,9 @@ mod tests {
         let rendered = cmd.render_help().to_string();
         assert!(rendered.contains("Usage: bssh"));
         for sub in cmd.get_subcommands() {
+            if sub.is_hide_set() {
+                continue;
+            }
             let name = sub.get_name();
             assert!(
                 rendered.contains(&format!("  {name} ")),

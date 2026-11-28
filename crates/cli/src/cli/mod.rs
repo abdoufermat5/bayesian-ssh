@@ -8,5 +8,5 @@ pub mod utils;
 
 pub use parser::{
     AliasSubcommand, Cli, Commands, EnvCommands, OrgCommands, OrgOwnerCommands, SourceCommands,
-    TeamsCommands,
+    TeamsCommands, TunnelCommands,
 };
