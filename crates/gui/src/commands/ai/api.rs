@@ -169,8 +169,9 @@ fn persist_policy_allow_tunnels(
 ) -> Result<(), CommandError> {
     let content = std::fs::read_to_string(config_file)
         .map_err(|e| CommandError::from(format!("read config '{}': {e}", config_file.display())))?;
-    let mut root: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| CommandError::from(format!("parse config '{}': {e}", config_file.display())))?;
+    let mut root: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
+        CommandError::from(format!("parse config '{}': {e}", config_file.display()))
+    })?;
     let Some(policies) = root
         .get_mut("ai")
         .and_then(|ai| ai.get_mut("policies"))
@@ -438,8 +439,13 @@ pub fn ai_save_policy(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    apply_policy_save(&mut config, &validated_name, orig_trimmed, policy.into_policy())
-        .map_err(CommandError::from)?;
+    apply_policy_save(
+        &mut config,
+        &validated_name,
+        orig_trimmed,
+        policy.into_policy(),
+    )
+    .map_err(CommandError::from)?;
     if let Some(old) = orig_trimmed
         && old != validated_name
     {

@@ -9,10 +9,10 @@ mod org;
 mod snippet;
 mod source;
 mod teams;
-mod tunnel;
-mod workspace;
 #[cfg(test)]
 mod tests;
+mod tunnel;
+mod workspace;
 
 pub use alias::AliasSubcommand;
 pub use cli::Cli;

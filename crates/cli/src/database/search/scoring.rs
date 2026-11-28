@@ -1106,10 +1106,18 @@ mod tests {
         };
         let db = Database::new(&config).unwrap();
 
-        let conn_prod =
-            Connection::new("api-prod".into(), "prod.example.com".into(), "root".into(), 22);
-        let conn_dev =
-            Connection::new("api-dev".into(), "dev.example.com".into(), "root".into(), 22);
+        let conn_prod = Connection::new(
+            "api-prod".into(),
+            "prod.example.com".into(),
+            "root".into(),
+            22,
+        );
+        let conn_dev = Connection::new(
+            "api-dev".into(),
+            "dev.example.com".into(),
+            "root".into(),
+            22,
+        );
         db.add_connection(&conn_prod).unwrap();
         db.add_connection(&conn_dev).unwrap();
 

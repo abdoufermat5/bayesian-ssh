@@ -20,8 +20,8 @@ pub use input::{
     apply_unified_diff, build_plan, check_patch, plan_hosts, service_command, step_host,
 };
 pub use propose::propose;
-pub(crate) use store::{backups_dir, persist_record, write_private};
 pub use store::{ChangeRecord, EditBackup, PlanEntry, PlanState, PlanStore, StepRecord};
+pub(crate) use store::{backups_dir, persist_record, write_private};
 pub use undo::undo;
 
 #[cfg(test)]

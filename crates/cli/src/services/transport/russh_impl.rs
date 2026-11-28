@@ -945,10 +945,7 @@ impl SshTransport for RusshTransport {
             }
         })?;
 
-        let bind_addr = remote_bind_host
-            .trim()
-            .trim_matches(['[', ']'])
-            .to_string();
+        let bind_addr = remote_bind_host.trim().trim_matches(['[', ']']).to_string();
         let bound_port = handle
             .tcpip_forward(bind_addr.clone(), u32::from(remote_bind_port))
             .await

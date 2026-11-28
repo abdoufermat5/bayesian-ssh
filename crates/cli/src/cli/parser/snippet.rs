@@ -146,7 +146,6 @@ pub enum SnippetCommands {
 }
 
 fn parse_risk(s: &str) -> Result<SnippetRisk, String> {
-    SnippetRisk::parse(s).ok_or_else(|| {
-        format!("invalid risk '{s}': expected readonly, mutating, or destructive")
-    })
+    SnippetRisk::parse(s)
+        .ok_or_else(|| format!("invalid risk '{s}': expected readonly, mutating, or destructive"))
 }

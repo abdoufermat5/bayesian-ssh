@@ -53,7 +53,12 @@ pub fn complete_candidates(
                     .map(|p| p.connection)
                     .collect()
             } else {
-                db.search_connections_ctx(prefix, MAX_COMPLETION_CANDIDATES, "bayesian", Some(&ctx))?
+                db.search_connections_ctx(
+                    prefix,
+                    MAX_COMPLETION_CANDIDATES,
+                    "bayesian",
+                    Some(&ctx),
+                )?
             };
             Ok(conns
                 .into_iter()

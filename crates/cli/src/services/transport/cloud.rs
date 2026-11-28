@@ -77,7 +77,11 @@ impl CloudTransport {
             return None;
         }
 
-        if s == "cloudflared://" || s == "cf://" || s.starts_with("cloudflared://") || s.starts_with("cf://") {
+        if s == "cloudflared://"
+            || s == "cf://"
+            || s.starts_with("cloudflared://")
+            || s.starts_with("cf://")
+        {
             return Some(Self::CloudflareAccess);
         }
 
@@ -178,7 +182,9 @@ mod tests {
 
         let az = CloudTransport::parse("az-bastion://rg-prod/bastion-eu").unwrap();
         let cmd = az.proxy_command("/subscriptions/1/vm", 22);
-        assert!(cmd.contains("az network bastion tunnel --name bastion-eu --resource-group rg-prod"));
+        assert!(
+            cmd.contains("az network bastion tunnel --name bastion-eu --resource-group rg-prod")
+        );
 
         // Plain jump hostname is not a cloud transport.
         assert!(CloudTransport::parse("jump.example.com").is_none());

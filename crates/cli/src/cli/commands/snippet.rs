@@ -118,9 +118,7 @@ fn execute_add(
 ) -> Result<()> {
     let name = name.trim().to_string();
     if db.snippet(&name)?.is_some() {
-        bail!(
-            "Snippet '{name}' already exists (use `bssh snippet edit {name}` to update it)"
-        );
+        bail!("Snippet '{name}' already exists (use `bssh snippet edit {name}` to update it)");
     }
 
     let body = body_parts.join(" ");
@@ -248,10 +246,7 @@ fn execute_list(
     println!("{}", table.render(&style).trim_end_matches('\n'));
     println!(
         "\n{}",
-        style.paint(
-            Tone::Dim,
-            &format!("Total: {} snippet(s)", snippets.len())
-        )
+        style.paint(Tone::Dim, &format!("Total: {} snippet(s)", snippets.len()))
     );
     Ok(())
 }
@@ -291,11 +286,17 @@ fn execute_show(db: &Database, name: &str, json: bool) -> Result<()> {
     }
     kv.push(
         "Created",
-        snippet.created_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+        snippet
+            .created_at
+            .format("%Y-%m-%d %H:%M:%S UTC")
+            .to_string(),
     );
     kv.push(
         "Updated",
-        snippet.updated_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+        snippet
+            .updated_at
+            .format("%Y-%m-%d %H:%M:%S UTC")
+            .to_string(),
     );
     println!("{}", kv.render(&style).trim_end_matches('\n'));
 
@@ -416,15 +417,12 @@ fn execute_remove(db: &Database, name: &str) -> Result<()> {
 
 async fn execute_run(args: RunSnippetArgs, config: AppConfig) -> Result<()> {
     let ssh_service = SshService::new(config.clone())?;
-    let snippet = ssh_service
-        .database()
-        .snippet(&args.name)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Snippet '{}' not found (run `bssh snippet list` to see saved snippets)",
-                args.name
-            )
-        })?;
+    let snippet = ssh_service.database().snippet(&args.name)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Snippet '{}' not found (run `bssh snippet list` to see saved snippets)",
+            args.name
+        )
+    })?;
 
     let supplied = parse_kv_params(&args.params)?;
     let rendered = render_snippet(&snippet, &supplied)?;
@@ -501,8 +499,8 @@ fn execute_export(db: &Database, output: Option<String>, tag: Option<String>) ->
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).context("Failed to create parent directories")?;
 
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(parent).context("Failed to create temporary export file")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .context("Failed to create temporary export file")?;
     tmp.write_all(json.as_bytes())
         .context("Failed to write exported snippets")?;
     tmp.write_all(b"\n")
@@ -730,12 +728,7 @@ mod tests {
 
         // Export to file, remove, and re-import.
         let export_file = dir.path().join("snippets.json");
-        execute_export(
-            &db,
-            Some(export_file.to_string_lossy().into_owned()),
-            None,
-        )
-        .unwrap();
+        execute_export(&db, Some(export_file.to_string_lossy().into_owned()), None).unwrap();
 
         execute_remove(&db, "tail-logs").unwrap();
         assert!(db.snippet("tail-logs").unwrap().is_none());

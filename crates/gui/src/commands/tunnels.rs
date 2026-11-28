@@ -826,7 +826,12 @@ mod tests {
 
     #[test]
     fn remote_forward_argv_includes_exit_on_forward_failure_and_separator() {
-        let mut conn = Connection::new("staging".into(), "staging.example.com".into(), "ubuntu".into(), 2222);
+        let mut conn = Connection::new(
+            "staging".into(),
+            "staging.example.com".into(),
+            "ubuntu".into(),
+            2222,
+        );
         conn.bastion = Some("jump.corp".into());
         conn.bastion_user = Some("bastion".into());
         conn.use_kerberos = true;

@@ -154,7 +154,11 @@ pub fn validate_tunnel(tunnel: &Tunnel) -> Result<()> {
     match tunnel.kind {
         TunnelKind::Local | TunnelKind::Dynamic => {
             if tunnel.bind_host.trim().is_empty() {
-                bail!("empty bind_host for {} tunnel '{}'", tunnel.kind, tunnel.name);
+                bail!(
+                    "empty bind_host for {} tunnel '{}'",
+                    tunnel.kind,
+                    tunnel.name
+                );
             }
         }
         TunnelKind::Remote => {}
@@ -365,7 +369,11 @@ impl TunnelSupervisor {
         if let Some(existing) = self.tunnels.get(&tunnel.id)
             && !existing.is_finished()
         {
-            bail!("tunnel '{}' ({}) is already running", tunnel.name, tunnel.id);
+            bail!(
+                "tunnel '{}' ({}) is already running",
+                tunnel.name,
+                tunnel.id
+            );
         }
         let id = tunnel.id;
         let supervised = self.spawn(tunnel, connection);

@@ -17,9 +17,7 @@ use crate::config::AppConfig;
 use crate::database::Database;
 use crate::models::{Connection, Tunnel, TunnelKind};
 use crate::services::SshService;
-use crate::services::transport::{
-    ForwardHandle, TransportKind, execute_with_fallback, pick_kind,
-};
+use crate::services::transport::{ForwardHandle, TransportKind, execute_with_fallback, pick_kind};
 use crate::ui::{Glyph, Style, Table, Tone, heading};
 
 /// JSON row returned by `bssh tunnel list --json`.
@@ -184,7 +182,10 @@ async fn add_tunnel(args: AddTunnelArgs, config: AppConfig) -> Result<()> {
     }
     println!(
         "  {}",
-        style.paint(Tone::Dim, &format!("Start with: bssh tunnel up {}", tunnel.name))
+        style.paint(
+            Tone::Dim,
+            &format!("Start with: bssh tunnel up {}", tunnel.name)
+        )
     );
     Ok(())
 }
@@ -524,17 +525,18 @@ async fn start_single_tunnel(
             })
         }
         TunnelKind::Remote => {
-            let local_host = tunnel
-                .remote_host
-                .clone()
-                .ok_or_else(|| {
-                    anyhow!("remote tunnel '{}' is missing local target host", tunnel.name)
-                })?;
-            let local_port = tunnel
-                .remote_port
-                .ok_or_else(|| {
-                    anyhow!("remote tunnel '{}' is missing local target port", tunnel.name)
-                })?;
+            let local_host = tunnel.remote_host.clone().ok_or_else(|| {
+                anyhow!(
+                    "remote tunnel '{}' is missing local target host",
+                    tunnel.name
+                )
+            })?;
+            let local_port = tunnel.remote_port.ok_or_else(|| {
+                anyhow!(
+                    "remote tunnel '{}' is missing local target port",
+                    tunnel.name
+                )
+            })?;
             let handle = spawn_remote_forward(
                 &conn,
                 &tunnel.bind_host,
@@ -681,12 +683,8 @@ mod tests {
         db.add_tunnel(&t2).unwrap();
 
         // Multi-name selection deduplicates repeated names.
-        let picked = select_tunnels_for_up(
-            &db,
-            &["pg".into(), "hook".into(), "pg".into()],
-            None,
-        )
-        .unwrap();
+        let picked =
+            select_tunnels_for_up(&db, &["pg".into(), "hook".into(), "pg".into()], None).unwrap();
         assert_eq!(picked.len(), 2);
         assert_eq!(picked[0].name, "pg");
         assert_eq!(picked[1].name, "hook");
@@ -755,7 +753,10 @@ mod tests {
             format_tunnel_mapping(&tunnels[1], &plain),
             "0.0.0.0:8080 → 127.0.0.1:3000"
         );
-        assert_eq!(format_tunnel_mapping(&tunnels[2], &plain), "socks5://[::1]:1080");
+        assert_eq!(
+            format_tunnel_mapping(&tunnels[2], &plain),
+            "socks5://[::1]:1080"
+        );
 
         let rendered = render_tunnel_table(&tunnels, &connections, None, &plain);
         assert!(rendered.contains("Tunnels"));

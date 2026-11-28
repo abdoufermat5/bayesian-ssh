@@ -376,13 +376,15 @@ async fn tunnels_are_forcibly_torn_down_on_stop_pause_timeout_and_drop() {
 async fn fetch_artifact_streams_within_cap_and_rejects_oversize_and_deny_paths() {
     let rk = real_policy_kit(observe_policy(), false);
     let payload = b"nginx error dump\nline 2\n";
-    rk.files
-        .files
-        .lock()
-        .unwrap()
-        .insert(("web-1".into(), "/var/log/dump.bin".into()), payload.to_vec());
-    rk.exec
-        .on("readlink -f -- '/var/log/dump.bin'", "/var/log/dump.bin\n", 0);
+    rk.files.files.lock().unwrap().insert(
+        ("web-1".into(), "/var/log/dump.bin".into()),
+        payload.to_vec(),
+    );
+    rk.exec.on(
+        "readlink -f -- '/var/log/dump.bin'",
+        "/var/log/dump.bin\n",
+        0,
+    );
 
     // Allowed in observe profile when inside read_paths.
     let v = tools::call(
@@ -406,8 +408,11 @@ async fn fetch_artifact_streams_within_cap_and_rejects_oversize_and_deny_paths()
         .lock()
         .unwrap()
         .insert(("web-1".into(), "/var/log/huge.bin".into()), too_big);
-    rk.exec
-        .on("readlink -f -- '/var/log/huge.bin'", "/var/log/huge.bin\n", 0);
+    rk.exec.on(
+        "readlink -f -- '/var/log/huge.bin'",
+        "/var/log/huge.bin\n",
+        0,
+    );
     let e = tools::call(
         &rk.ctx,
         "fetch_artifact",
@@ -435,8 +440,11 @@ async fn fetch_artifact_streams_within_cap_and_rejects_oversize_and_deny_paths()
     assert!(matches!(e, ToolError::Denied(_)), "{e}");
 
     // Symlink inside read_paths pointing at deny_paths is rejected.
-    rk.exec
-        .on("readlink -f -- '/var/log/sneaky'", "/root/.ssh/id_ed25519\n", 0);
+    rk.exec.on(
+        "readlink -f -- '/var/log/sneaky'",
+        "/root/.ssh/id_ed25519\n",
+        0,
+    );
     let e = tools::call(
         &rk.ctx,
         "fetch_artifact",
@@ -465,7 +473,10 @@ async fn fetch_artifact_streams_within_cap_and_rejects_oversize_and_deny_paths()
     )
     .await
     .unwrap_err();
-    assert!(matches!(&e, ToolError::Denied(m) if m.contains("alice")), "{e}");
+    assert!(
+        matches!(&e, ToolError::Denied(m) if m.contains("alice")),
+        "{e}"
+    );
     assert_eq!(rk.broker.count(), 1);
 }
 
@@ -493,7 +504,10 @@ async fn push_file_enforces_paths_approval_budget_and_creates_undo_backup() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(&e, ToolError::Denied(m) if m.contains("local_path")), "{e}");
+    assert!(
+        matches!(&e, ToolError::Denied(m) if m.contains("local_path")),
+        "{e}"
+    );
 
     // Local symlink pointing to a sensitive path matching deny_paths is also rejected.
     #[cfg(unix)]
@@ -511,7 +525,10 @@ async fn push_file_enforces_paths_approval_budget_and_creates_undo_backup() {
         )
         .await
         .unwrap_err();
-        assert!(matches!(&e, ToolError::Denied(m) if m.contains("local_path")), "{e}");
+        assert!(
+            matches!(&e, ToolError::Denied(m) if m.contains("local_path")),
+            "{e}"
+        );
     }
 
     // Remote path outside write_paths is denied before approval or budget consumption.
@@ -526,7 +543,10 @@ async fn push_file_enforces_paths_approval_budget_and_creates_undo_backup() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(&e, ToolError::Denied(m) if m.contains("write_paths")), "{e}");
+    assert!(
+        matches!(&e, ToolError::Denied(m) if m.contains("write_paths")),
+        "{e}"
+    );
     assert_eq!(rk.broker.count(), 0);
 
     // Existing remote target is backed up, uploaded after approval, and restored via `undo`.
@@ -581,7 +601,10 @@ async fn push_file_enforces_paths_approval_budget_and_creates_undo_backup() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(&e, ToolError::Denied(m) if m.contains("budget")), "{e}");
+    assert!(
+        matches!(&e, ToolError::Denied(m) if m.contains("budget")),
+        "{e}"
+    );
     assert_eq!(rk.broker.count(), before_broker);
 }
 
@@ -616,7 +639,10 @@ async fn handoff_session_logs_signed_audit_event_and_notifies_ipc_subscribers() 
     assert!(v1["handoff_id"].as_str().unwrap().starts_with("handoff-"));
     assert_eq!(v1["host"], "web-1");
     assert_eq!(v1["cwd"], "/etc/nginx");
-    assert_eq!(v1["suggested_command"], "nginx -t && systemctl status nginx");
+    assert_eq!(
+        v1["suggested_command"],
+        "nginx -t && systemctl status nginx"
+    );
 
     // With a connected IPC event subscriber -> status: "sent" and event received over IPC.
     let mut rx = rk.ctx.subscribe();

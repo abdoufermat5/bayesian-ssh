@@ -158,8 +158,8 @@ impl TunnelOpener for TransportTunnelOpener {
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    let retryable_bind = msg.contains("Address already in use")
-                        || msg.contains("EADDRINUSE");
+                    let retryable_bind =
+                        msg.contains("Address already in use") || msg.contains("EADDRINUSE");
                     last_err = Some(anyhow!("forward_local on {LOOPBACK_BIND}:{port}: {e}"));
                     if !retryable_bind {
                         break;

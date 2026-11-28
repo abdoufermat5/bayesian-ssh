@@ -198,7 +198,11 @@ mod tests {
 
         let hosts = parse_inventory(&value);
         for host in hosts {
-            assert_eq!(host.port, None, "host {} should drop invalid port", host.name);
+            assert_eq!(
+                host.port, None,
+                "host {} should drop invalid port",
+                host.name
+            );
         }
     }
 }

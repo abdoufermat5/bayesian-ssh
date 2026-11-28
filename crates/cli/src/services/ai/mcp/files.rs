@@ -122,8 +122,7 @@ impl ArtifactTempFile {
         let parent = dest
             .parent()
             .ok_or_else(|| anyhow!("artifact path has no parent: {}", dest.display()))?;
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         crate::config::enforce_secure_dir(parent);
         let name = dest
             .file_name()

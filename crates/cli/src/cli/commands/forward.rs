@@ -22,9 +22,7 @@ use crate::services::transport::cloud::CloudTransport;
 use crate::services::transport::subprocess_impl::{
     HopOptions, jump_proxy_command, ssh_strict_host_key_value,
 };
-use crate::services::transport::{
-    ForwardHandle, TransportKind, execute_with_fallback, pick_kind,
-};
+use crate::services::transport::{ForwardHandle, TransportKind, execute_with_fallback, pick_kind};
 use crate::ui::{Glyph, Style, Tone};
 
 pub async fn execute(
@@ -36,7 +34,9 @@ pub async fn execute(
     match (local, remote) {
         (Some(spec), None) => execute_local(target, spec, config).await,
         (None, Some(spec)) => execute_remote(target, spec, config).await,
-        (Some(_), Some(_)) => bail!("cannot combine -L and -R in the same `bssh forward` invocation"),
+        (Some(_), Some(_)) => {
+            bail!("cannot combine -L and -R in the same `bssh forward` invocation")
+        }
         (None, None) => bail!("specify either -L <SPEC> or -R <SPEC>"),
     }
 }
@@ -538,7 +538,9 @@ mod tests {
         assert!(
             exposure_warning(TunnelKind::Local, "::1", 5432, Some(("::1", 5432)), "db01").is_none()
         );
-        assert!(exposure_warning(TunnelKind::Dynamic, "localhost", 1080, None, "bastion").is_none());
+        assert!(
+            exposure_warning(TunnelKind::Dynamic, "localhost", 1080, None, "bastion").is_none()
+        );
 
         // Non-loopback -L and -D emit warnings.
         let local_warn = exposure_warning(
@@ -589,11 +591,23 @@ mod tests {
         let argv = build_remote_forward_argv(&conn, "::1", 8080, "::1", 3000, "strict");
         assert_eq!(argv[0], "ssh");
         assert!(argv.contains(&"-K".to_string()));
-        assert!(argv.windows(2).any(|w| w == ["-i", "/home/user/.ssh/id_ed25519"]));
-        assert!(argv.windows(2).any(|w| w == ["-o", "StrictHostKeyChecking=yes"]));
-        assert!(argv.windows(2).any(|w| w == ["-o", "ExitOnForwardFailure=yes"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-i", "/home/user/.ssh/id_ed25519"])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-o", "StrictHostKeyChecking=yes"])
+        );
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-o", "ExitOnForwardFailure=yes"])
+        );
         assert!(argv.windows(2).any(|w| w == ["-p", "2222"]));
-        assert!(argv.windows(2).any(|w| w == ["-R", "[::1]:8080:[::1]:3000"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-R", "[::1]:8080:[::1]:3000"])
+        );
         assert!(argv.contains(&"-N".to_string()));
         assert_eq!(&argv[argv.len() - 2..], &["--", "deploy@10.0.1.5"]);
     }
@@ -604,14 +618,33 @@ mod tests {
         jump_conn.bastion = Some("jump.example.com".into());
         jump_conn.bastion_user = Some("ops".into());
 
-        let argv = build_remote_forward_argv(&jump_conn, "127.0.0.1", 8080, "127.0.0.1", 3000, "accept-new");
+        let argv = build_remote_forward_argv(
+            &jump_conn,
+            "127.0.0.1",
+            8080,
+            "127.0.0.1",
+            3000,
+            "accept-new",
+        );
         assert!(argv.windows(2).any(|w| w == ["-J", "ops@jump.example.com"]));
-        assert!(argv.windows(2).any(|w| w == ["-o", "StrictHostKeyChecking=accept-new"]));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-o", "StrictHostKeyChecking=accept-new"])
+        );
 
-        let mut ssm_conn = Connection::new("ec2".into(), "i-0123456789abcdef0".into(), "ec2-user".into(), 22);
+        let mut ssm_conn = Connection::new(
+            "ec2".into(),
+            "i-0123456789abcdef0".into(),
+            "ec2-user".into(),
+            22,
+        );
         ssm_conn.bastion = Some("ssm://eu-west-1".into());
-        let argv = build_remote_forward_argv(&ssm_conn, "127.0.0.1", 8080, "127.0.0.1", 3000, "strict");
+        let argv =
+            build_remote_forward_argv(&ssm_conn, "127.0.0.1", 8080, "127.0.0.1", 3000, "strict");
         assert!(!argv.contains(&"-J".to_string()));
-        assert!(argv.iter().any(|a| a.starts_with("ProxyCommand=") && a.contains("aws ssm")));
+        assert!(
+            argv.iter()
+                .any(|a| a.starts_with("ProxyCommand=") && a.contains("aws ssm"))
+        );
     }
 }

@@ -904,7 +904,10 @@ fn remote_forward_argv_routes_jump_kerberos_and_cloud_proxy_command() {
         8000,
         "accept-new",
     );
-    let j = jump_argv.iter().position(|a| a == "-J").expect("-J present");
+    let j = jump_argv
+        .iter()
+        .position(|a| a == "-J")
+        .expect("-J present");
     assert_eq!(jump_argv[j + 1], "ops@bastion.example:2222");
 
     // Kerberos bastion propagates -K onto the ProxyCommand hop

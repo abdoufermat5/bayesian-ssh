@@ -18,8 +18,9 @@ impl InventoryProvider for TerraformProvider {
         let address = config_str(&source.config, "address").unwrap_or_else(|| "private".into());
         let raw = if let Some(path) = config_str(&source.config, "path") {
             let expanded = expand_tilde(&path);
-            std::fs::read_to_string(&expanded)
-                .with_context(|| format!("failed to read terraform state at {}", expanded.display()))?
+            std::fs::read_to_string(&expanded).with_context(|| {
+                format!("failed to read terraform state at {}", expanded.display())
+            })?
         } else {
             run_command(
                 "terraform",
@@ -39,7 +40,8 @@ pub(crate) fn parse_terraform_state(
 ) -> Vec<DiscoveredHost> {
     let mut hosts = Vec::new();
     // Support both raw `.tfstate` (`resources`) and `terraform show -json` (`values.root_module.resources`).
-    let resources: Vec<&Value> = if let Some(arr) = value.get("resources").and_then(Value::as_array) {
+    let resources: Vec<&Value> = if let Some(arr) = value.get("resources").and_then(Value::as_array)
+    {
         arr.iter().collect()
     } else if let Some(arr) = value
         .pointer("/values/root_module/resources")
@@ -63,16 +65,14 @@ pub(crate) fn parse_terraform_state(
             continue;
         }
         let rname = res.get("name").and_then(Value::as_str).unwrap_or("host");
-        let instances: Vec<&Value> = if let Some(arr) = res.get("instances").and_then(Value::as_array)
-        {
-            arr.iter()
-                .filter_map(|i| i.get("attributes"))
-                .collect()
-        } else if let Some(vals) = res.get("values") {
-            vec![vals]
-        } else {
-            Vec::new()
-        };
+        let instances: Vec<&Value> =
+            if let Some(arr) = res.get("instances").and_then(Value::as_array) {
+                arr.iter().filter_map(|i| i.get("attributes")).collect()
+            } else if let Some(vals) = res.get("values") {
+                vec![vals]
+            } else {
+                Vec::new()
+            };
 
         for (idx, attrs) in instances.into_iter().enumerate() {
             let ip = pick_tf_ip(attrs, address);
@@ -138,7 +138,8 @@ impl InventoryProvider for KubernetesProvider {
             args.push(ctx);
         }
         let output = run_command("kubectl", &args, "install kubectl")?;
-        let value: Value = serde_json::from_str(&output).context("kubectl returned invalid JSON")?;
+        let value: Value =
+            serde_json::from_str(&output).context("kubectl returned invalid JSON")?;
         Ok(parse_k8s_nodes(&value, &address, user))
     }
 }
@@ -212,7 +213,8 @@ impl InventoryProvider for AzureProvider {
             "json".into(),
         ];
         let output = run_command("az", &args, "install the Azure CLI")?;
-        let value: Value = serde_json::from_str(&output).context("az vm list returned invalid JSON")?;
+        let value: Value =
+            serde_json::from_str(&output).context("az vm list returned invalid JSON")?;
         Ok(parse_azure_vms(&value, &address, user))
     }
 }
@@ -304,9 +306,7 @@ pub(crate) fn parse_hetzner_servers(
             .map(|v| v.to_string())
             .unwrap_or_else(|| name.to_string());
         let public = srv.pointer("/public_net/ipv4/ip").and_then(Value::as_str);
-        let private = srv
-            .pointer("/private_net/0/ip")
-            .and_then(Value::as_str);
+        let private = srv.pointer("/private_net/0/ip").and_then(Value::as_str);
         let host = match address {
             "private" => private.or(public),
             _ => public.or(private),

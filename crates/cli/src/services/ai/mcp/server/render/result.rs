@@ -71,9 +71,7 @@ pub fn render_tool_result(tool: &str, v: &Value) -> String {
             let local_addr = v["local_addr"].as_str().unwrap_or("127.0.0.1");
             let rhost = v["remote_host"].as_str().unwrap_or("");
             let rport = v["remote_port"].as_u64().unwrap_or(0);
-            format!(
-                "Opened loopback tunnel {id} via {host}: {local_addr} -> {rhost}:{rport}."
-            )
+            format!("Opened loopback tunnel {id} via {host}: {local_addr} -> {rhost}:{rport}.")
         }
         "close_tunnel" => {
             let id = v["tunnel_id"].as_str().unwrap_or("-");

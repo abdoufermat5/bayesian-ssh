@@ -8,8 +8,8 @@ mod query;
 mod scoring;
 
 pub use query::SearchField;
-pub use scoring::{Prediction, RankContext, ScoreBreakdown};
 pub(crate) use scoring::weekday_name;
+pub use scoring::{Prediction, RankContext, ScoreBreakdown};
 
 #[cfg(test)]
 mod tests {

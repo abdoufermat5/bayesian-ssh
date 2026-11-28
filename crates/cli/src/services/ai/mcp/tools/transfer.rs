@@ -148,10 +148,7 @@ pub(super) async fn push_file(ctx: &Arc<RunContext>, a: PushFileArgs) -> ToolRes
         ));
     }
     if let Some(why) = ctx.path_denied(&local_clean) {
-        return Err(ctx.deny_call(
-            &pre_call,
-            &format!("local_path '{local_clean}': {why}"),
-        ));
+        return Err(ctx.deny_call(&pre_call, &format!("local_path '{local_clean}': {why}")));
     }
     if let Some(why) = ctx.path_denied(&remote_path) {
         return Err(ctx.deny_call(&pre_call, &format!("{remote_path}: {why}")));
@@ -219,9 +216,8 @@ pub(super) async fn push_file(ctx: &Arc<RunContext>, a: PushFileArgs) -> ToolRes
     ctx.consume_change()?;
     ctx.authorize(&call, None, &facts).await?;
 
-    let data = std::fs::read(&canonical_local).map_err(|e| {
-        ToolError::Failed(format!("read local_path '{canonical_local_str}': {e}"))
-    })?;
+    let data = std::fs::read(&canonical_local)
+        .map_err(|e| ToolError::Failed(format!("read local_path '{canonical_local_str}': {e}")))?;
     if data.len() as u64 > PUSH_FILE_MAX_BYTES {
         return Err(ToolError::Invalid(format!(
             "local_path '{canonical_local_str}' exceeded the {PUSH_FILE_MAX_BYTES}-byte limit"
@@ -255,9 +251,8 @@ pub(super) async fn push_file(ctx: &Arc<RunContext>, a: PushFileArgs) -> ToolRes
         let original_sha = sha256_hex(&orig.data);
         let dir = backups_dir(ctx, &change_id);
         let local_bak = dir.join("step-1.orig");
-        write_private(&local_bak, &orig.data).map_err(|e| {
-            ToolError::Failed(format!("local backup {}: {e}", local_bak.display()))
-        })?;
+        write_private(&local_bak, &orig.data)
+            .map_err(|e| ToolError::Failed(format!("local backup {}: {e}", local_bak.display())))?;
         let remote_dir = format!("{REMOTE_BACKUP_ROOT}/{}/{change_id}", ctx.run_id);
         let remote_bak = format!("{remote_dir}/step-1-{}", safe_artifact_name(&remote_path));
         let bcmd = format!(
@@ -323,7 +318,10 @@ pub(super) async fn push_file(ctx: &Arc<RunContext>, a: PushFileArgs) -> ToolRes
     let plan = ChangePlan {
         change_id: change_id.clone(),
         run_id: ctx.run_id.clone(),
-        title: format!("push {} -> {remote_path} on {}", canonical_local_str, conn.name),
+        title: format!(
+            "push {} -> {remote_path} on {}",
+            canonical_local_str, conn.name
+        ),
         reason: String::new(),
         steps: vec![Step {
             id: "step-1".into(),
@@ -362,7 +360,10 @@ pub(super) async fn push_file(ctx: &Arc<RunContext>, a: PushFileArgs) -> ToolRes
         .as_ref()
         .map(|_| backups_dir(ctx, &change_id).display().to_string());
     let (original_sha256, remote_backup) = match &backup {
-        Some(b) => (Some(b.original_sha256.clone()), Some(b.remote_backup.clone())),
+        Some(b) => (
+            Some(b.original_sha256.clone()),
+            Some(b.remote_backup.clone()),
+        ),
         None => (None, None),
     };
     let edits = backup.into_iter().collect();

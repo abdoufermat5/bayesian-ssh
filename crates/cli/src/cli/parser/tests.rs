@@ -182,7 +182,8 @@ fn forward_agent_flags_parse() {
 
 #[test]
 fn forward_local_and_remote_parse_and_exclude_each_other() {
-    let cli = Cli::try_parse_from(["bssh", "forward", "db01", "-L", "5432:localhost:5432"]).unwrap();
+    let cli =
+        Cli::try_parse_from(["bssh", "forward", "db01", "-L", "5432:localhost:5432"]).unwrap();
     match cli.command {
         Some(Commands::Forward {
             target,
@@ -300,9 +301,16 @@ fn tunnel_subcommands_parse() {
         _ => panic!("expected `tunnel add -R`"),
     }
 
-    let cli =
-        Cli::try_parse_from(["bssh", "tunnel", "add", "socks", "bastion", "-D", "[::1]:1080"])
-            .unwrap();
+    let cli = Cli::try_parse_from([
+        "bssh",
+        "tunnel",
+        "add",
+        "socks",
+        "bastion",
+        "-D",
+        "[::1]:1080",
+    ])
+    .unwrap();
     match cli.command {
         Some(Commands::Tunnel {
             command: TunnelCommands::Add { dynamic, .. },
@@ -342,8 +350,7 @@ fn tunnel_subcommands_parse() {
     );
 
     // `tunnel list`
-    let cli =
-        Cli::try_parse_from(["bssh", "tunnel", "list", "--host", "db01", "--json"]).unwrap();
+    let cli = Cli::try_parse_from(["bssh", "tunnel", "list", "--host", "db01", "--json"]).unwrap();
     match cli.command {
         Some(Commands::Tunnel {
             command: TunnelCommands::List { host, json },
@@ -433,27 +440,14 @@ fn snippet_commands_parse() {
 
     assert!(
         Cli::try_parse_from([
-            "bssh",
-            "snippet",
-            "add",
-            "bad-risk",
-            "uptime",
-            "--risk",
-            "unknown"
+            "bssh", "snippet", "add", "bad-risk", "uptime", "--risk", "unknown"
         ])
         .is_err()
     );
 
     assert!(
         Cli::try_parse_from([
-            "bssh",
-            "snippet",
-            "list",
-            "--tag",
-            "ops",
-            "--query",
-            "nginx",
-            "--json"
+            "bssh", "snippet", "list", "--tag", "ops", "--query", "nginx", "--json"
         ])
         .is_ok()
     );
@@ -523,7 +517,5 @@ fn snippet_commands_parse() {
             .is_err()
     );
     assert!(Cli::try_parse_from(["bssh", "snippet", "export", "-o", "out.json"]).is_ok());
-    assert!(
-        Cli::try_parse_from(["bssh", "snippet", "import", "out.json", "--overwrite"]).is_ok()
-    );
+    assert!(Cli::try_parse_from(["bssh", "snippet", "import", "out.json", "--overwrite"]).is_ok());
 }

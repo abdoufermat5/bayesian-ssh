@@ -652,7 +652,11 @@ fn handoff_queue_is_bounded_and_deduplicates_by_id() {
     let hub = AiHub::new(rec.clone());
 
     for idx in 0..(MAX_PENDING_HANDOFFS + 8) {
-        hub.on_handoff(sample_handoff(&format!("h-{idx:02}"), "run-1", "prod-api-01"));
+        hub.on_handoff(sample_handoff(
+            &format!("h-{idx:02}"),
+            "run-1",
+            "prod-api-01",
+        ));
     }
     // Duplicate id should not evict or emit again.
     hub.on_handoff(sample_handoff("h-39", "run-1", "prod-api-01"));

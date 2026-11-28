@@ -505,17 +505,62 @@ mod tests {
 
     #[test]
     fn requires_confirmation_follows_risk_and_target_count_matrix() {
-        let readonly = Snippet::new("ro".into(), "uptime".into(), None, vec![], vec![], SnippetRisk::Readonly);
-        let mutating = Snippet::new("mut".into(), "systemctl reload nginx".into(), None, vec![], vec![], SnippetRisk::Mutating);
-        let destructive = Snippet::new("dest".into(), "rm -rf /tmp/cache".into(), None, vec![], vec![], SnippetRisk::Destructive);
+        let readonly = Snippet::new(
+            "ro".into(),
+            "uptime".into(),
+            None,
+            vec![],
+            vec![],
+            SnippetRisk::Readonly,
+        );
+        let mutating = Snippet::new(
+            "mut".into(),
+            "systemctl reload nginx".into(),
+            None,
+            vec![],
+            vec![],
+            SnippetRisk::Mutating,
+        );
+        let destructive = Snippet::new(
+            "dest".into(),
+            "rm -rf /tmp/cache".into(),
+            None,
+            vec![],
+            vec![],
+            SnippetRisk::Destructive,
+        );
 
         let empty = HashMap::new();
-        assert!(!preview_engine::render_preview(&readonly, &empty, 1).unwrap().requires_confirmation);
-        assert!(!preview_engine::render_preview(&readonly, &empty, 10).unwrap().requires_confirmation);
-        assert!(!preview_engine::render_preview(&mutating, &empty, 1).unwrap().requires_confirmation);
-        assert!(preview_engine::render_preview(&mutating, &empty, 2).unwrap().requires_confirmation);
-        assert!(preview_engine::render_preview(&destructive, &empty, 1).unwrap().requires_confirmation);
-        assert!(preview_engine::render_preview(&destructive, &empty, 5).unwrap().requires_confirmation);
+        assert!(
+            !preview_engine::render_preview(&readonly, &empty, 1)
+                .unwrap()
+                .requires_confirmation
+        );
+        assert!(
+            !preview_engine::render_preview(&readonly, &empty, 10)
+                .unwrap()
+                .requires_confirmation
+        );
+        assert!(
+            !preview_engine::render_preview(&mutating, &empty, 1)
+                .unwrap()
+                .requires_confirmation
+        );
+        assert!(
+            preview_engine::render_preview(&mutating, &empty, 2)
+                .unwrap()
+                .requires_confirmation
+        );
+        assert!(
+            preview_engine::render_preview(&destructive, &empty, 1)
+                .unwrap()
+                .requires_confirmation
+        );
+        assert!(
+            preview_engine::render_preview(&destructive, &empty, 5)
+                .unwrap()
+                .requires_confirmation
+        );
     }
 
     #[test]

@@ -511,12 +511,7 @@ mod tests {
         (dir, db, config)
     }
 
-    fn seed_session(
-        db: &Database,
-        conn: &Connection,
-        ctx: SessionContext,
-        exit_code: Option<i32>,
-    ) {
+    fn seed_session(db: &Database, conn: &Connection, ctx: SessionContext, exit_code: Option<i32>) {
         let now = Utc::now();
         let session = Session {
             id: Uuid::new_v4(),
@@ -615,7 +610,10 @@ mod tests {
         assert!((dto.score - dto.breakdown.score()).abs() < 1e-9);
         assert_eq!(dto.context.git_root.as_deref(), Some("/home/me/work/api"));
         assert_eq!(dto.context.git_branch.as_deref(), Some("main"));
-        assert_eq!(dto.context.network_context.as_deref(), Some("net:tailscale0"));
+        assert_eq!(
+            dto.context.network_context.as_deref(),
+            Some("net:tailscale0")
+        );
 
         // With a query matching staging-web, staging-web carries a much higher
         // match likelihood than prod-api under any context, and outranks
@@ -670,7 +668,8 @@ mod tests {
         assert_eq!(dto.breakdown.after_prev, None);
         assert!((dto.breakdown.context_factor - 1.0).abs() < f64::EPSILON);
 
-        let err = build_rank_explanation(&db, &config, "does-not-exist", None, RankContext::default());
+        let err =
+            build_rank_explanation(&db, &config, "does-not-exist", None, RankContext::default());
         assert!(err.is_err());
     }
 }

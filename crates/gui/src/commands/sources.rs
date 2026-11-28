@@ -228,8 +228,9 @@ mod tests {
             .expect("azure should be valid");
         assert_eq!(kind, SourceKind::Azure);
 
-        let (_, kind, _) = validate_source_input("hz-fsn", "hetzner", json!({ "address": "public" }))
-            .expect("hetzner should be valid");
+        let (_, kind, _) =
+            validate_source_input("hz-fsn", "hetzner", json!({ "address": "public" }))
+                .expect("hetzner should be valid");
         assert_eq!(kind, SourceKind::Hetzner);
 
         let (_, kind, _) =

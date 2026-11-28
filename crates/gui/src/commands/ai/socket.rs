@@ -149,10 +149,8 @@ fn parse_handoff_message(
 ) -> Result<HandoffRequest, serde_json::Error> {
     let payload = value.get("handoff").unwrap_or(value);
     let raw: RawHandoff = serde_json::from_value(payload.clone())?;
-    let non_empty = |opt: Option<String>| {
-        opt.map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
+    let non_empty =
+        |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     Ok(HandoffRequest {
         id: non_empty(raw.id).unwrap_or_else(|| Uuid::new_v4().to_string()),
         run_id: non_empty(raw.run_id).unwrap_or_else(|| default_run_id.to_string()),

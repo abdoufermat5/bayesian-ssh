@@ -75,8 +75,8 @@ pub(crate) fn parse_cert_at(
     let valid_before = cert.valid_before();
     let expired = now_secs >= valid_before;
     let valid = now_secs >= valid_after && !expired;
-    let seconds_remaining = (valid_before as i128 - now_secs as i128)
-        .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+    let seconds_remaining =
+        (valid_before as i128 - now_secs as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
     Some(UserCertStatus {
         cert_path,
         key_id: cert.key_id().to_string(),
@@ -104,9 +104,9 @@ fn format_ttl(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh::keys::ssh_key::PrivateKey;
     use russh::keys::ssh_key::certificate::{Builder, CertType};
     use russh::keys::ssh_key::private::Ed25519Keypair;
-    use russh::keys::ssh_key::PrivateKey;
 
     fn mint_test_cert(valid_after: u64, valid_before: u64) -> String {
         let ca_kp = Ed25519Keypair::from_seed(&[7u8; 32]);

@@ -87,8 +87,8 @@ fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 fn enrich_ssh_key(key: security::SshKeyInfo) -> SshKeyEntryDto {
-    let cert_status =
-        inspect_user_cert(Path::new(&key.public_key_path)).map(|s| UserCertStatusDto::from_status(&s));
+    let cert_status = inspect_user_cert(Path::new(&key.public_key_path))
+        .map(|s| UserCertStatusDto::from_status(&s));
     SshKeyEntryDto { key, cert_status }
 }
 
@@ -817,7 +817,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pub_path = dir.path().join("id_ed25519.pub");
         let cert_path = dir.path().join("id_ed25519-cert.pub");
-        fs::write(&pub_path, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@host\n").unwrap();
+        fs::write(
+            &pub_path,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@host\n",
+        )
+        .unwrap();
         fs::write(&cert_path, "not-a-valid-openssh-certificate!!!\n").unwrap();
 
         let key = security::SshKeyInfo {

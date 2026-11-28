@@ -162,10 +162,7 @@ impl RunContext {
 
     /// Register an opened ephemeral tunnel, enforcing the hard 4-tunnel cap and starting
     /// the run-TTL deadline reaper if not already running. Returns the new active count.
-    pub fn register_tunnel(
-        self: &Arc<Self>,
-        mut tunnel: ActiveTunnel,
-    ) -> Result<usize, ToolError> {
+    pub fn register_tunnel(self: &Arc<Self>, mut tunnel: ActiveTunnel) -> Result<usize, ToolError> {
         if self.is_stopped() || self.is_paused() || Instant::now() >= self.deadline {
             tunnel.close();
             return Err(ToolError::Denied(
