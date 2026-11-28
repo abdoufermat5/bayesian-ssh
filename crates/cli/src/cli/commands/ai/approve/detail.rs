@@ -59,6 +59,32 @@ pub(super) fn call_body(call: &ToolCall) -> Body {
             )],
             diff: arg("patch").map(String::from),
         },
+        ToolName::PushFile => Body {
+            lines: vec![format!(
+                "pushes {} -> {}",
+                arg("local_path").unwrap_or("local file"),
+                call.path.as_deref().unwrap_or("a file")
+            )],
+            diff: None,
+        },
+        ToolName::FetchArtifact => Body {
+            lines: vec![format!(
+                "fetches {}",
+                call.path.as_deref().unwrap_or("a file")
+            )],
+            diff: None,
+        },
+        ToolName::OpenTunnel => Body {
+            lines: vec![format!(
+                "opens loopback tunnel 127.0.0.1:0 -> {}:{}",
+                arg("remote_host").unwrap_or("remote"),
+                call.args
+                    .get("remote_port")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+            )],
+            diff: None,
+        },
         ToolName::ReadFile | ToolName::SearchLogs => Body {
             lines: vec![match (call.tool, call.path.as_deref().or(arg("path"))) {
                 (ToolName::ReadFile, Some(p)) => format!("read {p}"),

@@ -28,6 +28,12 @@ pub fn kind_word(tool: ToolName) -> &'static str {
         ToolName::Undo => "undo",
         ToolName::RequestAccess => "access",
         ToolName::WaitApproval => "approval",
+        ToolName::HandoffSession => "handoff",
+        ToolName::FetchArtifact => "fetch",
+        ToolName::PushFile => "push",
+        ToolName::OpenTunnel => "tunnel open",
+        ToolName::CloseTunnel => "tunnel close",
+        ToolName::ListSnippets => "snippets",
     }
 }
 
@@ -40,6 +46,8 @@ pub(super) fn is_read(tool: ToolName) -> bool {
             | ToolName::SearchLogs
             | ToolName::RunReadonly
             | ToolName::RunMany
+            | ToolName::FetchArtifact
+            | ToolName::ListSnippets
     )
 }
 

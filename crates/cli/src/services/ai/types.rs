@@ -210,6 +210,10 @@ pub struct Policy {
     pub deny: Vec<String>,
     pub budgets: Budgets,
     pub redact: RedactRules,
+    /// Opt-in flag allowing loopback-only ephemeral tunnels (`open_tunnel` / `close_tunnel`).
+    /// Defaults to `false` across all profiles.
+    #[serde(default)]
+    pub allow_tunnels: bool,
 }
 
 /// What the policy engine knows about the target host.
@@ -289,6 +293,18 @@ pub enum ToolName {
     RequestAccess,
     /// Collect the result of a call that returned `{status: "pending"}`.
     WaitApproval,
+    /// Hand off an investigation to the human operator in the Desktop Console.
+    HandoffSession,
+    /// Download a remote file into the run's artifact directory (hard 25 MiB cap).
+    FetchArtifact,
+    /// Upload a local file to a remote host (backed up for undo).
+    PushFile,
+    /// Open an ephemeral loopback-only local port forward.
+    OpenTunnel,
+    /// Close an active ephemeral tunnel opened during this run.
+    CloseTunnel,
+    /// List saved operator snippets read-only (with secrets redacted).
+    ListSnippets,
 }
 
 impl ToolName {
@@ -301,7 +317,12 @@ impl ToolName {
                 | Self::Service
                 | Self::Run
                 | Self::Undo
+                | Self::PushFile
         )
+    }
+
+    pub fn is_tunnel(self) -> bool {
+        matches!(self, Self::OpenTunnel | Self::CloseTunnel)
     }
 }
 

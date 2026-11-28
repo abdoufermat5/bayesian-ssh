@@ -21,10 +21,16 @@ pub fn name_str(t: ToolName) -> &'static str {
         ToolName::Status => "status",
         ToolName::RequestAccess => "request_access",
         ToolName::WaitApproval => "wait_approval",
+        ToolName::HandoffSession => "handoff_session",
+        ToolName::FetchArtifact => "fetch_artifact",
+        ToolName::PushFile => "push_file",
+        ToolName::OpenTunnel => "open_tunnel",
+        ToolName::CloseTunnel => "close_tunnel",
+        ToolName::ListSnippets => "list_snippets",
     }
 }
 
-pub const ALL_TOOLS: [ToolName; 16] = [
+pub const ALL_TOOLS: [ToolName; 22] = [
     ToolName::ListHosts,
     ToolName::HostInfo,
     ToolName::Observe,
@@ -41,6 +47,12 @@ pub const ALL_TOOLS: [ToolName; 16] = [
     ToolName::Status,
     ToolName::RequestAccess,
     ToolName::WaitApproval,
+    ToolName::HandoffSession,
+    ToolName::FetchArtifact,
+    ToolName::PushFile,
+    ToolName::OpenTunnel,
+    ToolName::CloseTunnel,
+    ToolName::ListSnippets,
 ];
 
 pub fn parse_tool(name: &str) -> Option<ToolName> {

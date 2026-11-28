@@ -1,13 +1,16 @@
 //! The tool list advertised over MCP: schemas, descriptions and annotations.
 
 use super::inputs::{
-    ChangeIdArgs, EditFileArgs, HostArgs, ListHostsArgs, NoArgs, ObserveArgs, ReadFileArgs,
-    RequestAccessArgs, RunArgs, RunManyArgs, SearchLogsArgs, ServiceArgs, WaitApprovalArgs,
+    ChangeIdArgs, CloseTunnelArgs, EditFileArgs, FetchArtifactArgs, HandoffSessionArgs, HostArgs,
+    ListHostsArgs, ListSnippetsArgs, NoArgs, ObserveArgs, OpenTunnelArgs, PushFileArgs,
+    ReadFileArgs, RequestAccessArgs, RunArgs, RunManyArgs, SearchLogsArgs, ServiceArgs,
+    WaitApprovalArgs,
 };
 use super::names::name_str;
 use super::outputs::{
-    AccessOut, ApplyOut, EditOut, ExecOut, FileOut, HostInfoOut, HostListOut, ObserveOut,
-    ProposeOut, RunManyOut, ServiceOut, StatusOut, UndoOut, WaitApprovalOut,
+    AccessOut, ApplyOut, CloseTunnelOut, EditOut, ExecOut, FetchArtifactOut, FileOut, HandoffOut,
+    HostInfoOut, HostListOut, ObserveOut, OpenTunnelOut, ProposeOut, PushFileOut, RunManyOut,
+    ServiceOut, SnippetListOut, StatusOut, UndoOut, WaitApprovalOut,
 };
 use crate::services::ai::plan::ProposeInput;
 use crate::services::ai::types::ToolName;
@@ -207,6 +210,51 @@ pub fn definitions() -> Vec<Tool> {
             ToolName::WaitApproval,
             "Collect the result of a call that returned {status: \"pending\"}: pass its request_id. Blocks up to 50 s, then returns pending again. The approved action runs exactly once.",
             read_ann("Wait for an approval", Reach::Local),
+        ),
+        def::<HandoffSessionArgs, HandoffOut>(
+            ToolName::HandoffSession,
+            "Hand off an investigation on a host to the human operator in the bssh Desktop Console. Logs a signed audit event and sends a notification over AI IPC if connected. Any suggested_command is pre-filled without auto-executing.",
+            read_ann("Hand off session to operator", Reach::Local),
+        ),
+        def::<FetchArtifactArgs, FetchArtifactOut>(
+            ToolName::FetchArtifact,
+            "Download a remote file into this run's local artifacts directory with a hard 25 MiB streaming cap. Enforces read_paths and deny_paths, resolves remote symlinks, and returns the local path, size, and SHA-256.",
+            read_ann("Fetch remote artifact", Reach::Remote),
+        ),
+        def::<PushFileArgs, PushFileOut>(
+            ToolName::PushFile,
+            "Upload a local file to a remote host. Hidden in observe mode; rejects sensitive local paths, enforces remote write_paths and deny_paths, requires approval, consumes change budget, and backs up existing remote targets for undo.",
+            write_ann(
+                "Push file to host",
+                Harm::Destructive,
+                Repeat::Once,
+                Reach::Remote,
+            ),
+        ),
+        def::<OpenTunnelArgs, OpenTunnelOut>(
+            ToolName::OpenTunnel,
+            "Open an ephemeral loopback-only (127.0.0.1:0) local port forward through an SSH host. Requires policy.allow_tunnels = true, capped at 4 active tunnels per run, and automatically torn down on run stop, timeout, or circuit-breaker pause.",
+            write_ann(
+                "Open loopback tunnel",
+                Harm::Additive,
+                Repeat::Once,
+                Reach::Remote,
+            ),
+        ),
+        def::<CloseTunnelArgs, CloseTunnelOut>(
+            ToolName::CloseTunnel,
+            "Close an active ephemeral loopback tunnel opened during this run by tunnel_id.",
+            write_ann(
+                "Close loopback tunnel",
+                Harm::Additive,
+                Repeat::Idempotent,
+                Reach::Local,
+            ),
+        ),
+        def::<ListSnippetsArgs, SnippetListOut>(
+            ToolName::ListSnippets,
+            "List saved operator command snippets and runbooks read-only (optional tag/query filter). Secrets in snippet bodies are redacted. Use existing policy-gated tools to run commands.",
+            read_ann("List saved snippets", Reach::Local),
         ),
     ]
 }

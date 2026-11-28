@@ -331,9 +331,12 @@ fn observe_profile_advertises_no_change_tools() {
         "propose_change",
         "apply_change",
         "edit_file",
+        "push_file",
         "service",
         "run",
         "undo",
+        "open_tunnel",
+        "close_tunnel",
     ] {
         assert!(!names.iter().any(|n| n == hidden), "{hidden} advertised");
     }
@@ -342,6 +345,9 @@ fn observe_profile_advertises_no_change_tools() {
         "run_readonly",
         "request_access",
         "wait_approval",
+        "handoff_session",
+        "fetch_artifact",
+        "list_snippets",
     ] {
         assert!(names.iter().any(|n| n == kept), "{kept} missing");
     }

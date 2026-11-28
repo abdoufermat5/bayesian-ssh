@@ -9,6 +9,7 @@ use crate::services::ai::audit::LocalAudit;
 use crate::services::ai::exec::AiExecutor;
 use crate::services::ai::mcp::files::{FileAccess, SftpFiles};
 use crate::services::ai::mcp::server::McpElicitor;
+use crate::services::ai::mcp::tunnels::{ActiveTunnel, TransportTunnelOpener, TunnelOpener};
 use crate::services::ai::mcp::util::{now_rfc3339, parse_duration};
 use crate::services::ai::plan::PlanStore;
 use crate::services::ai::policy::DefaultPolicyEngine;
@@ -41,6 +42,8 @@ pub struct RunDeps {
     pub scope: ScopeFn,
     /// MCP elicitation hook (stdio). The server stores the client's peer in it on initialize.
     pub elicitor: Option<Arc<McpElicitor>>,
+    /// Ephemeral loopback-only local port forward opener (`open_tunnel` / `close_tunnel`).
+    pub tunnels: Arc<dyn TunnelOpener>,
 }
 
 pub(super) struct AccessGrant {
@@ -97,6 +100,11 @@ pub struct RunContext {
     pub(super) access: Mutex<Vec<AccessGrant>>,
     pub(super) pending: Mutex<HashMap<String, PendingInfo>>,
     pub(super) changes_used: AtomicU32,
+    /// Ephemeral loopback tunnels opened by this run, keyed by `tunnel_id`.
+    /// Forcibly torn down on stop, timeout, circuit-breaker pause, or drop.
+    pub(super) tunnels: Mutex<HashMap<String, ActiveTunnel>>,
+    /// Ensures at most one TTL reaper task is spawned per run for active tunnels.
+    pub(super) tunnel_reaper_started: AtomicBool,
 }
 
 impl RunContext {
@@ -163,6 +171,8 @@ impl RunContext {
             access: Mutex::new(Vec::new()),
             pending: Mutex::new(HashMap::new()),
             changes_used: AtomicU32::new(0),
+            tunnels: Mutex::new(HashMap::new()),
+            tunnel_reaper_started: AtomicBool::new(false),
         })
     }
 
@@ -206,6 +216,7 @@ impl RunContext {
             audit,
             scope: Arc::new(policy::host_in_scope),
             elicitor: Some(elicitor),
+            tunnels: Arc::new(TransportTunnelOpener::new(&config)),
         };
         let ctx = Self::with_run_id(run_id, config, policy_name.to_string(), policy, deps);
         ctx.enable_async_approvals();

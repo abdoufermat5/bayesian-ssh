@@ -70,7 +70,8 @@ fn a_clean_policy_has_no_warnings() {
         "read_paths":["/srv/**"],
         "deny":["reboot"],
         "budgets":{"calls_per_min":10,"changes_per_run":2,"run_ttl":"1h","max_denials_per_min":3},
-        "redact":{"vault_secrets":true,"patterns":"off"}
+        "redact":{"vault_secrets":true,"patterns":"off"},
+        "allow_tunnels":true
     }}}}"#;
     let config =
         config_with(r#"{"policies":{"prod":{"profile":"operate","scope":{"tags":["prod"]}}}}"#);

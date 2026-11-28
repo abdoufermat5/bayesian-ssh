@@ -24,6 +24,9 @@ pub(super) fn kind_word(r: &ApprovalRequest) -> &'static str {
             ToolName::Run => "run",
             ToolName::Service => "service",
             ToolName::EditFile => "edit",
+            ToolName::PushFile => "push",
+            ToolName::FetchArtifact => "fetch",
+            ToolName::OpenTunnel => "tunnel",
             ToolName::ApplyChange => "apply",
             ToolName::Undo => "undo",
             _ => "call",
@@ -135,6 +138,27 @@ pub(super) fn call_title(call: &ToolCall) -> String {
             Some(p) => format!("Edit {p}{on}"),
             None => format!("Edit a file{on}"),
         },
+        ToolName::PushFile => match &call.path {
+            Some(p) => format!("Push file to {p}{on}"),
+            None => format!("Push a file{on}"),
+        },
+        ToolName::FetchArtifact => match &call.path {
+            Some(p) => format!("Fetch artifact {p}{on}"),
+            None => format!("Fetch an artifact{on}"),
+        },
+        ToolName::OpenTunnel => {
+            let rhost = call
+                .args
+                .get("remote_host")
+                .and_then(|v| v.as_str())
+                .unwrap_or("remote");
+            let rport = call
+                .args
+                .get("remote_port")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            format!("Open loopback tunnel to {rhost}:{rport}{on}")
+        }
         ToolName::Run => format!("Run a command{on}"),
         ToolName::RunReadonly | ToolName::RunMany => format!("Run a read-only command{on}"),
         ToolName::ReadFile => match &call.path {

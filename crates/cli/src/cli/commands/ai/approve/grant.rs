@@ -15,7 +15,7 @@ pub(super) fn build_grant(r: &ApprovalRequest, minutes: u32) -> Option<Grant> {
     // offering `*` here would only promise something that is then rejected.
     let hosts = call.host.clone()?;
     let target = match call.tool {
-        ToolName::EditFile => call.path.clone(),
+        ToolName::EditFile | ToolName::PushFile | ToolName::FetchArtifact => call.path.clone(),
         ToolName::Service => call
             .args
             .get("unit")

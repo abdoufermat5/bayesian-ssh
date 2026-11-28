@@ -15,6 +15,7 @@ const POLICY_FIELDS: &[&str] = &[
     "deny",
     "budgets",
     "redact",
+    "allow_tunnels",
 ];
 /// Fields serde reads from [`Scope`](super::super::types::Scope).
 const SCOPE_FIELDS: &[&str] = &["tags", "hosts"];

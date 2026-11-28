@@ -23,10 +23,10 @@ pub(crate) fn instructions(ctx: &RunContext) -> String {
     ));
     if ctx.policy.profile == Profile::Observe {
         s.push_str(
-            " It is read-only: propose_change, apply_change, edit_file, service, run and undo \
-             are disabled. Ask the user to reinstall the agent with a policy that uses the \
-             operate profile (`bssh ai policy list` shows the policies; `bssh ai install \
-             <client> --policy <name>` picks one).",
+            " It is read-only: propose_change, apply_change, edit_file, push_file, service, run, \
+             undo, open_tunnel and close_tunnel are disabled. Ask the user to reinstall the agent \
+             with a policy that uses the operate profile (`bssh ai policy list` shows the policies; \
+             `bssh ai install <client> --policy <name>` picks one).",
         );
     }
     s.push_str(
@@ -46,8 +46,8 @@ fn profile_name(profile: &Profile) -> &'static str {
     }
 }
 
-/// The tools a run advertises. The observe profile cannot change anything, so change tools
-/// are hidden; calling one anyway still returns the profile's denial.
+/// The tools a run advertises. The observe profile cannot change anything or open tunnels,
+/// so mutating and tunnel tools are hidden; calling one anyway still returns the profile's denial.
 pub(crate) fn tools_for(profile: &Profile, all: &[rmcp::model::Tool]) -> Vec<rmcp::model::Tool> {
     if *profile != Profile::Observe {
         return all.to_vec();
@@ -56,7 +56,15 @@ pub(crate) fn tools_for(profile: &Profile, all: &[rmcp::model::Tool]) -> Vec<rmc
         .filter(|t| {
             !matches!(
                 t.name.as_ref(),
-                "propose_change" | "apply_change" | "edit_file" | "service" | "run" | "undo"
+                "propose_change"
+                    | "apply_change"
+                    | "edit_file"
+                    | "push_file"
+                    | "service"
+                    | "run"
+                    | "undo"
+                    | "open_tunnel"
+                    | "close_tunnel"
             )
         })
         .cloned()

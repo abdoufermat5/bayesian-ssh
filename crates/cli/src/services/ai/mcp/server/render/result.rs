@@ -41,6 +41,66 @@ pub fn render_tool_result(tool: &str, v: &Value) -> String {
         "undo" => render_undo(v, &tag),
         "request_access" => render_access(v),
         "wait_approval" => render_wait_approval(v),
+        "handoff_session" => {
+            let status = v["status"].as_str().unwrap_or("logged");
+            let id = v["handoff_id"].as_str().unwrap_or("-");
+            let host = v["host"].as_str().unwrap_or("-");
+            let note = v["note"].as_str().unwrap_or("");
+            format!("Handoff {id} on {host} ({status}).\n{note}")
+        }
+        "fetch_artifact" => {
+            let host = v["host"].as_str().unwrap_or("-");
+            let remote = v["remote_path"].as_str().unwrap_or("");
+            let local = v["path"].as_str().unwrap_or("");
+            let bytes = v["bytes"].as_u64().unwrap_or(0);
+            let sha = v["sha256"].as_str().unwrap_or("");
+            format!("Fetched {host}:{remote} -> {local} ({bytes} bytes, sha256 {sha}).")
+        }
+        "push_file" => {
+            let change_id = v["change_id"].as_str().unwrap_or("-");
+            let host = v["host"].as_str().unwrap_or("-");
+            let remote = v["remote_path"].as_str().unwrap_or("");
+            let bytes = v["bytes"].as_u64().unwrap_or(0);
+            format!(
+                "Pushed {bytes} bytes to {host}:{remote}\nTo roll back, call undo with change_id '{change_id}'."
+            )
+        }
+        "open_tunnel" => {
+            let id = v["tunnel_id"].as_str().unwrap_or("-");
+            let host = v["host"].as_str().unwrap_or("-");
+            let local_addr = v["local_addr"].as_str().unwrap_or("127.0.0.1");
+            let rhost = v["remote_host"].as_str().unwrap_or("");
+            let rport = v["remote_port"].as_u64().unwrap_or(0);
+            format!(
+                "Opened loopback tunnel {id} via {host}: {local_addr} -> {rhost}:{rport}."
+            )
+        }
+        "close_tunnel" => {
+            let id = v["tunnel_id"].as_str().unwrap_or("-");
+            let active = v["active_tunnels"].as_u64().unwrap_or(0);
+            format!("Closed tunnel {id} ({active} active remaining).")
+        }
+        "list_snippets" => {
+            let count = v["count"].as_u64().unwrap_or(0);
+            if count == 0 {
+                "no saved snippets".to_string()
+            } else {
+                let mut lines = Vec::new();
+                if let Some(arr) = v["snippets"].as_array() {
+                    for s in arr {
+                        let name = s["name"].as_str().unwrap_or("-");
+                        let risk = s["risk"].as_str().unwrap_or("readonly");
+                        let desc = s["description"].as_str().unwrap_or("");
+                        if desc.is_empty() {
+                            lines.push(format!("{name} · {risk}"));
+                        } else {
+                            lines.push(format!("{name} · {risk} · {desc}"));
+                        }
+                    }
+                }
+                lines.join("\n")
+            }
+        }
         _ => {
             if v.get("untrusted_data").is_some() {
                 render_observe(v, &tag)

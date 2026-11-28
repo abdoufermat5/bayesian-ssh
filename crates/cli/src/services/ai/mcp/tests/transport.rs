@@ -40,18 +40,24 @@ async fn mcp_round_trip_over_a_duplex_pipe() {
     );
 
     let tools = client.list_all_tools().await.unwrap();
-    // The observe profile hides the change tools.
-    assert_eq!(tools.len(), 10);
+    // The observe profile hides the mutating and tunnel tools.
+    assert_eq!(tools.len(), 13);
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     for hidden in [
         "propose_change",
         "apply_change",
         "edit_file",
+        "push_file",
         "service",
         "run",
         "undo",
+        "open_tunnel",
+        "close_tunnel",
     ] {
         assert!(!names.contains(&hidden), "{hidden} is hidden from observe");
+    }
+    for visible in ["handoff_session", "fetch_artifact", "list_snippets"] {
+        assert!(names.contains(&visible), "{visible} is visible in observe");
     }
     assert!(
         tools

@@ -2,9 +2,11 @@
 
 use super::error::{ResumeError, ToolError};
 use super::run_context::RunContext;
+use crate::services::ai::mcp::tunnels::{ActiveTunnel, MAX_ACTIVE_TUNNELS};
 use crate::services::ai::mcp::util::sha256_hex;
 use crate::services::ai::types::AiEvent;
 use anyhow::Result;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tokio::sync::broadcast;
@@ -17,6 +19,12 @@ impl RunContext {
 
     pub fn events(&self) -> broadcast::Sender<AiEvent> {
         self.events.clone()
+    }
+
+    /// True when at least one IPC client (Desktop app or `bssh ai watch`) or local listener
+    /// is currently subscribed to the run's live event stream.
+    pub fn has_event_subscribers(&self) -> bool {
+        self.events.receiver_count() > 0
     }
 
     pub fn client(&self) -> String {
@@ -61,10 +69,11 @@ impl RunContext {
         }
     }
 
-    /// Kill switch: no more calls succeed, the transport shuts down.
+    /// Kill switch: no more calls succeed, active tunnels are torn down, the transport shuts down.
     pub fn stop(&self, reason: &str) {
         self.stopped.store(true, Ordering::SeqCst);
         self.stop_tx.send_replace(true);
+        self.close_all_tunnels();
         self.end(reason);
     }
 
@@ -127,11 +136,13 @@ impl RunContext {
     }
 
     /// Pause the run after the circuit breaker tripped. Calls are refused (except `status`
-    /// and `wait_approval`) until [`resume`](Self::resume); the run is not stopped.
+    /// and `wait_approval`) until [`resume`](Self::resume); active tunnels are forcibly torn
+    /// down immediately, while the run itself is not permanently stopped.
     pub(super) fn pause(&self, reason: String) {
         if self.paused.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.close_all_tunnels();
         if let Ok(mut r) = self.pause_reason.lock() {
             *r = Some(reason.clone());
         }
@@ -142,6 +153,90 @@ impl RunContext {
         if let Err(e) = self.emit(&ev) {
             warn!("audit Paused: {e:#}");
         }
+    }
+
+    /// Number of currently active ephemeral tunnels in this run.
+    pub fn active_tunnel_count(&self) -> usize {
+        self.tunnels.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Register an opened ephemeral tunnel, enforcing the hard 4-tunnel cap and starting
+    /// the run-TTL deadline reaper if not already running. Returns the new active count.
+    pub fn register_tunnel(
+        self: &Arc<Self>,
+        mut tunnel: ActiveTunnel,
+    ) -> Result<usize, ToolError> {
+        if self.is_stopped() || self.is_paused() || Instant::now() >= self.deadline {
+            tunnel.close();
+            return Err(ToolError::Denied(
+                "cannot register tunnel: the run is no longer active".into(),
+            ));
+        }
+        let count = {
+            let mut map = self
+                .tunnels
+                .lock()
+                .map_err(|_| ToolError::Failed("internal tunnel lock poisoned".into()))?;
+            if map.len() >= MAX_ACTIVE_TUNNELS {
+                tunnel.close();
+                return Err(ToolError::Denied(format!(
+                    "tunnel limit reached: at most {MAX_ACTIVE_TUNNELS} active tunnels per run"
+                )));
+            }
+            map.insert(tunnel.tunnel_id.clone(), tunnel);
+            map.len()
+        };
+        self.ensure_tunnel_reaper();
+        Ok(count)
+    }
+
+    /// Close a single active tunnel by id. Returns the remaining active tunnel count.
+    pub fn close_tunnel(&self, tunnel_id: &str) -> Result<usize, ToolError> {
+        let mut map = self
+            .tunnels
+            .lock()
+            .map_err(|_| ToolError::Failed("internal tunnel lock poisoned".into()))?;
+        let Some(mut handle) = map.remove(tunnel_id) else {
+            return Err(ToolError::Invalid(format!(
+                "unknown or already closed tunnel '{tunnel_id}'"
+            )));
+        };
+        handle.close();
+        Ok(map.len())
+    }
+
+    /// Forcibly close and remove every active tunnel belonging to this run.
+    pub fn close_all_tunnels(&self) -> usize {
+        let drained: Vec<ActiveTunnel> = match self.tunnels.lock() {
+            Ok(mut map) => map.drain().map(|(_, t)| t).collect(),
+            Err(poisoned) => poisoned.into_inner().drain().map(|(_, t)| t).collect(),
+        };
+        let n = drained.len();
+        for mut t in drained {
+            t.close();
+        }
+        n
+    }
+
+    /// Spawn a background timer that closes all active tunnels if the run TTL expires even
+    /// while the agent is idle.
+    fn ensure_tunnel_reaper(self: &Arc<Self>) {
+        if self.tunnel_reaper_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let deadline = tokio::time::Instant::from_std(self.deadline);
+        let mut stop_rx = self.stop_tx.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    if let Some(ctx) = weak.upgrade() {
+                        ctx.stop("run TTL reached");
+                    }
+                }
+                _ = stop_rx.changed() => {}
+            }
+        });
     }
 
     /// Clear a circuit-breaker pause and the denial window. Stop is final, so a stopped run
@@ -173,5 +268,11 @@ impl RunContext {
             warn!("audit Resumed: {e:#}");
         }
         Ok(())
+    }
+}
+
+impl Drop for RunContext {
+    fn drop(&mut self) {
+        self.close_all_tunnels();
     }
 }

@@ -71,7 +71,7 @@ pub(super) async fn observe_tool(ctx: &Arc<RunContext>, a: ObserveArgs) -> ToolR
 
 /// Why a `read_file` target could not be resolved on the host.
 #[derive(Debug, thiserror::Error)]
-enum ResolveError {
+pub(super) enum ResolveError {
     #[error("could not resolve the path: {0}")]
     Exec(String),
     #[error("could not resolve the path: timed out")]
@@ -92,7 +92,7 @@ enum ResolveError {
 /// directory could point at a secret. The target is resolved first and the read then uses
 /// the resolved path. Anything but one absolute path back is an error: a caller decides
 /// that as a refusal, never as an allow.
-async fn resolve_path(
+pub(super) async fn resolve_path(
     ctx: &Arc<RunContext>,
     conn: &Connection,
     path: &str,

@@ -109,14 +109,14 @@ impl PlanStore {
     }
 }
 
-pub(super) fn backups_dir(ctx: &RunContext, change_id: &str) -> PathBuf {
+pub(crate) fn backups_dir(ctx: &RunContext, change_id: &str) -> PathBuf {
     ai_dir(&ctx.config)
         .join("backups")
         .join(&ctx.run_id)
         .join(change_id)
 }
 
-pub(super) fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)]
@@ -135,7 +135,7 @@ pub(super) fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Res
 }
 
 /// Best effort: the change record (no file contents) next to the backups.
-pub(super) fn persist_record(ctx: &RunContext, change_id: &str) {
+pub(crate) fn persist_record(ctx: &RunContext, change_id: &str) {
     let Some(entry) = ctx.plans.get(change_id) else {
         return;
     };

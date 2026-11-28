@@ -28,6 +28,7 @@ pub mod http;
 pub mod server;
 mod stdio;
 pub mod tools;
+pub mod tunnels;
 pub mod util;
 
 #[cfg(test)]
@@ -36,7 +37,11 @@ pub(crate) mod testkit;
 mod tests;
 
 pub use context::{DbHosts, HostSource, RunContext, RunDeps, ScopeFn, StaticHosts, ToolError};
-pub use files::{FileAccess, FileRead, SftpFiles};
+pub use files::{ArtifactDownload, FileAccess, FileRead, SftpFiles};
 pub use http::RmcpBackend;
 pub use server::{BsshMcp, McpElicitor, build_server};
 pub use stdio::serve_stdio;
+pub use tunnels::{
+    ActiveTunnel, LOOPBACK_BIND, MAX_ACTIVE_TUNNELS, OpenedTunnel, TransportTunnelOpener,
+    TunnelOpener,
+};

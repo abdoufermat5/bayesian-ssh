@@ -49,8 +49,11 @@ pub(super) fn tier_for(
     if two_person {
         return Tier::TwoPerson;
     }
-    // `edit_file` and `service` have no shell command to analyze; both are undoable.
-    let reversible_tool = matches!(call.tool, ToolName::EditFile | ToolName::Service);
+    // `edit_file`, `push_file`, and `service` have no shell command to analyze; all are undoable.
+    let reversible_tool = matches!(
+        call.tool,
+        ToolName::EditFile | ToolName::PushFile | ToolName::Service
+    );
     let in_client = host.tags_trusted
         && policy
             .approval

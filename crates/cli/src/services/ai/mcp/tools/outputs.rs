@@ -213,3 +213,100 @@ pub struct WaitApprovalOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
 }
+
+#[derive(Serialize, JsonSchema)]
+pub struct HandoffOut {
+    /// `sent` when a Desktop app or watcher was connected over AI IPC, otherwise `logged`.
+    pub status: String,
+    pub handoff_id: String,
+    pub host: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_command: Option<String>,
+    pub note: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FetchArtifactOut {
+    pub host: String,
+    pub remote_path: String,
+    /// Local path inside `<ai_dir>/runs/<run_id>/artifacts/`.
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct PushFileOut {
+    pub change_id: String,
+    pub host: String,
+    pub local_path: String,
+    pub remote_path: String,
+    pub status: String,
+    pub bytes: u64,
+    pub new_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_backup: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_point: Option<String>,
+    pub next: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct OpenTunnelOut {
+    pub tunnel_id: String,
+    pub host: String,
+    /// Always `127.0.0.1`.
+    pub bind_host: String,
+    /// OS-assigned ephemeral loopback port.
+    pub local_port: u16,
+    /// Full local endpoint (`127.0.0.1:<local_port>`).
+    pub local_addr: String,
+    pub remote_host: String,
+    pub remote_port: u16,
+    pub active_tunnels: usize,
+    pub max_tunnels: usize,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct CloseTunnelOut {
+    pub tunnel_id: String,
+    pub status: String,
+    pub active_tunnels: usize,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct SnippetParamOut {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    pub required: bool,
+    pub choices: Vec<String>,
+    pub raw: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct SnippetEntryOut {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub body: String,
+    pub params: Vec<SnippetParamOut>,
+    pub tags: Vec<String>,
+    pub risk: String,
+    pub usage_count: u64,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct SnippetListOut {
+    pub snippets: Vec<SnippetEntryOut>,
+    pub count: usize,
+    pub redactions: Vec<RedactionOut>,
+}

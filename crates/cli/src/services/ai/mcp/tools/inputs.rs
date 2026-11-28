@@ -139,3 +139,67 @@ pub struct WaitApprovalArgs {
     /// The request_id from a `{status: "pending"}` result.
     pub request_id: String,
 }
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffSessionArgs {
+    /// Target host name from list_hosts.
+    pub host: String,
+    /// Brief operator-facing summary of findings and why handoff is requested.
+    pub summary: String,
+    /// Optional absolute working directory to open on the remote host.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Optional command to pre-fill in the Desktop Console (never auto-executed).
+    #[serde(default)]
+    pub suggested_command: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FetchArtifactArgs {
+    /// Target host name from list_hosts.
+    pub host: String,
+    /// Absolute remote file path to download (capped at 25 MiB).
+    pub remote_path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PushFileArgs {
+    /// Target host name from list_hosts.
+    pub host: String,
+    /// Absolute local file path to upload.
+    pub local_path: String,
+    /// Absolute remote destination path (enforces write_paths and deny_paths).
+    pub remote_path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenTunnelArgs {
+    /// SSH host name from list_hosts through which to forward traffic.
+    pub host: String,
+    /// Destination host reachable from the SSH server (e.g. `127.0.0.1`).
+    pub remote_host: String,
+    /// Destination TCP port (1..=65535).
+    pub remote_port: u16,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloseTunnelArgs {
+    /// Tunnel id returned by `open_tunnel`.
+    pub tunnel_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListSnippetsArgs {
+    /// Only snippets carrying this tag.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Substring match across snippet name, description, body, or tags.
+    #[serde(default)]
+    pub query: Option<String>,
+}

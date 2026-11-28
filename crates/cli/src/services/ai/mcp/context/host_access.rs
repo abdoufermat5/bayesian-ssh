@@ -136,6 +136,25 @@ impl RunContext {
         policy::tags_trusted(&self.config.ai.trusted_tag_sources, conn, source.as_deref())
     }
 
+    /// Build [`HostFacts`] from local inventory metadata without opening an SSH probe.
+    /// Used by non-executing tools such as `handoff_session`.
+    pub fn host_facts_local(&self, conn: &Connection) -> HostFacts {
+        let source = self.source_name(conn);
+        HostFacts {
+            name: conn.name.clone(),
+            tags: conn.tags.clone(),
+            tags_trusted: policy::tags_trusted(
+                &self.config.ai.trusted_tag_sources,
+                conn,
+                source.as_deref(),
+            )
+            .is_trusted(),
+            tag_source: source,
+            enforcement: Enforcement::default(),
+            probe_error: None,
+        }
+    }
+
     /// Set a host's enforcement without probing it (gateway-side knowledge, tests).
     pub async fn prime_enforcement(&self, host: &str, e: Enforcement) {
         self.facts.lock().await.insert(host.to_string(), e);

@@ -10,6 +10,7 @@
 use super::context::{DbHosts, RunContext, RunDeps};
 use super::files::SftpFiles;
 use super::server::build_server;
+use super::tunnels::TransportTunnelOpener;
 use crate::services::ai::analyzer::ShellAnalyzer;
 use crate::services::ai::audit::LocalAudit;
 use crate::services::ai::exec::AiExecutor;
@@ -94,6 +95,7 @@ impl GatewayRuns {
             scope: Arc::new(policy::host_in_scope),
             // Nobody sits at an unattended agent's client: approvals go out of band.
             elicitor: None,
+            tunnels: Arc::new(TransportTunnelOpener::new(&gw.config)),
         };
         let ctx = RunContext::new(gw.config.clone(), gw.policy_name.clone(), policy, deps);
         ctx.enable_async_approvals();

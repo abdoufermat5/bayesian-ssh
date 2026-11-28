@@ -16,6 +16,8 @@ pub(super) fn needs_host(tool: ToolName) -> bool {
             // tags. `wait_approval` never reaches the engine with a host.
             | ToolName::RunMany
             | ToolName::WaitApproval
+            | ToolName::CloseTunnel
+            | ToolName::ListSnippets
     )
 }
 
@@ -32,7 +34,10 @@ pub(super) fn grant_matches(g: &Grant, call: &ToolCall, host: &str) -> bool {
         None => true,
         Some(pat) => {
             let subject = match call.tool {
-                ToolName::EditFile | ToolName::ReadFile => call.path.as_deref().map(normalize_path),
+                ToolName::EditFile
+                | ToolName::ReadFile
+                | ToolName::FetchArtifact
+                | ToolName::PushFile => call.path.as_deref().map(normalize_path),
                 ToolName::Service => call
                     .args
                     .get("unit")
@@ -40,7 +45,10 @@ pub(super) fn grant_matches(g: &Grant, call: &ToolCall, host: &str) -> bool {
                     .map(String::from),
                 _ => call.command.clone(),
             };
-            let mode = if call.tool == ToolName::EditFile {
+            let mode = if matches!(
+                call.tool,
+                ToolName::EditFile | ToolName::FetchArtifact | ToolName::PushFile
+            ) {
                 GlobMode::Path
             } else {
                 GlobMode::Text

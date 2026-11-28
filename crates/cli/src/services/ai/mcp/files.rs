@@ -15,9 +15,12 @@ use crate::services::transport::{
     ExecOptions, LimitedOutput, RusshTransport, SshTransport, SubprocessTransport, TransportKind,
     pick_kind,
 };
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use base64::Engine;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -28,6 +31,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Above this, the base64 payload does not belong on a command line.
 const EXEC_WRITE_MAX: usize = 512 * 1024;
+/// Chunk size used when streaming artifacts to disk.
+const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct FileRead {
@@ -37,6 +42,13 @@ pub struct FileRead {
     pub size: u64,
     /// Unix permission bits when known.
     pub mode: Option<u32>,
+}
+
+/// Result of streaming a remote artifact onto local disk under a hard byte cap.
+#[derive(Debug, Clone)]
+pub struct ArtifactDownload {
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 #[async_trait]
@@ -57,6 +69,128 @@ pub trait FileAccess: Send + Sync {
         data: &[u8],
         mode: Option<u32>,
     ) -> Result<()>;
+
+    /// Stream `path` into `dest` in bounded chunks, aborting early if the file exceeds
+    /// `max_bytes`. Never leaves a partial file at `dest` on failure.
+    async fn download_capped(
+        &self,
+        conn: &Connection,
+        path: &str,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> Result<ArtifactDownload> {
+        let mut sink = ArtifactTempFile::create(dest)?;
+        let mut offset = 0u64;
+        loop {
+            let remaining = max_bytes.saturating_sub(offset);
+            // Ask for at most one byte past the cap so a growing file is caught immediately.
+            let want = (remaining.saturating_add(1)).min(STREAM_CHUNK_BYTES as u64) as usize;
+            let chunk = self.read(conn, path, offset, want).await?;
+            if chunk.size > max_bytes {
+                bail!(
+                    "{path} is {} bytes, exceeding the {max_bytes}-byte artifact cap",
+                    chunk.size
+                );
+            }
+            if offset.saturating_add(chunk.data.len() as u64) > max_bytes {
+                bail!("{path} exceeded the {max_bytes}-byte artifact cap while streaming");
+            }
+            if chunk.data.is_empty() {
+                break;
+            }
+            sink.write_chunk(&chunk.data)?;
+            offset = offset.saturating_add(chunk.data.len() as u64);
+            if offset >= chunk.size {
+                break;
+            }
+        }
+        sink.finish()
+    }
+}
+
+/// Private (0600) temp file next to `dest` that deletes itself on drop unless committed.
+struct ArtifactTempFile {
+    tmp_path: PathBuf,
+    dest: PathBuf,
+    file: Option<std::fs::File>,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl ArtifactTempFile {
+    fn create(dest: &Path) -> Result<Self> {
+        let parent = dest
+            .parent()
+            .ok_or_else(|| anyhow!("artifact path has no parent: {}", dest.display()))?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create {}", parent.display()))?;
+        crate::config::enforce_secure_dir(parent);
+        let name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("artifact");
+        let tmp_path = parent.join(format!(".{name}.part-{}", uuid::Uuid::new_v4().simple()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("create {}", tmp_path.display()))?;
+        crate::config::enforce_secure_file(&tmp_path);
+        Ok(Self {
+            tmp_path,
+            dest: dest.to_path_buf(),
+            file: Some(file),
+            hasher: Sha256::new(),
+            bytes: 0,
+        })
+    }
+
+    fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        let f = self
+            .file
+            .as_mut()
+            .ok_or_else(|| anyhow!("artifact temp file already closed"))?;
+        f.write_all(data)
+            .with_context(|| format!("write {}", self.tmp_path.display()))?;
+        self.hasher.update(data);
+        self.bytes = self.bytes.saturating_add(data.len() as u64);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<ArtifactDownload> {
+        if let Some(mut f) = self.file.take() {
+            f.flush()
+                .with_context(|| format!("flush {}", self.tmp_path.display()))?;
+        }
+        std::fs::rename(&self.tmp_path, &self.dest).with_context(|| {
+            format!(
+                "move {} to {}",
+                self.tmp_path.display(),
+                self.dest.display()
+            )
+        })?;
+        crate::config::enforce_secure_file(&self.dest);
+        let digest: String = self
+            .hasher
+            .finalize_reset()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok(ArtifactDownload {
+            bytes: self.bytes,
+            sha256: digest,
+        })
+    }
+}
+
+impl Drop for ArtifactTempFile {
+    fn drop(&mut self) {
+        if self.file.take().is_some() {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 /// SFTP when the built-in transport can reach the host; `ssh` + `dd`/`base64` when it cannot.
@@ -291,6 +425,82 @@ impl FileAccess for SftpFiles {
             .map_err(|_| anyhow!("write {path}: timed out"))?;
         res.map_err(|e| anyhow!("write {path}: {e}"))?;
         Ok(())
+    }
+
+    async fn download_capped(
+        &self,
+        conn: &Connection,
+        path: &str,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> Result<ArtifactDownload> {
+        if self.via_subprocess(conn) {
+            let mut sink = ArtifactTempFile::create(dest)?;
+            let mut offset = 0u64;
+            loop {
+                let remaining = max_bytes.saturating_sub(offset);
+                let want = (remaining.saturating_add(1)).min(STREAM_CHUNK_BYTES as u64) as usize;
+                let chunk = self.read_exec(conn, path, offset, want).await?;
+                if chunk.size > max_bytes {
+                    bail!(
+                        "{path} is {} bytes, exceeding the {max_bytes}-byte artifact cap",
+                        chunk.size
+                    );
+                }
+                if offset.saturating_add(chunk.data.len() as u64) > max_bytes {
+                    bail!("{path} exceeded the {max_bytes}-byte artifact cap while streaming");
+                }
+                if chunk.data.is_empty() {
+                    break;
+                }
+                sink.write_chunk(&chunk.data)?;
+                offset = offset.saturating_add(chunk.data.len() as u64);
+                if offset >= chunk.size {
+                    break;
+                }
+            }
+            return sink.finish();
+        }
+        let opts = self.exec_options(READ_TIMEOUT, 0);
+        let sftp = self
+            .native
+            .open_sftp_limited(conn, &opts)
+            .await
+            .map_err(|e| anyhow!("sftp: {e}"))?;
+        let st = tokio::time::timeout(READ_TIMEOUT, sftp.stat(path))
+            .await
+            .map_err(|_| anyhow!("stat {path}: timed out"))?
+            .map_err(|e| anyhow!("stat {path}: {e}"))?;
+        if st.is_dir {
+            bail!("{path} is a directory");
+        }
+        if st.size > max_bytes {
+            bail!(
+                "{path} is {} bytes, exceeding the {max_bytes}-byte artifact cap",
+                st.size
+            );
+        }
+        let mut sink = ArtifactTempFile::create(dest)?;
+        let mut offset = 0u64;
+        while offset < st.size {
+            let remaining = max_bytes.saturating_sub(offset);
+            let to_read = (st.size - offset)
+                .min(remaining.saturating_add(1))
+                .min(STREAM_CHUNK_BYTES as u64) as usize;
+            let data = tokio::time::timeout(READ_TIMEOUT, sftp.read_range(path, offset, to_read))
+                .await
+                .map_err(|_| anyhow!("read {path}: timed out"))?
+                .map_err(|e| anyhow!("read {path}: {e}"))?;
+            if data.is_empty() {
+                break;
+            }
+            if offset.saturating_add(data.len() as u64) > max_bytes {
+                bail!("{path} exceeded the {max_bytes}-byte artifact cap while streaming");
+            }
+            sink.write_chunk(&data)?;
+            offset = offset.saturating_add(data.len() as u64);
+        }
+        sink.finish()
     }
 }
 

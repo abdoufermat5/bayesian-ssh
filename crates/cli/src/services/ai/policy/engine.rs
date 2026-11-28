@@ -111,9 +111,18 @@ impl DefaultPolicyEngine {
             return d;
         }
 
-        // 3. profile
-        if policy.profile == Profile::Observe && call.tool.is_write() {
-            return deny("profile.observe: the observe profile cannot change anything".into());
+        // 3. profile & opt-in tunnel gate
+        if policy.profile == Profile::Observe && (call.tool.is_write() || call.tool.is_tunnel()) {
+            return deny(
+                "profile.observe: the observe profile cannot change anything or open tunnels"
+                    .into(),
+            );
+        }
+        if call.tool.is_tunnel() && !policy.allow_tunnels {
+            return deny(
+                "policy.allow_tunnels: tunnels are disabled in this policy (set allow_tunnels: true to opt in)"
+                    .into(),
+            );
         }
 
         // 4. deny_paths: the tool's path, then every path the command names as written
@@ -183,13 +192,20 @@ impl DefaultPolicyEngine {
         }
 
         // 6. write_paths
-        if call.tool == ToolName::EditFile && !policy.write_paths.is_empty() {
+        if matches!(call.tool, ToolName::EditFile | ToolName::PushFile)
+            && !policy.write_paths.is_empty()
+        {
             match &call.path {
                 Some(p) if path_matches_any(&policy.write_paths, p).is_some() => {}
                 Some(p) => {
                     return deny(format!("write_paths: '{p}' is outside the writable paths"));
                 }
-                None => return deny("write_paths: edit_file without a path".into()),
+                None => {
+                    return deny(format!(
+                        "write_paths: {} without a path",
+                        super::super::mcp::tools::name_str(call.tool)
+                    ));
+                }
             }
         }
 
@@ -207,9 +223,18 @@ impl DefaultPolicyEngine {
 
         // 8. reads
         match call.tool {
-            ToolName::ListHosts | ToolName::HostInfo | ToolName::Status => {
+            ToolName::ListHosts
+            | ToolName::HostInfo
+            | ToolName::Status
+            | ToolName::ListSnippets
+            | ToolName::HandoffSession => {
                 return Decision::Allow {
                     reason: "read: metadata tools are always allowed in scope".into(),
+                };
+            }
+            ToolName::CloseTunnel => {
+                return Decision::Allow {
+                    reason: "tunnel: closing an active tunnel is allowed".into(),
                 };
             }
             ToolName::Observe | ToolName::SearchLogs => {
@@ -217,7 +242,8 @@ impl DefaultPolicyEngine {
                     reason: "read: observe tools run read-only commands".into(),
                 };
             }
-            ToolName::ReadFile => {
+            ToolName::ReadFile | ToolName::FetchArtifact => {
+                let tool_name = super::super::mcp::tools::name_str(call.tool);
                 return match &call.path {
                     Some(p) if path_matches_any(&policy.read_paths, p).is_some() => {
                         Decision::Allow {
@@ -228,7 +254,7 @@ impl DefaultPolicyEngine {
                         reason: format!("profile.yolo: autonomous read of '{p}'"),
                     },
                     Some(p) => ask(format!("read_paths: '{p}' is outside the readable paths")),
-                    None => deny("target: read_file without a path".into()),
+                    None => deny(format!("target: {tool_name} without a path")),
                 };
             }
             ToolName::RunReadonly | ToolName::RunMany => {
@@ -274,7 +300,7 @@ impl DefaultPolicyEngine {
             _ => {}
         }
 
-        // 9. writes
+        // 9. writes & tunnel opens
         if policy.profile == Profile::Yolo {
             return Decision::Allow {
                 reason: format!(
@@ -282,6 +308,12 @@ impl DefaultPolicyEngine {
                     super::super::mcp::tools::name_str(call.tool)
                 ),
             };
+        }
+        if call.tool == ToolName::OpenTunnel {
+            return ask(
+                "tunnel: open_tunnel forwards a remote port onto 127.0.0.1 and needs approval"
+                    .into(),
+            );
         }
         ask(format!(
             "write: {} changes the host and needs approval",

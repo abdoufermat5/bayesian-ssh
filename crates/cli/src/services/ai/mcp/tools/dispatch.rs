@@ -2,12 +2,16 @@
 
 use super::convert::args;
 use super::exec::{run_readonly_on, run_tool, service};
+use super::handoff::handoff_session;
 use super::hosts::{host_info, list_hosts};
 use super::inputs::{ChangeIdArgs, EditFileArgs, RunArgs};
 use super::names::parse_tool;
 use super::read::{observe_tool, read_file, search_logs};
 use super::run_many::run_many;
 use super::run_state::{request_access, status, wait_approval};
+use super::snippets::list_snippets;
+use super::transfer::{fetch_artifact, push_file};
+use super::tunnel::{close_tunnel, open_tunnel};
 use crate::services::ai::mcp::context::{
     CallPhase, CallSlot, RunContext, ToolError, ToolResult, failed, with_call_slot,
 };
@@ -125,5 +129,11 @@ async fn dispatch(ctx: &Arc<RunContext>, tool: ToolName, arguments: Value) -> To
         ToolName::Status => status(ctx, args(arguments)?).await,
         ToolName::RequestAccess => request_access(ctx, args(arguments)?).await,
         ToolName::WaitApproval => wait_approval(ctx, args(arguments)?).await,
+        ToolName::HandoffSession => handoff_session(ctx, args(arguments)?).await,
+        ToolName::FetchArtifact => fetch_artifact(ctx, args(arguments)?).await,
+        ToolName::PushFile => push_file(ctx, args(arguments)?).await,
+        ToolName::OpenTunnel => open_tunnel(ctx, args(arguments)?).await,
+        ToolName::CloseTunnel => close_tunnel(ctx, args(arguments)?).await,
+        ToolName::ListSnippets => list_snippets(ctx, args(arguments)?).await,
     }
 }
