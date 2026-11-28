@@ -70,6 +70,12 @@ pub fn builtin_profile(profile: Profile) -> Policy {
             run_ttl: "4h".into(),
             max_denials_per_min: 5,
         },
+        Profile::Yolo => Budgets {
+            calls_per_min: 120,
+            changes_per_run: 200,
+            run_ttl: "8h".into(),
+            max_denials_per_min: 20,
+        },
     };
     Policy {
         profile,
@@ -137,4 +143,19 @@ fn union(mut base: Vec<String>, extra: &[String]) -> Vec<String> {
         }
     }
     base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yolo_profile_keeps_hard_denies_with_high_budgets() {
+        let p = builtin_profile(Profile::Yolo);
+        assert_eq!(p.profile, Profile::Yolo);
+        assert_eq!(p.budgets.calls_per_min, 120);
+        assert_eq!(p.budgets.changes_per_run, 200);
+        assert!(p.deny_paths.iter().any(|d| d == "/etc/shadow"));
+        assert!(p.deny.iter().any(|d| d == "rm -rf /"));
+    }
 }

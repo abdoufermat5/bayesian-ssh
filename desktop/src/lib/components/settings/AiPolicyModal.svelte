@@ -54,6 +54,11 @@
       label: "On-call",
       summary: "Higher budgets and longer sessions with out-of-band approval.",
     },
+    {
+      id: "yolo",
+      label: "YOLO (Autonomous)",
+      summary: "Runs reads and changes with no approval prompts or notifications (hard deny rules still apply).",
+    },
   ];
 
   const TIER_OPTIONS: Array<{ value: AiTier; label: string; description: string }> = [

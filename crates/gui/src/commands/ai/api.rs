@@ -63,6 +63,11 @@ pub fn ai_stop(hub: State<'_, Arc<AiHub>>, run_id: String) -> Result<(), Command
 }
 
 #[tauri::command]
+pub fn ai_stop_all(hub: State<'_, Arc<AiHub>>) -> usize {
+    hub.stop_all()
+}
+
+#[tauri::command]
 pub fn ai_resume(hub: State<'_, Arc<AiHub>>, run_id: String) -> Result<(), CommandError> {
     hub.resume(&run_id)
 }
@@ -106,6 +111,7 @@ fn profile_defaults_map() -> BTreeMap<String, Policy> {
     map.insert("observe".into(), policy::builtin_profile(Profile::Observe));
     map.insert("operate".into(), policy::builtin_profile(Profile::Operate));
     map.insert("oncall".into(), policy::builtin_profile(Profile::Oncall));
+    map.insert("yolo".into(), policy::builtin_profile(Profile::Yolo));
     map
 }
 

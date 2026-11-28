@@ -188,6 +188,7 @@ pub fn run() {
             commands::ai::api::ai_run_events,
             commands::ai::api::ai_decide,
             commands::ai::api::ai_stop,
+            commands::ai::api::ai_stop_all,
             commands::ai::api::ai_resume,
             commands::ai::api::ai_revoke_grant,
             commands::ai::api::ai_settings,

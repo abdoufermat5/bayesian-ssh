@@ -17,6 +17,7 @@
     setAiMode,
     showAiReports,
     stopAiRun,
+    stopAllAiRuns,
   } from "$lib/stores/ai.svelte";
   import { notify } from "$lib/stores/notifications.svelte";
   import { copyTextWithFallback } from "$lib/utils/clipboard";
@@ -237,6 +238,9 @@
     return { label: "Active", live: true, title: "Connected" };
   }
 
+  let stoppingAll = $state(false);
+  const activeLiveRuns = $derived(runs.filter((r) => r.connected && r.ended === null));
+
   async function stop(run: AiRun) {
     stopping = true;
     try {
@@ -246,6 +250,23 @@
       notify(`Could not stop the run: ${err}`, "error");
     } finally {
       stopping = false;
+    }
+  }
+
+  async function stopAll() {
+    stoppingAll = true;
+    try {
+      const count = await stopAllAiRuns();
+      notify(
+        count === 0
+          ? "No connected MCP runs to stop."
+          : `Stop sent to ${count} ${count === 1 ? "MCP run" : "MCP runs"}.`,
+        "success",
+      );
+    } catch (err) {
+      notify(`Could not stop MCP runs: ${err}`, "error");
+    } finally {
+      stoppingAll = false;
     }
   }
 
@@ -381,6 +402,18 @@
         <Trash2 size={14} />
         Clean up…
       </button>
+      {#if activeLiveRuns.length > 0}
+        <button
+          type="button"
+          class="btn btn-danger"
+          disabled={stoppingAll}
+          onclick={stopAll}
+          title="Stop every connected MCP run and withdraw pending approvals"
+        >
+          <OctagonX size={14} />
+          Stop all MCP ({activeLiveRuns.length})
+        </button>
+      {/if}
       {#if waiting.length > 0}
         <button type="button" class="btn btn-primary" onclick={() => openApproval()}>
           Review {waiting.length} {waiting.length === 1 ? "approval" : "approvals"}

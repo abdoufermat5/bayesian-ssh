@@ -224,11 +224,20 @@ impl DefaultPolicyEngine {
                             reason: format!("read_paths: '{p}' is readable"),
                         }
                     }
+                    Some(p) if policy.profile == Profile::Yolo => Decision::Allow {
+                        reason: format!("profile.yolo: autonomous read of '{p}'"),
+                    },
                     Some(p) => ask(format!("read_paths: '{p}' is outside the readable paths")),
                     None => deny("target: read_file without a path".into()),
                 };
             }
             ToolName::RunReadonly | ToolName::RunMany => {
+                if policy.profile == Profile::Yolo {
+                    return Decision::Allow {
+                        reason: "profile.yolo: autonomous mode allows command without approval"
+                            .into(),
+                    };
+                }
                 // A jail stops writes, but deny paths are only enforced when it runs as the
                 // low-privilege agent principal: Landlock can only allow, and bubblewrap masks
                 // literal deny paths only (not globs such as `**/.ssh/**`).
@@ -266,6 +275,14 @@ impl DefaultPolicyEngine {
         }
 
         // 9. writes
+        if policy.profile == Profile::Yolo {
+            return Decision::Allow {
+                reason: format!(
+                    "profile.yolo: {} allowed without approval in autonomous mode",
+                    super::super::mcp::tools::name_str(call.tool)
+                ),
+            };
+        }
         ask(format!(
             "write: {} changes the host and needs approval",
             super::super::mcp::tools::name_str(call.tool)

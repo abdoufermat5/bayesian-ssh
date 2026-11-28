@@ -136,7 +136,8 @@ fn parse_profile(value: &str) -> Result<Profile> {
         "observe" => Ok(Profile::Observe),
         "operate" => Ok(Profile::Operate),
         "oncall" => Ok(Profile::Oncall),
-        other => bail!("unknown profile '{other}': use observe, operate or oncall"),
+        "yolo" => Ok(Profile::Yolo),
+        other => bail!("unknown profile '{other}': use observe, operate, oncall or yolo"),
     }
 }
 

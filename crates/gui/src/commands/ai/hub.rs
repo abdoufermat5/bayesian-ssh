@@ -378,6 +378,28 @@ impl AiHub {
             .map_err(|_| CommandError::from("The run is not connected any more."))
     }
 
+    pub fn stop_all(&self) -> usize {
+        let senders: Vec<_> = {
+            let st = self.lock();
+            st.runs
+                .values()
+                .filter_map(|r| r.conn.as_ref().map(|c| c.tx.clone()))
+                .collect()
+        };
+        let mut stopped = 0;
+        for tx in senders {
+            if tx
+                .send(ClientMsg::Stop {
+                    reason: "stopped all runs from the desktop app".to_string(),
+                })
+                .is_ok()
+            {
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
     pub fn revoke_grant(&self, run_id: &str, grant_id: &str) -> Result<(), CommandError> {
         self.sender(run_id)?
             .send(ClientMsg::RevokeGrant {

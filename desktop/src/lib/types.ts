@@ -752,7 +752,7 @@ export interface AiBudgets {
 
 /** `config.ai.policies[name]`. */
 export interface AiPolicy {
-  profile: "observe" | "operate" | "oncall";
+  profile: "observe" | "operate" | "oncall" | "yolo";
   scope: AiScope;
   approval: {
     default: AiTier;

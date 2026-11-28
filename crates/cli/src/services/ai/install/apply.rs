@@ -246,6 +246,9 @@ fn next_steps(o: &InstallOptions) -> String {
         Profile::Oncall => {
             "oncall: reads run freely, changes wait for approval (usually a remote approver)"
         }
+        Profile::Yolo => {
+            "yolo: autonomous mode — reads and changes run without approval prompts (hard deny rules still apply)"
+        }
     };
     let mut out = format!(
         "\nNext:\n  \

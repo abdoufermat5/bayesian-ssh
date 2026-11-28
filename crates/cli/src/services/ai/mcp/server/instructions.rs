@@ -42,6 +42,7 @@ fn profile_name(profile: &Profile) -> &'static str {
         Profile::Observe => "observe",
         Profile::Operate => "operate",
         Profile::Oncall => "oncall",
+        Profile::Yolo => "yolo",
     }
 }
 

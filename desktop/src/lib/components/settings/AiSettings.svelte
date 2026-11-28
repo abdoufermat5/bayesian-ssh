@@ -30,12 +30,14 @@
     observe: "Observe",
     operate: "Operate",
     oncall: "On-call",
+    yolo: "YOLO",
   };
 
   const PROFILE_DESC: Record<AiPolicy["profile"], string> = {
     observe: "Read-only tools",
     operate: "Changes need approval",
     oncall: "Unattended with remote approval",
+    yolo: "Autonomous (no approval prompts; hard denies still active)",
   };
 
   const TIMEOUT_PRESETS = [

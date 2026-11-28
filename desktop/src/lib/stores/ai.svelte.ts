@@ -224,6 +224,10 @@ export async function stopAiRun(runId: string) {
   await invoke("ai_stop", { runId });
 }
 
+export async function stopAllAiRuns(): Promise<number> {
+  return invoke<number>("ai_stop_all");
+}
+
 export async function resumeAiRun(runId: string) {
   await invoke("ai_resume", { runId });
 }

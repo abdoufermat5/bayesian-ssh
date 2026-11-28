@@ -117,6 +117,7 @@ pub enum Profile {
     Observe,
     Operate,
     Oncall,
+    Yolo,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
