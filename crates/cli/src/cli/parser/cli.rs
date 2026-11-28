@@ -51,6 +51,7 @@ Sessions & Insights:
   replay       Replay a recorded SSH session in the terminal
   stats        Show usage statistics (total connections, sessions, top hosts)
   why          Explain the predictive ranking score of a connection in the current context
+  workspace    Manage saved Desktop Console workspace layouts (list, remove)
 
 Inventory, Import & Backup:
   source       Manage inventory sources (add, list, sync, remove)

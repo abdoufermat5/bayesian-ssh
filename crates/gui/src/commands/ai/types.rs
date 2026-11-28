@@ -79,7 +79,7 @@ pub struct AiPolicyDto {
 
 impl AiPolicyDto {
     pub fn from_policy(policy: &Policy, allow_tunnels_override: Option<bool>) -> Self {
-        let mut dto = Self {
+        Self {
             profile: policy.profile.clone(),
             scope: policy.scope.clone(),
             approval: policy.approval.clone(),
@@ -89,38 +89,23 @@ impl AiPolicyDto {
             deny: policy.deny.clone(),
             budgets: policy.budgets.clone(),
             redact: policy.redact.clone(),
-            allow_tunnels: false,
-        };
-        if let Some(allow) = allow_tunnels_override {
-            dto.allow_tunnels = allow;
-        } else if let Ok(val) = serde_json::to_value(policy)
-            && let Some(allow) = val.get("allow_tunnels").and_then(serde_json::Value::as_bool)
-        {
-            dto.allow_tunnels = allow;
+            allow_tunnels: allow_tunnels_override.unwrap_or(policy.allow_tunnels),
         }
-        dto
     }
 
-    #[expect(
-        clippy::field_reassign_with_default,
-        reason = "keeps Policy fallback forward-compatible when crates/cli adds fields such as allow_tunnels"
-    )]
     pub fn into_policy(self) -> Policy {
-        serde_json::to_value(&self)
-            .and_then(serde_json::from_value)
-            .unwrap_or_else(|_| {
-                let mut pol = Policy::default();
-                pol.profile = self.profile;
-                pol.scope = self.scope;
-                pol.approval = self.approval;
-                pol.read_paths = self.read_paths;
-                pol.deny_paths = self.deny_paths;
-                pol.write_paths = self.write_paths;
-                pol.deny = self.deny;
-                pol.budgets = self.budgets;
-                pol.redact = self.redact;
-                pol
-            })
+        Policy {
+            profile: self.profile,
+            scope: self.scope,
+            approval: self.approval,
+            read_paths: self.read_paths,
+            deny_paths: self.deny_paths,
+            write_paths: self.write_paths,
+            deny: self.deny,
+            budgets: self.budgets,
+            redact: self.redact,
+            allow_tunnels: self.allow_tunnels,
+        }
     }
 }
 

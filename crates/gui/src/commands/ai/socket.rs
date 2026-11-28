@@ -265,7 +265,22 @@ async fn session(hub: Arc<AiHub>, stream: UnixStream) {
                 );
                 attached = Some((run_id, conn_id));
             }
-            (Some((run_id, _)), msg) => hub.on_message(run_id, msg),
+            (Some((run_id, _)), msg) => {
+                if let ServerMsg::Event {
+                    event:
+                        bayesian_ssh::services::ai::types::AiEvent::Call {
+                            tool: bayesian_ssh::services::ai::types::ToolName::HandoffSession,
+                            args,
+                            ..
+                        },
+                } = &msg
+                    && let Ok(handoff) = parse_handoff_message(args, run_id)
+                    && !handoff.host.is_empty()
+                {
+                    hub.on_handoff(handoff);
+                }
+                hub.on_message(run_id, msg);
+            }
             (None, _) => tracing::debug!("ai socket message before Hello ignored"),
         }
     }
