@@ -243,6 +243,27 @@ fn add(request: AddRequest, config: &AppConfig) -> Result<()> {
             source_config.insert("project".into(), json!(project));
             source_config.insert("address".into(), json!(address));
         }
+        SourceKind::Terraform => {
+            if let Some(path) = &request.path {
+                source_config.insert("path".into(), json!(path));
+            }
+            if let Some(address) = &request.address {
+                source_config.insert("address".into(), json!(address));
+            }
+        }
+        SourceKind::Kubernetes => {
+            if let Some(profile) = &request.profile {
+                source_config.insert("profile".into(), json!(profile));
+            }
+            if let Some(address) = &request.address {
+                source_config.insert("address".into(), json!(address));
+            }
+        }
+        SourceKind::Azure | SourceKind::Hetzner | SourceKind::DigitalOcean => {
+            if let Some(address) = &request.address {
+                source_config.insert("address".into(), json!(address));
+            }
+        }
         SourceKind::Team => unreachable!("rejected above"),
     }
     if let Some(user) = &request.user {
@@ -301,6 +322,11 @@ fn ensure_flags_allowed(kind: SourceKind, request: &AddRequest) -> Result<()> {
             "bastion-user",
         ],
         SourceKind::Gcp => &["project", "address", "user", "bastion", "bastion-user"],
+        SourceKind::Terraform => &["path", "address", "user", "bastion", "bastion-user"],
+        SourceKind::Kubernetes => &["profile", "address", "user", "bastion", "bastion-user"],
+        SourceKind::Azure | SourceKind::Hetzner | SourceKind::DigitalOcean => {
+            &["address", "user", "bastion", "bastion-user"]
+        }
     };
 
     for (flag, present) in provided {

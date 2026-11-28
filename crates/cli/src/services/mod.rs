@@ -16,6 +16,7 @@ pub mod teams;
 pub mod transfer;
 pub mod transport;
 pub mod upload;
+pub mod user_cert;
 
 pub use crypto::*;
 pub use ssh::{ConnectOverrides, NewConnection, SshService};

@@ -3,6 +3,7 @@
 //! The `SshTransport` trait lets callers (CLI, GUI, transfer service) stay
 //! transport-agnostic. Concrete impls live in sibling modules.
 
+pub mod cloud;
 pub mod dispatcher;
 pub mod russh_impl;
 pub mod scp_impl;

@@ -93,8 +93,11 @@ pub(crate) fn jump_proxy_command(
     shkc: &str,
     hop: &HopOptions,
 ) -> String {
-    let bu = conn.bastion_user.as_deref().unwrap_or(&conn.user);
     let bastion = conn.bastion.as_deref().unwrap_or_default();
+    if let Some(cloud) = crate::services::transport::cloud::CloudTransport::parse(bastion) {
+        return cloud.proxy_command(&conn.host, conn.port);
+    }
+    let bu = conn.bastion_user.as_deref().unwrap_or(&conn.user);
     let key_flag = conn
         .key_path
         .as_deref()

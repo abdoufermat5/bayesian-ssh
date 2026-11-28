@@ -90,12 +90,26 @@ pub async fn execute_list() -> Result<()> {
             style.paint(Tone::Dim, "public only")
         };
 
+        let cert_note = if !filename.ends_with("-cert") {
+            crate::services::user_cert::inspect_user_cert(&priv_path).map(|status| {
+                let tone = if status.valid { Tone::Ok } else { Tone::Warn };
+                style.paint(tone, &status.format_summary())
+            })
+        } else {
+            None
+        };
+        let detail = match (comment.is_empty(), cert_note) {
+            (true, Some(c)) => c,
+            (false, Some(c)) => format!("{} · {c}", style.paint(Tone::Dim, comment)),
+            (_, None) => style.paint(Tone::Dim, comment),
+        };
+
         table.row(vec![
             style.paint(Tone::Strong, &filename),
             key_type.to_string(),
             style.paint(Tone::Dim, &fingerprint),
             priv_perm,
-            style.paint(Tone::Dim, comment),
+            detail,
         ]);
     }
 

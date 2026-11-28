@@ -13,6 +13,11 @@ pub enum SourceKind {
     Tailscale,
     Aws,
     Gcp,
+    Terraform,
+    Kubernetes,
+    Azure,
+    Hetzner,
+    DigitalOcean,
     /// A bssh Teams vault; synced by `bssh teams sync`, not `bssh source sync`.
     Team,
 }
@@ -25,6 +30,11 @@ impl SourceKind {
             Self::Tailscale => "tailscale",
             Self::Aws => "aws",
             Self::Gcp => "gcp",
+            Self::Terraform => "terraform",
+            Self::Kubernetes => "kubernetes",
+            Self::Azure => "azure",
+            Self::Hetzner => "hetzner",
+            Self::DigitalOcean => "digitalocean",
             Self::Team => "team",
         }
     }
@@ -46,9 +56,14 @@ impl FromStr for SourceKind {
             "tailscale" => Ok(Self::Tailscale),
             "aws" => Ok(Self::Aws),
             "gcp" => Ok(Self::Gcp),
+            "terraform" | "tf" => Ok(Self::Terraform),
+            "kubernetes" | "k8s" => Ok(Self::Kubernetes),
+            "azure" => Ok(Self::Azure),
+            "hetzner" | "hcloud" => Ok(Self::Hetzner),
+            "digitalocean" | "do" => Ok(Self::DigitalOcean),
             "team" => Ok(Self::Team),
             other => Err(format!(
-                "unknown source kind '{}' (expected ssh-config, ansible, tailscale, aws or gcp)",
+                "unknown source kind '{}' (expected ssh-config, ansible, tailscale, aws, gcp, terraform, kubernetes, azure, hetzner or digitalocean)",
                 other
             )),
         }

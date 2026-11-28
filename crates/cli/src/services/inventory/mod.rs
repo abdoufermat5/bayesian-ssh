@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 pub mod ansible;
 pub mod aws;
+pub mod cloud_providers;
 pub mod gcp;
 pub mod ssh_config;
 pub mod sync;
@@ -27,6 +28,11 @@ pub fn provider_for(kind: SourceKind) -> Box<dyn InventoryProvider> {
         SourceKind::Tailscale => Box::new(tailscale::TailscaleProvider),
         SourceKind::Aws => Box::new(aws::AwsProvider),
         SourceKind::Gcp => Box::new(gcp::GcpProvider),
+        SourceKind::Terraform => Box::new(cloud_providers::TerraformProvider),
+        SourceKind::Kubernetes => Box::new(cloud_providers::KubernetesProvider),
+        SourceKind::Azure => Box::new(cloud_providers::AzureProvider),
+        SourceKind::Hetzner => Box::new(cloud_providers::HetznerProvider),
+        SourceKind::DigitalOcean => Box::new(cloud_providers::DigitalOceanProvider),
         SourceKind::Team => Box::new(TeamProvider),
     }
 }
