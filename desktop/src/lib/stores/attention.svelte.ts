@@ -16,6 +16,8 @@ export interface AttentionAction {
   tab: AppTab;
   /** Optional team to focus when `tab` is "teams". */
   teamId?: string;
+  /** Optional direct action handler (takes precedence over plain tab switching). */
+  onAction?: () => void | Promise<void>;
 }
 
 export interface AttentionItem {
@@ -28,6 +30,8 @@ export interface AttentionItem {
   /** Errors are never dismissible: they clear when the condition is resolved. */
   dismissible: boolean;
   raisedAt: number;
+  /** Optional callback when the user dismisses the notice from the banner. */
+  onDismiss?: () => void | Promise<void>;
 }
 
 let items = $state<AttentionItem[]>([]);
@@ -88,6 +92,10 @@ export const TEAM_ATTENTION = {
   integrity: (teamId: string) => `teams:integrity:${teamId}`,
   chainBroken: (teamId: string) => `teams:chain-broken:${teamId}`,
   rotationBlocked: (teamId: string) => `teams:rotation-blocked:${teamId}`,
+} as const;
+
+export const AI_ATTENTION = {
+  handoff: (id: string) => `ai:handoff:${id}`,
 } as const;
 
 let focusTeamId = $state<string | null>(null);

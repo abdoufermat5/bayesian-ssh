@@ -795,9 +795,18 @@
       return null;
     },
     // bssh AI. Runs and timelines come from the `__MOCK_AI_*` knobs; tests push
-    // live changes with `__MOCK_EMIT("ai://runs" | "ai://event" | "ai://request", ...)`.
+    // live changes with `__MOCK_EMIT("ai://runs" | "ai://event" | "ai://request" | "ai-handoff", ...)`.
     ai_list_runs: () => window.__MOCK_AI_RUNS || [],
     ai_run_events: (a) => (window.__MOCK_AI_EVENTS || {})[a && a.runId] || [],
+    ai_list_handoffs: () => window.__MOCK_AI_HANDOFFS || [],
+    ai_dismiss_handoff: (a) => {
+      if (Array.isArray(window.__MOCK_AI_HANDOFFS)) {
+        const before = window.__MOCK_AI_HANDOFFS.length;
+        window.__MOCK_AI_HANDOFFS = window.__MOCK_AI_HANDOFFS.filter((h) => h.id !== (a && a.id));
+        return window.__MOCK_AI_HANDOFFS.length !== before;
+      }
+      return true;
+    },
     ai_decide: () => null,
     ai_stop: () => null,
     ai_revoke_grant: () => null,
@@ -828,6 +837,7 @@
               deny: ["rm -rf /", "mkfs *"],
               budgets: { calls_per_min: 30, changes_per_run: 0, run_ttl: "2h", max_denials_per_min: 5 },
               redact: { vault_secrets: true, patterns: "default" },
+              allow_tunnels: false,
             },
             operate: {
               profile: "operate",
@@ -839,6 +849,7 @@
               deny: ["rm -rf /", "mkfs *"],
               budgets: { calls_per_min: 30, changes_per_run: 10, run_ttl: "2h", max_denials_per_min: 5 },
               redact: { vault_secrets: true, patterns: "default" },
+              allow_tunnels: false,
             },
             oncall: {
               profile: "oncall",
@@ -850,6 +861,7 @@
               deny: ["rm -rf /", "mkfs *"],
               budgets: { calls_per_min: 60, changes_per_run: 20, run_ttl: "4h", max_denials_per_min: 5 },
               redact: { vault_secrets: true, patterns: "default" },
+              allow_tunnels: false,
             },
           },
         };

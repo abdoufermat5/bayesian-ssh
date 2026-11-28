@@ -97,6 +97,21 @@ let pendingChange = $state<PendingChangePrompt | null>(null);
 const SSH_ERROR_EXIT = 255;
 const CONNECT_WINDOW_MS = 30_000;
 
+export interface TerminalHandoffContext {
+  handoffId: string;
+  agent: string;
+  host: string;
+  summary: string;
+  cwd: string | null;
+  suggestedCommand: string | null;
+  prefilled: boolean;
+}
+
+/** Strip CR/LF so handoff commands can never auto-execute on a remote shell. */
+export function sanitizeNonExecutingCommand(raw: string): string {
+  return raw.replace(/[\r\n]+/g, " ").trim();
+}
+
 /** Reactive tab metadata. The xterm runtime lives outside reactivity. */
 export interface TerminalTab {
   readonly id: string;
@@ -131,6 +146,7 @@ export interface TerminalTab {
   disconnectedUnexpectedly: boolean;
   bell: boolean;
   progress: { state: ProgressState; value: number } | null;
+  handoffContext: TerminalHandoffContext | null;
 }
 
 class TabState implements TerminalTab {
@@ -151,6 +167,7 @@ class TabState implements TerminalTab {
   disconnectedUnexpectedly = $state(false);
   bell = $state(false);
   progress = $state<{ state: ProgressState; value: number } | null>(null);
+  handoffContext = $state.raw<TerminalHandoffContext | null>(null);
   groupId = $state<string | null>(null);
 
   constructor(id: string, name: string, connectionName: string, status: TerminalTabStatus, conn?: Connection) {
@@ -988,7 +1005,7 @@ export interface ConnectOptions {
 /**
  * Connect to a host. Without `newTab`, a tab already open (or connecting) to
  * the same host is brought forward instead of starting a second session.
- * Returns the active or newly-created tab ID, or null if cancelled/closed.
+ * Returns the focused or newly-created tab ID, or `null` if cancelled/closed.
  */
 export async function connectSSH(conn: Connection, options: ConnectOptions = {}): Promise<string | null> {
   if (!options.newTab && !options.split) {
@@ -1019,6 +1036,32 @@ export async function connectSSH(conn: Connection, options: ConnectOptions = {})
 
   await startSession(newTab, conn);
   return findTab(tabId) ? tabId : null;
+}
+
+export function setTabHandoffContext(tabId: string, context: TerminalHandoffContext | null): void {
+  const tab = findTab(tabId);
+  if (tab) tab.handoffContext = context;
+}
+
+export function dismissTabHandoffContext(tabId: string): void {
+  setTabHandoffContext(tabId, null);
+}
+
+/**
+ * Type a command into a single terminal tab WITHOUT pressing Enter.
+ * Strips all CR/LF characters so the command can never auto-execute.
+ */
+export async function insertTabCommandWithoutExecute(tabId: string, command: string): Promise<boolean> {
+  const tab = findTab(tabId);
+  if (!tab) return false;
+  const clean = sanitizeNonExecutingCommand(command);
+  if (!clean) return false;
+  await invoke("write_pty", { sessionId: tabId, data: clean });
+  if (tab.handoffContext) {
+    tab.handoffContext = { ...tab.handoffContext, prefilled: true };
+  }
+  runtimes.get(tabId)?.term?.focus();
+  return true;
 }
 
 /** Return connected tab IDs that currently receive broadcast input. */

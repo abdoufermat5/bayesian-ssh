@@ -1,6 +1,7 @@
 import { tick } from "svelte";
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AiHandoff,
   AppTab,
   Connection,
   ConnectionStats,
@@ -16,7 +17,7 @@ import { applyTheme, applyDensity, normalizeTheme } from "$lib/utils/theme";
 import { isTerminalFocused } from "$lib/utils/terminal-focus";
 import { VIEW_ORDER } from "$lib/shortcuts";
 import { viewEnabled } from "$lib/viewMeta";
-import { showAiReports } from "$lib/stores/ai.svelte";
+import { registerConsoleHandoffOpener, showAiReports } from "$lib/stores/ai.svelte";
 import { copyTextWithFallback } from "$lib/utils/clipboard";
 import { registerSettingsGetter, setTerminalSmartCopy } from "$lib/utils/terminal-options";
 import {
@@ -31,6 +32,8 @@ import {
   initTerminalListeners,
   popOutDetachedSession,
   reattachSession,
+  sanitizeNonExecutingCommand,
+  setTabHandoffContext,
   terminateAllDetachedSessions,
   terminateDetachedSession,
   terminatePopoutSession,
@@ -859,6 +862,44 @@ export class AppStateStore {
     }
   }
 
+  openHandoffInConsole = async (handoff: AiHandoff): Promise<boolean> => {
+    const conn =
+      this.allConnections.find((c) => c.name === handoff.host) ??
+      this.allConnections.find((c) => c.host === handoff.host) ??
+      this.allConnections.find(
+        (c) =>
+          c.name.toLowerCase() === handoff.host.toLowerCase() ||
+          c.host.toLowerCase() === handoff.host.toLowerCase(),
+      );
+    if (!conn) {
+      notify(`Could not find saved host "${handoff.host}" for handoff.`, "error");
+      return false;
+    }
+    this.activeTab = "terminals";
+    await tick();
+    try {
+      const tabId = await connectSSH(conn);
+      if (tabId) {
+        setTabHandoffContext(tabId, {
+          handoffId: handoff.id,
+          agent: handoff.agent,
+          host: handoff.host,
+          summary: handoff.summary,
+          cwd: handoff.cwd ?? null,
+          suggestedCommand: handoff.suggested_command
+            ? sanitizeNonExecutingCommand(handoff.suggested_command)
+            : null,
+          prefilled: false,
+        });
+      }
+      requestAnimationFrame(() => fitActiveTerminal());
+      return Boolean(tabId);
+    } catch (e: unknown) {
+      notify(String(e), "error");
+      return false;
+    }
+  };
+
   handleTabChange = (tab: AppTab) => {
     // The Console replaced the separate Terminals view: with no open session
     // its "terminals" state is the host list, so land on connections.
@@ -1029,3 +1070,4 @@ export class AppStateStore {
 
 export const appState = new AppStateStore();
 registerSettingsGetter(() => appState.settings);
+registerConsoleHandoffOpener((handoff) => appState.openHandoffInConsole(handoff));

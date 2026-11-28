@@ -86,7 +86,9 @@
 
   const TTL_PRESETS = ["30m", "1h", "2h", "4h", "8h", "24h"];
 
-  function clonePolicy(p: AiPolicy): AiPolicy {
+  type DraftPolicy = AiPolicy & { allow_tunnels: boolean };
+
+  function clonePolicy(p: AiPolicy): DraftPolicy {
     return {
       profile: p.profile,
       scope: { tags: [...p.scope.tags], hosts: [...p.scope.hosts] },
@@ -102,12 +104,13 @@
       deny: [...p.deny],
       budgets: { ...p.budgets },
       redact: { ...p.redact },
+      allow_tunnels: Boolean(p.allow_tunnels),
     };
   }
 
   let activeTab = $state<TabId>("general");
   let name = $state(untrack(() => initialName));
-  let draft = $state<AiPolicy>(untrack(() => clonePolicy(initialPolicy)));
+  let draft = $state<DraftPolicy>(untrack(() => clonePolicy(initialPolicy)));
   let allHosts = $state(untrack(() => initialPolicy.scope.tags.includes("*")));
   let attempted = $state(false);
   let showBuiltins = $state(false);
@@ -219,6 +222,7 @@
     draft.read_paths = [...preset.read_paths];
     draft.approval = { ...draft.approval, default: preset.approval.default };
     draft.redact = { ...preset.redact };
+    draft.allow_tunnels = Boolean(preset.allow_tunnels);
   }
 
   function addScopeTag(val?: string) {
@@ -1116,6 +1120,20 @@
               />
             </div>
           </div>
+
+          <div class="divider"></div>
+
+          <label for="ai-allow-tunnels" class="flex cursor-pointer items-center justify-between gap-4">
+            <span class="flex min-w-0 flex-col gap-0.5">
+              <span class="text-sm font-medium text-primary">
+                Allow loopback-only ephemeral tunnels (<code class="mono">127.0.0.1</code>, max 4/run, auto-closed on stop)
+              </span>
+              <span class="text-xs text-muted">
+                Opt-in permission for agents to open temporary local port forwards bound strictly to loopback. Disabled by default.
+              </span>
+            </span>
+            <input id="ai-allow-tunnels" type="checkbox" class="switch" bind:checked={draft.allow_tunnels} />
+          </label>
         </div>
       {/if}
     </div>

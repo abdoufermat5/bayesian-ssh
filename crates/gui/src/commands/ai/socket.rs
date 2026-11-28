@@ -1,6 +1,7 @@
 //! Discovery of, and sessions on, the run sockets (Unix only).
 
 use super::hub::{AiHub, RunHello};
+use super::types::HandoffRequest;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,10 +10,12 @@ use std::time::{Duration, SystemTime};
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::services::ai::ai_dir;
 use bayesian_ssh::services::ai::ipc::{ClientMsg, IPC_VERSION, ServerMsg};
+use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 /// How the desktop introduces itself in `ClientMsg::Hello`.
 const CLIENT_NAME: &str = "bssh-desktop";
@@ -122,6 +125,46 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     Ok(BoundedLine::Line(line))
 }
 
+#[derive(Deserialize)]
+struct RawHandoff {
+    #[serde(default, alias = "handoff_id")]
+    id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default, alias = "client")]
+    agent: Option<String>,
+    host: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    summary: String,
+    #[serde(default)]
+    suggested_command: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+}
+
+fn parse_handoff_message(
+    value: &serde_json::Value,
+    default_run_id: &str,
+) -> Result<HandoffRequest, serde_json::Error> {
+    let payload = value.get("handoff").unwrap_or(value);
+    let raw: RawHandoff = serde_json::from_value(payload.clone())?;
+    let non_empty = |opt: Option<String>| {
+        opt.map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    Ok(HandoffRequest {
+        id: non_empty(raw.id).unwrap_or_else(|| Uuid::new_v4().to_string()),
+        run_id: non_empty(raw.run_id).unwrap_or_else(|| default_run_id.to_string()),
+        agent: non_empty(raw.agent).unwrap_or_default(),
+        host: raw.host.trim().to_string(),
+        cwd: non_empty(raw.cwd),
+        summary: raw.summary.trim().to_string(),
+        suggested_command: non_empty(raw.suggested_command),
+        created_at: non_empty(raw.created_at).unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+    })
+}
+
 /// Speaks the protocol on one connection until it closes.
 async fn session(hub: Arc<AiHub>, stream: UnixStream) {
     let (read, mut write) = stream.into_split();
@@ -160,7 +203,26 @@ async fn session(hub: Arc<AiHub>, stream: UnixStream) {
                 break;
             }
         };
-        let msg = match serde_json::from_str::<ServerMsg>(&line) {
+        let raw_val = match serde_json::from_str::<serde_json::Value>(&line) {
+            Ok(val) => val,
+            Err(e) => {
+                tracing::warn!("ignoring unreadable ai socket message: {e}");
+                continue;
+            }
+        };
+        if raw_val.get("type").and_then(serde_json::Value::as_str) == Some("handoff") {
+            let Some((run_id, _)) = &attached else {
+                tracing::debug!("ai handoff message before Hello ignored");
+                continue;
+            };
+            match parse_handoff_message(&raw_val, run_id) {
+                Ok(handoff) if !handoff.host.is_empty() => hub.on_handoff(handoff),
+                Ok(_) => tracing::warn!("ignoring ai handoff message with empty host"),
+                Err(e) => tracing::warn!("ignoring malformed ai handoff message: {e}"),
+            }
+            continue;
+        }
+        let msg = match serde_json::from_value::<ServerMsg>(raw_val) {
             Ok(msg) => msg,
             Err(e) => {
                 // A newer server may send variants this build doesn't know.

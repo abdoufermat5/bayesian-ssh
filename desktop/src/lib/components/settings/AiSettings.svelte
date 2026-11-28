@@ -69,6 +69,7 @@
         max_denials_per_min: 5,
       },
       redact: { vault_secrets: true, patterns: "default" },
+      allow_tunnels: false,
     };
   }
 
@@ -501,6 +502,14 @@
                   {#if name === "default"}
                     <span class="badge badge-accent">Default</span>
                   {/if}
+                  {#if p.allow_tunnels}
+                    <span
+                      class="badge badge-warning"
+                      title="Allow loopback-only ephemeral tunnels (127.0.0.1, max 4/run, auto-closed on stop)"
+                    >
+                      Loopback tunnels (127.0.0.1, max 4/run)
+                    </span>
+                  {/if}
                 </div>
                 <div class="flex shrink-0 items-center gap-1">
                   <button
@@ -607,6 +616,11 @@
                   </span>
                   <span class="text-muted">
                     Redaction: {p.redact.vault_secrets ? "vault + " : ""}patterns {p.redact.patterns}
+                  </span>
+                  <span class="text-muted">
+                    Ephemeral tunnels: {p.allow_tunnels
+                      ? "Allow loopback-only ephemeral tunnels (127.0.0.1, max 4/run, auto-closed on stop)"
+                      : "Disabled"}
                   </span>
                 </div>
               </div>

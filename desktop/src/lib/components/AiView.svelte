@@ -1,11 +1,13 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { Check, ChevronDown, Bot, Copy, Download, ExternalLink, FileText, FolderOpen, OctagonX, Play, Printer, RefreshCw, Search, Trash2, X } from "lucide-svelte";
-  import type { AiPruneOutcome, AiReport, AiReportFormat, AiReportSummary, AiRun } from "$lib/types";
+  import { Check, ChevronDown, Bot, Copy, Download, ExternalLink, FileText, FolderOpen, OctagonX, Play, Printer, RefreshCw, Search, Terminal, Trash2, X } from "lucide-svelte";
+  import type { AiHandoff, AiPruneOutcome, AiReport, AiReportFormat, AiReportSummary, AiRun } from "$lib/types";
   import {
     clearAiReportTarget,
+    dismissHandoff,
     getAiEvents,
+    getAiHandoffs,
     getAiMode,
     getAiRun,
     getAiRuns,
@@ -18,6 +20,7 @@
     showAiReports,
     stopAiRun,
     stopAllAiRuns,
+    takeOverHandoff,
   } from "$lib/stores/ai.svelte";
   import { notify } from "$lib/stores/notifications.svelte";
   import { copyTextWithFallback } from "$lib/utils/clipboard";
@@ -90,6 +93,7 @@
   ];
 
   const runs = $derived(getAiRuns());
+  const handoffs = $derived(getAiHandoffs());
   const liveIds = $derived(new Set(runs.filter((r) => r.connected && r.ended === null).map((r) => r.run_id)));
   const shownReports = $derived(filterReports(reports, reportQuery, reportFilter));
   const filtering = $derived(reportQuery.trim() !== "" || reportFilter !== "all");
@@ -291,6 +295,14 @@
     }
   }
 
+  async function handleTakeOver(handoff: AiHandoff) {
+    await takeOverHandoff(handoff);
+  }
+
+  async function handleDismissHandoff(id: string) {
+    await dismissHandoff(id);
+  }
+
   function requestSummary(r: (typeof waiting)[number]["request"]): string {
     const s = r.subject;
     if (s.kind === "call") return s.call.command ?? `${toolLabel(s.call.tool)}${s.call.path ? ` ${s.call.path}` : ""}`;
@@ -298,6 +310,66 @@
     return `Wider access for ${s.duration}`;
   }
 </script>
+
+{#snippet handoffsPanel()}
+  {#if handoffs.length > 0}
+    <section class="panel mb-4 border-warning/40" aria-label="Agent handoffs">
+      <div class="panel-header">
+        <div class="flex items-center gap-2">
+          <h2 class="panel-title">Operator handoffs</h2>
+          <span class="badge badge-warning tabular-nums">{handoffs.length} pending</span>
+        </div>
+        <span class="type-meta">Suggested commands are never auto-executed</span>
+      </div>
+      <ul class="m-0 flex list-none flex-col p-0" aria-label="Pending handoffs">
+        {#each handoffs as handoff (handoff.id)}
+          <li class="flex flex-col gap-2 border-t border-border-subtle px-4 py-3 first:border-t-0">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div class="flex min-w-0 flex-1 flex-col gap-1">
+                <div class="flex flex-wrap items-center gap-1.5 text-sm">
+                  <span class="font-medium text-primary">{handoff.agent || "AI agent"}</span>
+                  <span class="tag">{handoff.host}</span>
+                  {#if handoff.cwd}
+                    <span class="mono rounded bg-surface-subtle px-1.5 py-0.5 text-xs text-secondary" title={handoff.cwd}>
+                      {handoff.cwd}
+                    </span>
+                  {/if}
+                  <span class="type-meta" title={formatDateTime(handoff.created_at, timezone)}>
+                    {formatRelative(handoff.created_at, now)}
+                  </span>
+                </div>
+                <p class="m-0 text-sm text-secondary">{handoff.summary}</p>
+                {#if handoff.suggested_command}
+                  <div class="mt-0.5 flex flex-col gap-0.5">
+                    <span class="type-meta">Suggested command (pre-filled without pressing Enter)</span>
+                    <code class="code-block m-0 select-text py-1.5 text-xs">{handoff.suggested_command}</code>
+                  </div>
+                {/if}
+              </div>
+              <div class="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  onclick={() => void handleTakeOver(handoff)}
+                >
+                  <Terminal size={13} aria-hidden="true" />
+                  Take over in Console
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  onclick={() => void handleDismissHandoff(handoff.id)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
+{/snippet}
 
 {#snippet installCommandBlock()}
   <div class="code-block mt-1 flex w-full max-w-sm items-center gap-2 overflow-hidden py-1.5 pr-1.5">
@@ -612,7 +684,8 @@
         </div>
       {/if}
     {:else if runs.length === 0}
-      <div class="empty-state h-full">
+      {@render handoffsPanel()}
+      <div class="empty-state {handoffs.length > 0 ? 'py-10' : 'h-full'}">
         <div class="empty-state-icon"><Bot size={18} /></div>
         <div class="empty-state-title">No agent is connected</div>
         <p class="empty-state-desc">
@@ -627,6 +700,7 @@
         </div>
       </div>
     {:else}
+      {@render handoffsPanel()}
       <div class="grid items-start gap-4 lg:grid-cols-[minmax(260px,340px)_minmax(0,1fr)]">
         <ul class="m-0 flex list-none flex-col gap-2 p-0" aria-label="Runs">
           {#each runs as run (run.run_id)}

@@ -5,7 +5,7 @@ use tauri::{AppHandle, Emitter};
 
 use serde::Serialize;
 
-use super::types::{RunSummary, StoredEvent};
+use super::types::{HandoffRequest, RunSummary, StoredEvent};
 
 #[derive(Serialize, Clone)]
 struct EventPayload<'a> {
@@ -32,6 +32,10 @@ pub trait HubSink: Send + Sync + 'static {
     fn event(&self, run_id: &str, event: &StoredEvent);
     /// A request the user has not seen yet.
     fn request(&self, run_id: &str, client: &str, request: &ApprovalRequest);
+    /// A new agent-to-human handoff request.
+    fn handoff(&self, handoff: &HandoffRequest);
+    /// Full pending handoff queue after additions, dismissals, or run-end clears.
+    fn handoffs_changed(&self, handoffs: &[HandoffRequest]);
     fn error(&self, run_id: &str, message: &str);
 }
 
@@ -65,9 +69,33 @@ impl HubSink for TauriSink {
         );
     }
 
+    fn handoff(&self, handoff: &HandoffRequest) {
+        let _ = self.0.emit("ai-handoff", handoff);
+        // Keep OS notifications free of untrusted agent summary text.
+        let _ = crate::tray::send_desktop_notification(
+            "Agent handoff requested".to_string(),
+            handoff_notification_body(handoff),
+        );
+    }
+
+    fn handoffs_changed(&self, handoffs: &[HandoffRequest]) {
+        let _ = self.0.emit("ai-handoffs-changed", handoffs);
+    }
+
     fn error(&self, run_id: &str, message: &str) {
         let _ = self.0.emit("ai://error", ErrorPayload { run_id, message });
     }
+}
+
+/// `<agent>: handoff for <host>`, without untrusted summary text.
+pub(super) fn handoff_notification_body(handoff: &HandoffRequest) -> String {
+    let agent = if handoff.agent.trim().is_empty() {
+        "AI agent"
+    } else {
+        handoff.agent.as_str()
+    };
+    let body = format!("{agent}: handoff for {}", handoff.host);
+    body.chars().take(160).collect()
 }
 
 /// `<client>: <what> on <hosts>`, short and without agent-written text.

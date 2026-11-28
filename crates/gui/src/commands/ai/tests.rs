@@ -1,7 +1,9 @@
-use super::hub::{AiHub, MAX_CLOSED_RUNS, MAX_GRANT_MINUTES, RunHello, build_grant};
-use super::sink::{HubSink, notification_body};
+use super::hub::{
+    AiHub, MAX_CLOSED_RUNS, MAX_GRANT_MINUTES, MAX_PENDING_HANDOFFS, RunHello, build_grant,
+};
+use super::sink::{HubSink, handoff_notification_body, notification_body};
 use super::socket::Discovery;
-use super::types::{RunSummary, StoredEvent};
+use super::types::{AiPolicyDto, HandoffRequest, RunSummary, StoredEvent};
 use bayesian_ssh::services::ai::ipc::IPC_VERSION;
 use bayesian_ssh::services::ai::ipc::ServerMsg;
 use bayesian_ssh::services::ai::types::{
@@ -23,6 +25,8 @@ struct Recorder {
     runs: Mutex<Vec<Vec<RunSummary>>>,
     events: Mutex<Vec<(String, u64)>>,
     requests: Mutex<Vec<String>>,
+    handoffs: Mutex<Vec<HandoffRequest>>,
+    handoff_snapshots: Mutex<Vec<Vec<HandoffRequest>>>,
     errors: Mutex<Vec<String>>,
     notified: AtomicUsize,
 }
@@ -40,6 +44,15 @@ impl HubSink for Recorder {
             .lock()
             .unwrap()
             .push(request.request_id.clone());
+    }
+    fn handoff(&self, handoff: &HandoffRequest) {
+        self.handoffs.lock().unwrap().push(handoff.clone());
+    }
+    fn handoffs_changed(&self, handoffs: &[HandoffRequest]) {
+        self.handoff_snapshots
+            .lock()
+            .unwrap()
+            .push(handoffs.to_vec());
     }
     fn error(&self, _run_id: &str, message: &str) {
         self.errors.lock().unwrap().push(message.into());
@@ -616,4 +629,183 @@ fn older_connection_closing_does_not_detach_the_newer_one() {
     let _new = hub.attach(hello(), tx2);
     hub.detach("run-1", old);
     assert!(hub.list_runs()[0].connected);
+}
+
+// -- handoffs
+
+fn sample_handoff(id: &str, run_id: &str, host: &str) -> HandoffRequest {
+    HandoffRequest {
+        id: id.into(),
+        run_id: run_id.into(),
+        agent: "Claude Code 2.0".into(),
+        host: host.into(),
+        cwd: Some("/var/log/nginx".into()),
+        summary: "Inspect elevated 502 rate on upstream workers".into(),
+        suggested_command: Some("tail -n 100 /var/log/nginx/error.log".into()),
+        created_at: "2026-11-28T20:00:00Z".into(),
+    }
+}
+
+#[test]
+fn handoff_queue_is_bounded_and_deduplicates_by_id() {
+    let rec = Arc::new(Recorder::default());
+    let hub = AiHub::new(rec.clone());
+
+    for idx in 0..(MAX_PENDING_HANDOFFS + 8) {
+        hub.on_handoff(sample_handoff(&format!("h-{idx:02}"), "run-1", "prod-api-01"));
+    }
+    // Duplicate id should not evict or emit again.
+    hub.on_handoff(sample_handoff("h-39", "run-1", "prod-api-01"));
+
+    let pending = hub.list_handoffs();
+    assert_eq!(pending.len(), MAX_PENDING_HANDOFFS);
+    assert_eq!(pending.first().unwrap().id, "h-08");
+    assert_eq!(pending.last().unwrap().id, "h-39");
+    assert_eq!(rec.handoffs.lock().unwrap().len(), MAX_PENDING_HANDOFFS + 8);
+}
+
+#[test]
+fn handoff_dismissal_removes_entry_and_reports_unknown_ids() {
+    let rec = Arc::new(Recorder::default());
+    let hub = AiHub::new(rec.clone());
+    hub.on_handoff(sample_handoff("h-1", "run-1", "prod-api-01"));
+    hub.on_handoff(sample_handoff("h-2", "run-1", "staging-web"));
+
+    assert!(hub.dismiss_handoff("h-1"));
+    assert!(!hub.dismiss_handoff("h-1"));
+    assert!(!hub.dismiss_handoff("does-not-exist"));
+
+    let remaining = hub.list_handoffs();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "h-2");
+    assert_eq!(
+        rec.handoff_snapshots.lock().unwrap().last().unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn handoffs_auto_clear_when_run_ends_or_disconnects() {
+    let rec = Arc::new(Recorder::default());
+    let hub = AiHub::new(rec);
+    let (tx1, _rx1) = unbounded_channel();
+    let (tx2, _rx2) = unbounded_channel();
+    let conn1 = hub.attach(
+        RunHello {
+            run_id: "run-1".into(),
+            client: "Claude Code 2.0".into(),
+            policy: "default".into(),
+            started_at: "2026-11-28T20:00:00Z".into(),
+        },
+        tx1,
+    );
+    let conn2 = hub.attach(
+        RunHello {
+            run_id: "run-2".into(),
+            client: "Codex".into(),
+            policy: "default".into(),
+            started_at: "2026-11-28T20:01:00Z".into(),
+        },
+        tx2,
+    );
+
+    hub.on_handoff(sample_handoff("h-1", "run-1", "prod-api-01"));
+    hub.on_handoff(sample_handoff("h-2", "run-2", "staging-web"));
+    assert_eq!(hub.list_handoffs().len(), 2);
+
+    // RunEnded clears run-1 handoffs without touching run-2.
+    hub.on_message(
+        "run-1",
+        ServerMsg::Event {
+            event: AiEvent::RunEnded {
+                run_id: "run-1".into(),
+                reason: "stopped".into(),
+            },
+        },
+    );
+    let after_end = hub.list_handoffs();
+    assert_eq!(after_end.len(), 1);
+    assert_eq!(after_end[0].run_id, "run-2");
+
+    // Detaching run-2 clears its remaining handoffs.
+    hub.detach("run-1", conn1);
+    hub.detach("run-2", conn2);
+    assert!(hub.list_handoffs().is_empty());
+}
+
+#[tokio::test]
+async fn socket_receives_handoff_ipc_messages() {
+    let (_dir, runs, rec, hub) = setup();
+    let sock_path = runs.join("run-handoff.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["type"] == "hello" {
+                let hello = serde_json::to_vec(&ServerMsg::Hello {
+                    version: IPC_VERSION,
+                    run_id: "run-handoff".into(),
+                    client: "Claude Code 2.0".into(),
+                    policy: "operate".into(),
+                    started_at: "2026-11-28T20:00:00Z".into(),
+                    on_behalf_of: "alice".into(),
+                    hosts: vec!["prod-api-01".into()],
+                })
+                .unwrap();
+                write.write_all(&hello).await.unwrap();
+                write.write_all(b"\n").await.unwrap();
+
+                // Push a flat handoff IPC frame (without explicit agent: hub fills run client).
+                let handoff_msg = serde_json::json!({
+                    "type": "handoff",
+                    "id": "hoff-ipc-1",
+                    "host": "prod-api-01",
+                    "cwd": "/srv/api",
+                    "summary": "Need operator to inspect live worker pool",
+                    "suggested_command": "systemctl status api"
+                });
+                let mut bytes = serde_json::to_vec(&handoff_msg).unwrap();
+                bytes.push(b'\n');
+                write.write_all(&bytes).await.unwrap();
+                write.flush().await.unwrap();
+                break;
+            }
+        }
+        // Keep the socket open until the test completes.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let mut disc = Discovery::default();
+    disc.scan(&hub, &runs).await;
+    until("handoff received", || hub.list_handoffs().len() == 1).await;
+
+    let h = &hub.list_handoffs()[0];
+    assert_eq!(h.id, "hoff-ipc-1");
+    assert_eq!(h.run_id, "run-handoff");
+    assert_eq!(h.agent, "Claude Code 2.0");
+    assert_eq!(h.host, "prod-api-01");
+    assert_eq!(h.cwd.as_deref(), Some("/srv/api"));
+    assert_eq!(h.suggested_command.as_deref(), Some("systemctl status api"));
+    assert_eq!(rec.handoffs.lock().unwrap().len(), 1);
+    assert_eq!(
+        handoff_notification_body(h),
+        "Claude Code 2.0: handoff for prod-api-01"
+    );
+
+    server.abort();
+}
+
+#[test]
+fn ai_policy_dto_defaults_allow_tunnels_to_false_and_round_trips() {
+    let dto: AiPolicyDto = serde_json::from_str(r#"{"profile":"operate"}"#).unwrap();
+    assert!(!dto.allow_tunnels);
+
+    let enabled: AiPolicyDto =
+        serde_json::from_str(r#"{"profile":"operate","allow_tunnels":true}"#).unwrap();
+    assert!(enabled.allow_tunnels);
+    let serialized = serde_json::to_value(&enabled).unwrap();
+    assert_eq!(serialized["allow_tunnels"], serde_json::Value::Bool(true));
 }

@@ -19,7 +19,8 @@ use super::files::{self, ReportFiles};
 use super::hub::AiHub;
 use super::sink::TauriSink;
 use super::types::{
-    AiClientInstallResult, AiClientStatus, AiSettingsView, RunSummary, StoredEvent,
+    AiClientInstallResult, AiClientStatus, AiPolicyDto, AiSettingsView, HandoffRequest, RunSummary,
+    StoredEvent,
 };
 use crate::commands::{AllowedPaths, CommandError};
 
@@ -81,6 +82,16 @@ pub fn ai_revoke_grant(
     hub.revoke_grant(&run_id, &grant_id)
 }
 
+#[tauri::command]
+pub fn ai_list_handoffs(hub: State<'_, Arc<AiHub>>) -> Vec<HandoffRequest> {
+    hub.list_handoffs()
+}
+
+#[tauri::command]
+pub fn ai_dismiss_handoff(hub: State<'_, Arc<AiHub>>, id: String) -> bool {
+    hub.dismiss_handoff(&id)
+}
+
 const MIN_APPROVAL_TIMEOUT_SECS: u64 = 15;
 const MAX_APPROVAL_TIMEOUT_SECS: u64 = 86_400;
 
@@ -107,17 +118,105 @@ fn clean_list(items: Vec<String>) -> Vec<String> {
     out
 }
 
-fn profile_defaults_map() -> BTreeMap<String, Policy> {
+fn profile_defaults_map() -> BTreeMap<String, AiPolicyDto> {
     let mut map = BTreeMap::new();
-    map.insert("observe".into(), policy::builtin_profile(Profile::Observe));
-    map.insert("operate".into(), policy::builtin_profile(Profile::Operate));
-    map.insert("oncall".into(), policy::builtin_profile(Profile::Oncall));
-    map.insert("yolo".into(), policy::builtin_profile(Profile::Yolo));
+    map.insert(
+        "observe".into(),
+        AiPolicyDto::from_policy(&policy::builtin_profile(Profile::Observe), Some(false)),
+    );
+    map.insert(
+        "operate".into(),
+        AiPolicyDto::from_policy(&policy::builtin_profile(Profile::Operate), Some(false)),
+    );
+    map.insert(
+        "oncall".into(),
+        AiPolicyDto::from_policy(&policy::builtin_profile(Profile::Oncall), Some(false)),
+    );
+    map.insert(
+        "yolo".into(),
+        AiPolicyDto::from_policy(&policy::builtin_profile(Profile::Yolo), Some(false)),
+    );
     map
 }
 
+fn read_policy_allow_tunnels(config_file: &Path) -> BTreeMap<String, bool> {
+    let Ok(content) = std::fs::read_to_string(config_file) else {
+        return BTreeMap::new();
+    };
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return BTreeMap::new();
+    };
+    let Some(policies) = root
+        .get("ai")
+        .and_then(|ai| ai.get("policies"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return BTreeMap::new();
+    };
+    policies
+        .iter()
+        .filter_map(|(name, pol)| {
+            pol.get("allow_tunnels")
+                .and_then(serde_json::Value::as_bool)
+                .map(|flag| (name.clone(), flag))
+        })
+        .collect()
+}
+
+fn persist_policy_allow_tunnels(
+    config_file: &Path,
+    flags: &BTreeMap<String, bool>,
+) -> Result<(), CommandError> {
+    let content = std::fs::read_to_string(config_file)
+        .map_err(|e| CommandError::from(format!("read config '{}': {e}", config_file.display())))?;
+    let mut root: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| CommandError::from(format!("parse config '{}': {e}", config_file.display())))?;
+    let Some(policies) = root
+        .get_mut("ai")
+        .and_then(|ai| ai.get_mut("policies"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for (name, pol) in policies.iter_mut() {
+        let Some(obj) = pol.as_object_mut() else {
+            continue;
+        };
+        let desired = flags.get(name).copied().unwrap_or(false);
+        if obj
+            .get("allow_tunnels")
+            .and_then(serde_json::Value::as_bool)
+            != Some(desired)
+        {
+            obj.insert("allow_tunnels".into(), serde_json::Value::Bool(desired));
+            changed = true;
+        }
+    }
+    if changed {
+        let pretty = serde_json::to_string_pretty(&root)
+            .map_err(|e| CommandError::from(format!("serialize config: {e}")))?;
+        bayesian_ssh::config::atomic_write(config_file, &pretty)?;
+        bayesian_ssh::config::enforce_secure_file(config_file);
+    }
+    Ok(())
+}
+
 fn build_settings_view(config: &AppConfig) -> AiSettingsView {
-    let config_path = config.config_file().display().to_string();
+    let config_file = config.config_file();
+    let config_path = config_file.display().to_string();
+    let allow_tunnels_map = read_policy_allow_tunnels(&config_file);
+    let policies = config
+        .ai
+        .policies
+        .iter()
+        .map(|(name, pol)| {
+            (
+                name.clone(),
+                AiPolicyDto::from_policy(pol, allow_tunnels_map.get(name).copied()),
+            )
+        })
+        .collect();
     let mut warnings = BTreeMap::new();
     for name in config.ai.policies.keys() {
         let w = policy::validation_warnings(config, name);
@@ -147,7 +246,7 @@ fn build_settings_view(config: &AppConfig) -> AiSettingsView {
         .collect();
 
     AiSettingsView {
-        policies: config.ai.policies.clone(),
+        policies,
         record_output: config.ai.record_output,
         approval_timeout_secs: config.ai.approval_timeout_secs,
         trusted_tag_sources: config.ai.trusted_tag_sources.clone(),
@@ -309,6 +408,8 @@ pub fn ai_save_global_settings(
     trusted_tag_sources: Vec<String>,
 ) -> Result<AiSettingsView, CommandError> {
     let mut config = AppConfig::load(None)?;
+    let config_file = config.config_file();
+    let existing_tunnels = read_policy_allow_tunnels(&config_file);
     apply_global_settings(
         &mut config,
         approval_timeout_secs,
@@ -317,6 +418,7 @@ pub fn ai_save_global_settings(
     )
     .map_err(CommandError::from)?;
     config.save()?;
+    persist_policy_allow_tunnels(&config_file, &existing_tunnels)?;
     Ok(build_settings_view(&config))
 }
 
@@ -325,12 +427,27 @@ pub fn ai_save_global_settings(
 pub fn ai_save_policy(
     name: String,
     original_name: Option<String>,
-    policy: Policy,
+    policy: AiPolicyDto,
 ) -> Result<AiSettingsView, CommandError> {
     let mut config = AppConfig::load(None)?;
-    apply_policy_save(&mut config, &name, original_name.as_deref(), policy)
+    let config_file = config.config_file();
+    let mut allow_tunnels_map = read_policy_allow_tunnels(&config_file);
+    let allow_tunnels = policy.allow_tunnels;
+    let validated_name = validate_policy_name(&name).map_err(CommandError::from)?;
+    let orig_trimmed = original_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    apply_policy_save(&mut config, &validated_name, orig_trimmed, policy.into_policy())
         .map_err(CommandError::from)?;
+    if let Some(old) = orig_trimmed
+        && old != validated_name
+    {
+        allow_tunnels_map.remove(old);
+    }
+    allow_tunnels_map.insert(validated_name, allow_tunnels);
     config.save()?;
+    persist_policy_allow_tunnels(&config_file, &allow_tunnels_map)?;
     Ok(build_settings_view(&config))
 }
 
@@ -342,10 +459,14 @@ pub fn ai_delete_policy(name: String) -> Result<AiSettingsView, CommandError> {
         return Err("Policy name is required.".into());
     }
     let mut config = AppConfig::load(None)?;
+    let config_file = config.config_file();
+    let mut allow_tunnels_map = read_policy_allow_tunnels(&config_file);
     if config.ai.policies.remove(trimmed).is_none() {
         return Err(format!("Policy '{trimmed}' was not found.").into());
     }
+    allow_tunnels_map.remove(trimmed);
     config.save()?;
+    persist_policy_allow_tunnels(&config_file, &allow_tunnels_map)?;
     Ok(build_settings_view(&config))
 }
 
@@ -794,11 +915,13 @@ mod tests {
     }
 
     #[test]
-    fn profile_defaults_include_all_three_profiles() {
+    fn profile_defaults_include_all_builtin_profiles() {
         let defaults = profile_defaults_map();
-        assert_eq!(defaults.len(), 3);
+        assert_eq!(defaults.len(), 4);
         assert_eq!(defaults["observe"].budgets.changes_per_run, 0);
         assert_eq!(defaults["operate"].profile, Profile::Operate);
         assert_eq!(defaults["oncall"].budgets.run_ttl, "4h");
+        assert_eq!(defaults["yolo"].profile, Profile::Yolo);
+        assert!(defaults.values().all(|p| !p.allow_tunnels));
     }
 }

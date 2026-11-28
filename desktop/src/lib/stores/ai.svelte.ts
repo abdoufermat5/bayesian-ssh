@@ -1,15 +1,24 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AiApprovalRequest, AiRun, AiStoredEvent } from "$lib/types";
+import type { AiApprovalRequest, AiHandoff, AiRun, AiStoredEvent } from "$lib/types";
 import { notify } from "$lib/stores/notifications.svelte";
+import {
+  AI_ATTENTION,
+  raiseAttention,
+  resolveAttention,
+  resolveAttentionPrefix,
+} from "$lib/stores/attention.svelte";
 
 /**
  * Live state of bssh AI runs. The Rust side (`commands/ai.rs`) keeps one
- * socket per `bssh ai mcp` process and pushes three events:
+ * socket per `bssh ai mcp` process and pushes events:
  *  - `ai://runs`: every run, after any change (replaces the list);
  *  - `ai://event`: one timeline entry of a run;
- *  - `ai://request`: a new approval request (opens the approval dialog).
+ *  - `ai://request`: a new approval request (opens the approval dialog);
+ *  - `ai-handoff`: an agent-to-human terminal handoff request.
  */
+
+const MAX_PENDING_HANDOFFS = 32;
 
 /** A pending request with the run it belongs to. */
 export interface PendingApproval {
@@ -17,12 +26,16 @@ export interface PendingApproval {
   request: AiApprovalRequest;
 }
 
+type HandoffConsoleOpener = (handoff: AiHandoff) => Promise<boolean>;
+
 let runs = $state.raw<AiRun[]>([]);
 let events = $state.raw<Record<string, AiStoredEvent[]>>({});
+let handoffs = $state.raw<AiHandoff[]>([]);
 let dialogOpen = $state(false);
 let dialogRequestId = $state<string | null>(null);
 /** Requests answered here and waiting for the run to confirm: hidden from the dialog. */
 let answered = $state.raw<Set<string>>(new Set());
+let consoleHandoffOpener: HandoffConsoleOpener | null = null;
 
 let unlisten: UnlistenFn[] = [];
 let starting: Promise<void> | null = null;
@@ -73,6 +86,14 @@ export function getAiEvents(runId: string): AiStoredEvent[] {
   return events[runId] ?? [];
 }
 
+export function getAiHandoffs(): AiHandoff[] {
+  return handoffs;
+}
+
+export function registerConsoleHandoffOpener(opener: HandoffConsoleOpener) {
+  consoleHandoffOpener = opener;
+}
+
 const derivedPendingApprovals = $derived<PendingApproval[]>(
   runs
     .flatMap((run) => run.pending.map((request) => ({ run, request })))
@@ -86,7 +107,7 @@ export function pendingApprovals(): PendingApproval[] {
 }
 
 export function aiPendingCount(): number {
-  return pendingApprovals().length;
+  return pendingApprovals().length + handoffs.length;
 }
 
 export function approvalDialogOpen(): boolean {
@@ -137,6 +158,50 @@ async function loadEvents(runId: string) {
   }
 }
 
+function formatHandoffBody(handoff: AiHandoff): string | undefined {
+  const parts: string[] = [];
+  if (handoff.cwd) parts.push(`cwd: ${handoff.cwd}`);
+  if (handoff.suggested_command) parts.push(`Suggested command: ${handoff.suggested_command}`);
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
+function syncHandoffAttention(next: AiHandoff[]) {
+  const activeIds = new Set(next.map((h) => h.id));
+  for (const prev of handoffs) {
+    if (!activeIds.has(prev.id)) {
+      resolveAttention(AI_ATTENTION.handoff(prev.id));
+    }
+  }
+  for (const handoff of next) {
+    raiseAttention({
+      id: AI_ATTENTION.handoff(handoff.id),
+      severity: "warning",
+      title: `${handoff.agent || "AI agent"} requested handoff on ${handoff.host}: ${handoff.summary}`,
+      body: formatHandoffBody(handoff),
+      dismissible: true,
+      action: {
+        label: "Take over in Console",
+        tab: "terminals",
+        onAction: () => {
+          void takeOverHandoff(handoff);
+        },
+      },
+      onDismiss: () => dismissHandoff(handoff.id),
+    });
+  }
+}
+
+function setHandoffs(next: AiHandoff[]) {
+  const bounded = next.slice(-MAX_PENDING_HANDOFFS);
+  syncHandoffAttention(bounded);
+  handoffs = bounded;
+}
+
+function upsertHandoff(incoming: AiHandoff) {
+  if (handoffs.some((h) => h.id === incoming.id)) return;
+  setHandoffs([...handoffs, incoming]);
+}
+
 function setRuns(next: AiRun[]) {
   const nextIds = new Set(next.map((r) => r.run_id));
   const known = new Set(Object.keys(events));
@@ -147,6 +212,13 @@ function setRuns(next: AiRun[]) {
   runs = next;
   for (const run of next) {
     if (!known.has(run.run_id)) void loadEvents(run.run_id);
+  }
+  // Auto-clear handoffs belonging to runs that have explicitly ended or disconnected.
+  const closedRunIds = new Set(
+    next.filter((r) => !r.connected || r.ended !== null).map((r) => r.run_id),
+  );
+  if (closedRunIds.size > 0 && handoffs.some((h) => closedRunIds.has(h.run_id))) {
+    setHandoffs(handoffs.filter((h) => !closedRunIds.has(h.run_id)));
   }
   // Answered requests that are gone from every run are settled.
   const open = new Set(next.flatMap((r) => r.pending.map((p) => p.request_id)));
@@ -173,6 +245,12 @@ export function startAi(): Promise<void> {
         answered = new Set();
         notify(e.payload.message, "error");
       }),
+      listen<AiHandoff>("ai-handoff", (e) => {
+        upsertHandoff(e.payload);
+      }),
+      listen<AiHandoff[]>("ai-handoffs-changed", (e) => {
+        setHandoffs(e.payload);
+      }),
     ]);
     if (gen !== listenerGeneration) {
       for (const off of subs) off();
@@ -180,9 +258,15 @@ export function startAi(): Promise<void> {
     }
     unlisten = subs;
     try {
-      const initial = await invoke<AiRun[]>("ai_list_runs");
+      const [initial, initialHandoffs] = await Promise.all([
+        invoke<AiRun[]>("ai_list_runs"),
+        invoke<AiHandoff[]>("ai_list_handoffs").catch(() => [] as AiHandoff[]),
+      ]);
       if (gen !== listenerGeneration) return;
       setRuns(initial);
+      if (Array.isArray(initialHandoffs) && initialHandoffs.length > 0) {
+        setHandoffs(initialHandoffs);
+      }
       if (pendingApprovals().length > 0) openApproval();
     } catch (err) {
       console.error("Failed to list AI runs", err);
@@ -200,6 +284,31 @@ export function stopAiListeners() {
   for (const off of unlisten) off();
   unlisten = [];
   starting = null;
+  resolveAttentionPrefix("ai:handoff:");
+  handoffs = [];
+}
+
+export async function dismissHandoff(id: string): Promise<void> {
+  resolveAttention(AI_ATTENTION.handoff(id));
+  handoffs = handoffs.filter((h) => h.id !== id);
+  try {
+    await invoke("ai_dismiss_handoff", { id });
+  } catch (err) {
+    console.error("Failed to dismiss AI handoff", err);
+  }
+}
+
+/**
+ * Dismiss the handoff notice, open or focus a Console tab for `handoff.host`,
+ * and attach the handoff context banner without auto-executing any command.
+ */
+export async function takeOverHandoff(handoff: AiHandoff): Promise<boolean> {
+  await dismissHandoff(handoff.id);
+  if (!consoleHandoffOpener) {
+    notify("Console handoff is not ready yet.", "error");
+    return false;
+  }
+  return consoleHandoffOpener(handoff);
 }
 
 /** Approve or deny one request. Throws the backend's message on failure. */

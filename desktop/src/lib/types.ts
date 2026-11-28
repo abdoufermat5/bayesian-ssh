@@ -653,6 +653,18 @@ export interface AiRun {
   pause_reason?: string | null;
 }
 
+/** Agent-to-human terminal handoff request (`ai_list_handoffs`, `ai-handoff`). */
+export interface AiHandoff {
+  id: string;
+  run_id: string;
+  agent: string;
+  host: string;
+  cwd?: string | null;
+  summary: string;
+  suggested_command?: string | null;
+  created_at: string;
+}
+
 /** `ai_reports()`: one past run from the audit log. */
 export interface AiReportSummary {
   run_id: string;
@@ -776,6 +788,7 @@ export interface AiPolicy {
   deny: string[];
   budgets: AiBudgets;
   redact: { vault_secrets: boolean; patterns: string };
+  allow_tunnels?: boolean;
 }
 
 export interface AiClientStatus {

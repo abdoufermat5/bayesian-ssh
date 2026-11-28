@@ -11,7 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
 use super::sink::HubSink;
-use super::types::{RunSummary, StoredEvent};
+use super::types::{HandoffRequest, RunSummary, StoredEvent};
 use crate::commands::CommandError;
 
 /// Approval channel recorded in the audit.
@@ -20,6 +20,8 @@ pub(super) const CHANNEL: &str = "desktop";
 pub(super) const MAX_EVENTS_PER_RUN: usize = 1000;
 /// Runs that are no longer connected, newest first, kept in the list.
 pub(super) const MAX_CLOSED_RUNS: usize = 20;
+/// Maximum pending agent-to-human handoffs retained in memory.
+pub(super) const MAX_PENDING_HANDOFFS: usize = 32;
 /// Longest grant a click can create.
 pub(super) const MAX_GRANT_MINUTES: u32 = 8 * 60;
 pub(super) const MAX_DENY_REASON_CHARS: usize = 500;
@@ -73,6 +75,7 @@ impl RunState {
 #[derive(Default)]
 pub(super) struct HubState {
     runs: BTreeMap<String, RunState>,
+    handoffs: VecDeque<HandoffRequest>,
     next_conn: u64,
     tick: u64,
 }
@@ -83,6 +86,8 @@ pub(super) struct Effects {
     pub(super) changed: bool,
     pub(super) events: Vec<(String, StoredEvent)>,
     pub(super) requests: Vec<(String, String, ApprovalRequest)>,
+    pub(super) handoffs: Vec<HandoffRequest>,
+    pub(super) handoffs_changed: bool,
     pub(super) errors: Vec<(String, String)>,
 }
 
@@ -108,17 +113,27 @@ impl AiHub {
 
     pub(super) fn apply(&self, f: impl FnOnce(&mut HubState, &mut Effects)) {
         let mut fx = Effects::default();
-        let runs = {
+        let (runs, handoffs_snapshot) = {
             let mut st = self.lock();
             f(&mut st, &mut fx);
             prune_closed(&mut st);
-            fx.changed.then(|| summaries(&st))
+            let runs = fx.changed.then(|| summaries(&st));
+            let handoffs = fx
+                .handoffs_changed
+                .then(|| st.handoffs.iter().cloned().collect::<Vec<_>>());
+            (runs, handoffs)
         };
         for (run_id, event) in &fx.events {
             self.sink.event(run_id, event);
         }
         for (run_id, client, request) in &fx.requests {
             self.sink.request(run_id, client, request);
+        }
+        for handoff in &fx.handoffs {
+            self.sink.handoff(handoff);
+        }
+        if let Some(handoffs) = handoffs_snapshot {
+            self.sink.handoffs_changed(&handoffs);
         }
         for (run_id, message) in &fx.errors {
             self.sink.error(run_id, message);
@@ -130,6 +145,42 @@ impl AiHub {
 
     pub fn list_runs(&self) -> Vec<RunSummary> {
         summaries(&self.lock())
+    }
+
+    pub fn list_handoffs(&self) -> Vec<HandoffRequest> {
+        self.lock().handoffs.iter().cloned().collect()
+    }
+
+    pub fn dismiss_handoff(&self, id: &str) -> bool {
+        let mut removed = false;
+        self.apply(|st, fx| {
+            let before = st.handoffs.len();
+            st.handoffs.retain(|h| h.id != id);
+            removed = st.handoffs.len() != before;
+            if removed {
+                fx.handoffs_changed = true;
+            }
+        });
+        removed
+    }
+
+    pub(super) fn on_handoff(&self, mut handoff: HandoffRequest) {
+        self.apply(|st, fx| {
+            if handoff.agent.trim().is_empty()
+                && let Some(run) = st.runs.get(&handoff.run_id)
+            {
+                handoff.agent = run.client.clone();
+            }
+            if st.handoffs.iter().any(|h| h.id == handoff.id) {
+                return;
+            }
+            st.handoffs.push_back(handoff.clone());
+            while st.handoffs.len() > MAX_PENDING_HANDOFFS {
+                st.handoffs.pop_front();
+            }
+            fx.handoffs.push(handoff);
+            fx.handoffs_changed = true;
+        });
     }
 
     pub fn run_events(&self, run_id: &str) -> Vec<StoredEvent> {
@@ -185,6 +236,7 @@ impl AiHub {
         self.apply(|st, fx| {
             st.tick += 1;
             let tick = st.tick;
+            let mut detached = false;
             if let Some(run) = st.runs.get_mut(run_id)
                 && run.conn.as_ref().is_some_and(|c| c.id == conn_id)
             {
@@ -193,107 +245,129 @@ impl AiHub {
                 run.pending.clear();
                 run.touched = tick;
                 fx.changed = true;
+                detached = true;
+            }
+            if detached {
+                let before = st.handoffs.len();
+                st.handoffs.retain(|h| h.run_id != run_id);
+                if st.handoffs.len() != before {
+                    fx.handoffs_changed = true;
+                }
             }
         });
     }
 
     pub(super) fn on_message(&self, run_id: &str, msg: ServerMsg) {
         self.apply(|st, fx| {
-            let Some(run) = st.runs.get_mut(run_id) else {
-                return;
-            };
-            match msg {
-                ServerMsg::Hello { .. } | ServerMsg::Ok => {}
-                ServerMsg::Pending { requests } => {
-                    run.pending = requests;
-                    for req in &run.pending {
-                        if run.seen.insert(req.request_id.clone()) {
-                            fx.requests
-                                .push((run_id.to_string(), run.client.clone(), req.clone()));
-                        }
-                    }
-                    fx.changed = true;
-                }
-                ServerMsg::NewRequest { request } => {
-                    if !run
-                        .pending
-                        .iter()
-                        .any(|r| r.request_id == request.request_id)
-                    {
-                        run.pending.push(request.clone());
-                    }
-                    if run.seen.insert(request.request_id.clone()) {
-                        fx.requests
-                            .push((run_id.to_string(), run.client.clone(), request));
-                    }
-                    fx.changed = true;
-                }
-                ServerMsg::Event { event } => {
-                    let mut summary_changed = false;
-                    match &event {
-                        AiEvent::RunStarted {
-                            client,
-                            on_behalf_of,
-                            policy,
-                            ..
-                        } => {
-                            run.client = client.clone();
-                            run.policy = policy.clone();
-                            run.on_behalf_of = Some(on_behalf_of.clone());
-                            summary_changed = true;
-                        }
-                        AiEvent::Call { decision, .. } => {
-                            run.calls += 1;
-                            if matches!(decision, Decision::Deny { .. }) {
-                                run.denied += 1;
-                            }
-                            summary_changed = true;
-                        }
-                        AiEvent::Approval { request_id, .. } => {
-                            let before = run.pending.len();
-                            run.pending.retain(|r| &r.request_id != request_id);
-                            if run.pending.len() != before {
-                                summary_changed = true;
+            let mut clear_run_handoffs = false;
+            {
+                let Some(run) = st.runs.get_mut(run_id) else {
+                    return;
+                };
+                match msg {
+                    ServerMsg::Hello { .. } | ServerMsg::Ok => {}
+                    ServerMsg::Pending { requests } => {
+                        run.pending = requests;
+                        for req in &run.pending {
+                            if run.seen.insert(req.request_id.clone()) {
+                                fx.requests.push((
+                                    run_id.to_string(),
+                                    run.client.clone(),
+                                    req.clone(),
+                                ));
                             }
                         }
-                        AiEvent::Paused { reason, .. } => {
-                            run.paused = true;
-                            run.pause_reason = Some(reason.clone());
-                            summary_changed = true;
-                        }
-                        AiEvent::Resumed { .. } => {
-                            run.paused = false;
-                            run.pause_reason = None;
-                            summary_changed = true;
-                        }
-                        AiEvent::RunEnded { reason, .. } => {
-                            run.ended = Some(reason.clone());
-                            run.pending.clear();
-                            summary_changed = true;
-                        }
-                        AiEvent::Result { .. } | AiEvent::Change { .. } => {}
-                    }
-                    let stored = StoredEvent {
-                        seq: run.next_seq,
-                        at: chrono::Utc::now().to_rfc3339(),
-                        event,
-                    };
-                    run.next_seq += 1;
-                    run.events.push_back(stored.clone());
-                    while run.events.len() > MAX_EVENTS_PER_RUN {
-                        run.events.pop_front();
-                    }
-                    fx.events.push((run_id.to_string(), stored));
-                    if summary_changed {
                         fx.changed = true;
                     }
+                    ServerMsg::NewRequest { request } => {
+                        if !run
+                            .pending
+                            .iter()
+                            .any(|r| r.request_id == request.request_id)
+                        {
+                            run.pending.push(request.clone());
+                        }
+                        if run.seen.insert(request.request_id.clone()) {
+                            fx.requests
+                                .push((run_id.to_string(), run.client.clone(), request));
+                        }
+                        fx.changed = true;
+                    }
+                    ServerMsg::Event { event } => {
+                        let mut summary_changed = false;
+                        match &event {
+                            AiEvent::RunStarted {
+                                client,
+                                on_behalf_of,
+                                policy,
+                                ..
+                            } => {
+                                run.client = client.clone();
+                                run.policy = policy.clone();
+                                run.on_behalf_of = Some(on_behalf_of.clone());
+                                summary_changed = true;
+                            }
+                            AiEvent::Call { decision, .. } => {
+                                run.calls += 1;
+                                if matches!(decision, Decision::Deny { .. }) {
+                                    run.denied += 1;
+                                }
+                                summary_changed = true;
+                            }
+                            AiEvent::Approval { request_id, .. } => {
+                                let before = run.pending.len();
+                                run.pending.retain(|r| &r.request_id != request_id);
+                                if run.pending.len() != before {
+                                    summary_changed = true;
+                                }
+                            }
+                            AiEvent::Paused { reason, .. } => {
+                                run.paused = true;
+                                run.pause_reason = Some(reason.clone());
+                                summary_changed = true;
+                            }
+                            AiEvent::Resumed { .. } => {
+                                run.paused = false;
+                                run.pause_reason = None;
+                                summary_changed = true;
+                            }
+                            AiEvent::RunEnded { reason, .. } => {
+                                run.ended = Some(reason.clone());
+                                run.pending.clear();
+                                clear_run_handoffs = true;
+                                summary_changed = true;
+                            }
+                            AiEvent::Result { .. } | AiEvent::Change { .. } => {}
+                        }
+                        let stored = StoredEvent {
+                            seq: run.next_seq,
+                            at: chrono::Utc::now().to_rfc3339(),
+                            event,
+                        };
+                        run.next_seq += 1;
+                        run.events.push_back(stored.clone());
+                        while run.events.len() > MAX_EVENTS_PER_RUN {
+                            run.events.pop_front();
+                        }
+                        fx.events.push((run_id.to_string(), stored));
+                        if summary_changed {
+                            fx.changed = true;
+                        }
+                    }
+                    ServerMsg::Grants { grants } => {
+                        run.grants = grants;
+                        fx.changed = true;
+                    }
+                    ServerMsg::Error { message } => {
+                        fx.errors.push((run_id.to_string(), message));
+                    }
                 }
-                ServerMsg::Grants { grants } => {
-                    run.grants = grants;
-                    fx.changed = true;
-                }
-                ServerMsg::Error { message } => {
-                    fx.errors.push((run_id.to_string(), message));
+            }
+            if clear_run_handoffs {
+                let before = st.handoffs.len();
+                st.handoffs.retain(|h| h.run_id != run_id);
+                if st.handoffs.len() != before {
+                    fx.handoffs_changed = true;
                 }
             }
         });

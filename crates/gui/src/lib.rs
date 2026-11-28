@@ -200,6 +200,8 @@ pub fn run() {
             commands::ai::api::ai_stop_all,
             commands::ai::api::ai_resume,
             commands::ai::api::ai_revoke_grant,
+            commands::ai::api::ai_list_handoffs,
+            commands::ai::api::ai_dismiss_handoff,
             commands::ai::api::ai_settings,
             commands::ai::api::ai_save_global_settings,
             commands::ai::api::ai_save_policy,

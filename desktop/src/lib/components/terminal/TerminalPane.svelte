@@ -2,9 +2,12 @@
   import {
     Bell,
     BookmarkPlus,
+    Bot,
+    Check,
     ChevronDown,
     ChevronUp,
     Copy,
+    CornerDownLeft,
     FileText,
     FolderOpen,
     FolderUp,
@@ -17,6 +20,8 @@
   import type { Connection } from "$lib/types";
   import { appState } from "$lib/stores/appState.svelte";
   import { openFilesAt } from "$lib/stores/filesHost.svelte";
+  import { notify } from "$lib/stores/notifications.svelte";
+  import { copyTextWithFallback } from "$lib/utils/clipboard";
   import { HOST_SHORTCUTS, TERMINAL_SHORTCUTS } from "$lib/shortcuts";
   import {
     browseFilesForTab,
@@ -25,10 +30,13 @@
     copyLastCommand,
     copyLastOutput,
     disconnectTab,
+    dismissTabHandoffContext,
     dismissTriggerAlert,
     getTerminalState,
+    insertTabCommandWithoutExecute,
     navigateCommandBlock,
     retryConnect,
+    sanitizeNonExecutingCommand,
     saveLastCommandAsSnippet,
     unsplitTab,
     type TerminalTab,
@@ -57,6 +65,45 @@
   let dragOverFiles = $state(false);
   let droppedFileNames = $state<string[]>([]);
   let dropRemoteDir = $state("~");
+  let handoffCommandDraft = $state("");
+  let lastHandoffId = $state<string | null>(null);
+  let handoffCopied = $state(false);
+
+  $effect(() => {
+    const ctx = tab.handoffContext;
+    if (!ctx) {
+      lastHandoffId = null;
+      handoffCommandDraft = "";
+      return;
+    }
+    if (ctx.handoffId !== lastHandoffId) {
+      lastHandoffId = ctx.handoffId;
+      handoffCommandDraft = ctx.suggestedCommand ? sanitizeNonExecutingCommand(ctx.suggestedCommand) : "";
+      handoffCopied = false;
+    }
+  });
+
+  async function insertHandoffCommand() {
+    const clean = sanitizeNonExecutingCommand(handoffCommandDraft);
+    if (!clean) return;
+    try {
+      await insertTabCommandWithoutExecute(tab.id, clean);
+      notify("Command inserted into terminal without pressing Enter", "info");
+    } catch (e: unknown) {
+      notify(`Could not insert command: ${String(e)}`, "error");
+    }
+  }
+
+  function copyHandoffCommand() {
+    const clean = sanitizeNonExecutingCommand(handoffCommandDraft);
+    if (!clean) return;
+    copyTextWithFallback(clean);
+    handoffCopied = true;
+    notify("Suggested command copied", "success");
+    setTimeout(() => {
+      handoffCopied = false;
+    }, 1500);
+  }
 
   const isBroadcasting = $derived(
     terminalState.broadcastMode !== "off" && terminalState.broadcastTargetIds.includes(tab.id),
@@ -338,6 +385,84 @@
           >
             <Minimize2 size={12} />
           </button>
+        {/if}
+      </div>
+    {/if}
+    {#if tab.handoffContext}
+      {@const handoff = tab.handoffContext}
+      <div
+        class="mb-2 flex shrink-0 flex-col gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-primary"
+        role="region"
+        aria-label="Agent handoff context"
+      >
+        <div class="flex items-start gap-2">
+          <Bot size={14} class="mt-0.5 shrink-0 text-warning" aria-hidden="true" />
+          <div class="flex min-w-0 flex-1 flex-col gap-1">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="font-medium text-primary">
+                Handoff from {handoff.agent || "AI agent"}
+              </span>
+              {#if handoff.cwd}
+                <span class="inline-flex items-center gap-1 rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] text-secondary" title={handoff.cwd}>
+                  <FolderOpen size={11} aria-hidden="true" />
+                  {handoff.cwd}
+                </span>
+              {/if}
+            </div>
+            <p class="m-0 text-xs leading-snug text-secondary">{handoff.summary}</p>
+          </div>
+          <button
+            type="button"
+            class="btn-icon btn-icon-sm shrink-0"
+            aria-label="Dismiss handoff banner"
+            title="Dismiss handoff banner"
+            onclick={() => dismissTabHandoffContext(tab.id)}
+          >
+            <X size={13} />
+          </button>
+        </div>
+        {#if handoff.suggestedCommand}
+          <div class="flex flex-wrap items-center gap-1.5 pl-5">
+            <input
+              type="text"
+              aria-label="Suggested handoff command"
+              class="input input-mono h-7 min-w-0 flex-1 text-xs"
+              bind:value={handoffCommandDraft}
+              spellcheck="false"
+              autocomplete="off"
+              onkeydown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void insertHandoffCommand();
+                }
+              }}
+            />
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              onclick={() => void insertHandoffCommand()}
+              title="Type into terminal without pressing Enter"
+            >
+              <CornerDownLeft size={12} aria-hidden="true" />
+              {handoff.prefilled ? "Insert again" : "Insert command"}
+            </button>
+            <button
+              type="button"
+              class="btn-icon btn-icon-sm"
+              aria-label="Copy suggested command"
+              title="Copy suggested command"
+              onclick={copyHandoffCommand}
+            >
+              {#if handoffCopied}
+                <Check size={12} class="text-success" />
+              {:else}
+                <Copy size={12} />
+              {/if}
+            </button>
+            <span class="w-full text-[11px] text-muted">
+              Not auto-executed. Inserting types the command into the prompt without pressing Enter.
+            </span>
+          </div>
         {/if}
       </div>
     {/if}

@@ -19,8 +19,17 @@
   function act(item: AttentionItem) {
     const action = item.action;
     if (!action) return;
+    if (action.onAction) {
+      void action.onAction();
+      return;
+    }
     if (action.teamId) requestTeamFocus(action.teamId);
     onTabChange(action.tab);
+  }
+
+  function dismiss(item: AttentionItem) {
+    dismissAttention(item.id);
+    void item.onDismiss?.();
   }
 
   const tone = {
@@ -71,7 +80,7 @@
               type="button"
               class="btn-icon btn-icon-sm"
               aria-label="Dismiss"
-              onclick={() => dismissAttention(item.id)}
+              onclick={() => dismiss(item)}
             >
               <X size={14} />
             </button>
