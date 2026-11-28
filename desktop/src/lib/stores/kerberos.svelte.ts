@@ -44,6 +44,7 @@ let expiresAtMs: number | null = null;
 let warnMinutes = 15;
 let warnedForExpiry: number | null = null;
 let onExpiryWarning: ((message: string) => void) | null = null;
+let shouldWarnFn: (() => boolean) | null = null;
 
 /** klist is spawned at most once a minute, and only while the window is visible. */
 const POLL_MS = 60_000;
@@ -161,6 +162,7 @@ export function getKerberosHealth(
 
 function maybeWarnExpiry(remaining: number | null) {
   if (!onExpiryWarning || remaining === null) return;
+  if (shouldWarnFn && !shouldWarnFn()) return;
   if (remaining <= 0) {
     if (warnedForExpiry !== 0) {
       warnedForExpiry = 0;
@@ -263,6 +265,7 @@ export function consumePendingConnection(): Connection | null {
 export function startKerberosMonitoring(options?: {
   warnMinutes?: number;
   onWarning?: (message: string) => void;
+  shouldWarn?: () => boolean;
 }) {
   if (options?.warnMinutes !== undefined) {
     warnMinutes = options.warnMinutes;
@@ -273,6 +276,9 @@ export function startKerberosMonitoring(options?: {
   if (options?.onWarning !== undefined) {
     onExpiryWarning = options.onWarning;
   }
+  if (options?.shouldWarn !== undefined) {
+    shouldWarnFn = options.shouldWarn;
+  }
 
   stopKerberosMonitoring();
   monitoring = true;
@@ -282,6 +288,12 @@ export function startKerberosMonitoring(options?: {
   }
   // The first status decides whether polling is needed at all.
   void refreshKerberosStatus().then(schedulePoll);
+}
+
+export function resetKerberosWarnings() {
+  warnedForExpiry = null;
+  showModal = false;
+  pendingConnection = null;
 }
 
 export function stopKerberosMonitoring() {

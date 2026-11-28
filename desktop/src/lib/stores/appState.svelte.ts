@@ -50,6 +50,7 @@ import {
   getLiveRemainingSeconds,
   openKerberosModal,
   renewKerberosTicket,
+  resetKerberosWarnings,
   startKerberosMonitoring,
   stopKerberosMonitoring,
 } from "$lib/stores/kerberos.svelte";
@@ -247,6 +248,7 @@ export class AppStateStore {
 
   loadData = async () => {
     await this.loadCoreData();
+    this.syncKerberosMonitoring();
     this.loadBackgroundData();
   }
 
@@ -373,17 +375,22 @@ export class AppStateStore {
       applyDensity(this.settings.density);
       setTerminalSmartCopy(Boolean(this.settings.terminal_smart_copy));
       applyThemeToAllTerminals(this.settings);
-
-      if (this.settings.monitor_kerberos) {
-        startKerberosMonitoring({
-          warnMinutes: this.settings.kerberos_warn_minutes,
-          onWarning: this.handleKerberosWarning,
-        });
-      } else {
-        stopKerberosMonitoring();
-      }
+      this.syncKerberosMonitoring();
     } catch (e) {
       console.error("Failed to load settings", e);
+    }
+  }
+
+  syncKerberosMonitoring = () => {
+    if (this.settings.monitor_kerberos && this.kerberosInUse) {
+      startKerberosMonitoring({
+        warnMinutes: this.settings.kerberos_warn_minutes,
+        onWarning: this.handleKerberosWarning,
+        shouldWarn: () => !this.showOnboarding && this.kerberosInUse && this.settings.monitor_kerberos,
+      });
+    } else {
+      stopKerberosMonitoring();
+      resetKerberosWarnings();
     }
   }
 
@@ -395,14 +402,7 @@ export class AppStateStore {
       await invoke("save_desktop_settings", {
         settings: { ...this.settings, onboarding_complete: true },
       });
-      if (this.settings.monitor_kerberos) {
-        startKerberosMonitoring({
-          warnMinutes: this.settings.kerberos_warn_minutes,
-          onWarning: this.handleKerberosWarning,
-        });
-      } else {
-        stopKerberosMonitoring();
-      }
+      this.syncKerberosMonitoring();
       notify("Settings saved successfully", "success");
     } catch (e: unknown) {
       notify(`Failed to save settings: ${e}`, "error");
@@ -677,6 +677,7 @@ export class AppStateStore {
 
   switchEnv = async (envName: string) => {
     try {
+      resetKerberosWarnings();
       await invoke("set_active_env", { name: envName });
       await this.loadData();
       notify(`Switched to profile '${envName}'`, "success");
