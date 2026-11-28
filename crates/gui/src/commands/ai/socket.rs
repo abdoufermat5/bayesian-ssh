@@ -269,12 +269,12 @@ async fn session(hub: Arc<AiHub>, stream: UnixStream) {
                 if let ServerMsg::Event {
                     event:
                         bayesian_ssh::services::ai::types::AiEvent::Call {
-                            tool: bayesian_ssh::services::ai::types::ToolName::HandoffSession,
-                            args,
-                            ..
+                            call,
+                            decision: bayesian_ssh::services::ai::types::Decision::Allow { .. },
                         },
                 } = &msg
-                    && let Ok(handoff) = parse_handoff_message(args, run_id)
+                    && call.tool == bayesian_ssh::services::ai::types::ToolName::HandoffSession
+                    && let Ok(handoff) = parse_handoff_message(&call.args, run_id)
                     && !handoff.host.is_empty()
                 {
                     hub.on_handoff(handoff);
