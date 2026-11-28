@@ -31,33 +31,73 @@ export function isBastionOrKerberos(conn: Connection | undefined): boolean {
   return Boolean(conn?.bastion || conn?.use_kerberos);
 }
 
+/** Matches ASCII C0 controls, DEL, and C1 controls. */
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
 /**
- * Parse an OSC 7 payload (`file://<hostname>/path/to/dir`) into a remote path.
- * Returns null for malformed or non-file URIs.
+ * Validate and normalize a remote POSIX path.
+ * Rejects control characters, non-absolute paths, and `..` traversal segments.
+ */
+export function sanitizeRemoteAbsolutePath(rawPath: string): string | null {
+  if (!rawPath || CONTROL_CHAR_RE.test(rawPath)) return null;
+  if (!rawPath.startsWith("/")) return null;
+  const rawSegments = rawPath.split("/");
+  if (rawSegments.some((seg) => seg === "..")) return null;
+  const cleanSegments = rawSegments.filter((seg) => seg.length > 0 && seg !== ".");
+  return cleanSegments.length === 0 ? "/" : `/${cleanSegments.join("/")}`;
+}
+
+/**
+ * Returns true if `path` is safe to pass as an initial SFTP directory (`~` or a
+ * sanitized absolute POSIX path).
+ */
+export function isSafeRemotePath(path: string | null | undefined): path is string {
+  if (!path || CONTROL_CHAR_RE.test(path)) return false;
+  if (path === "~") return true;
+  if (path.startsWith("~/")) {
+    const rest = path.slice(2);
+    return !rest.split("/").some((seg) => seg === "..");
+  }
+  return sanitizeRemoteAbsolutePath(path) !== null;
+}
+
+/**
+ * Parse an OSC 7 payload (`file://<hostname>/path/to/dir`) into a sanitized
+ * absolute remote path. Strictly rejects control characters, non-file URIs,
+ * malformed percent-encoding, non-absolute paths, and `..` traversal segments.
  */
 export function parseOsc7Cwd(payload: string): string | null {
+  if (!payload || CONTROL_CHAR_RE.test(payload)) return null;
   const trimmed = payload.trim();
   if (!trimmed.toLowerCase().startsWith("file://")) return null;
   const rest = trimmed.slice("file://".length);
   const slashIdx = rest.indexOf("/");
   if (slashIdx < 0) return null;
+  const host = rest.slice(0, slashIdx);
+  if (/[\s/\\]/.test(host) || CONTROL_CHAR_RE.test(host)) return null;
   const rawPath = rest.slice(slashIdx);
+  let decoded: string;
   try {
-    const decoded = decodeURIComponent(rawPath);
-    return decoded.startsWith("/") ? decoded : null;
+    decoded = decodeURIComponent(rawPath);
   } catch {
-    return rawPath.startsWith("/") ? rawPath : null;
+    return null;
   }
+  return sanitizeRemoteAbsolutePath(decoded);
 }
 
 export type Osc133Event =
   | { kind: "prompt-start" }
   | { kind: "command-start" }
-  | { kind: "command-exec" }
+  | { kind: "output-start" }
   | { kind: "command-done"; exitCode: number | null };
 
 /**
- * Parse an OSC 133 shell-integration payload (`A`, `B`, `C`, `D` or `D;<exitCode>`).
+ * Parse an OSC 133 shell-integration payload:
+ * - `A` (`prompt-start`)
+ * - `B` (`command-start`)
+ * - `C` (`output-start`)
+ * - `D` or `D;<exitCode>` (`command-done`)
  */
 export function parseOsc133(payload: string): Osc133Event | null {
   const trimmed = payload.trim();
@@ -69,11 +109,26 @@ export function parseOsc133(payload: string): Osc133Event | null {
     case "B":
       return { kind: "command-start" };
     case "C":
-      return { kind: "command-exec" };
+      return { kind: "output-start" };
     case "D": {
-      const exitStr = rest[0];
-      const parsed = exitStr !== undefined && /^-?\d+$/.test(exitStr) ? Number.parseInt(exitStr, 10) : null;
-      return { kind: "command-done", exitCode: Number.isFinite(parsed) ? parsed : null };
+      let exitCode: number | null = null;
+      const first = rest[0];
+      if (first !== undefined && /^-?\d+$/.test(first)) {
+        const parsed = Number.parseInt(first, 10);
+        if (Number.isFinite(parsed)) exitCode = parsed;
+      } else {
+        for (const param of rest) {
+          const match = /^err=(-?\d+)$/.exec(param);
+          if (match) {
+            const parsed = Number.parseInt(match[1], 10);
+            if (Number.isFinite(parsed)) {
+              exitCode = parsed;
+              break;
+            }
+          }
+        }
+      }
+      return { kind: "command-done", exitCode };
     }
     default:
       return null;

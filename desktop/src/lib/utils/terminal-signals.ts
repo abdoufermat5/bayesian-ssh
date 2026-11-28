@@ -1,7 +1,7 @@
 import type { Terminal } from "@xterm/xterm";
 import { ProgressAddon } from "@xterm/addon-progress";
 import type { ProgressState } from "$lib/utils/window-signals";
-import { parseOsc133, parseOsc7Cwd } from "$lib/utils/terminal-safety";
+import { parseOsc133, parseOsc7Cwd, type Osc133Event } from "$lib/utils/terminal-safety";
 export {
   requestAttentionIfUnfocused,
   setWindowProgress,
@@ -14,6 +14,7 @@ export interface TerminalSignalHandlers {
   onProgress(state: ProgressState, value: number): void; // value 0-100
   onCwd?(cwd: string): void;
   onCommandDone?(exitCode: number | null): void;
+  onOsc133?(event: Osc133Event, position: { row: number; col: number }): void;
 }
 
 /**
@@ -45,8 +46,12 @@ export function attachXtermSignals(term: Terminal, handlers: TerminalSignalHandl
 
   const dOsc133 = term.parser.registerOscHandler(133, (data) => {
     const ev = parseOsc133(data);
-    if (ev?.kind === "command-done") {
-      handlers.onCommandDone?.(ev.exitCode);
+    if (ev) {
+      const buf = term.buffer.active;
+      handlers.onOsc133?.(ev, { row: buf.baseY + buf.cursorY, col: buf.cursorX });
+      if (ev.kind === "command-done") {
+        handlers.onCommandDone?.(ev.exitCode);
+      }
     }
     return true;
   });

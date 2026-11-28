@@ -6,6 +6,15 @@ export interface TerminalMenuActions {
   paste(): void;          // CORE supplies: reads clipboard then pasteIntoTerminal
   find(): void;           // opens the search bar
   exportScrollback(): void;
+  /** Open Files (SFTP) at the tab's host and last reported OSC 7 CWD. */
+  browseFilesHere?: () => void;
+  /** Current sanitized remote CWD for tooltip/context, if any. */
+  getCwd?: () => string | null;
+  /** True when the shell has emitted OSC 133 command blocks for this pane. */
+  hasCommandBlocks?: () => boolean;
+  copyLastCommand?: () => void;
+  copyLastOutput?: () => void;
+  saveLastCommandAsSnippet?: () => void;
 }
 
 let activeMenuClose: (() => void) | null = null;

@@ -4,6 +4,7 @@ import type { FitAddon } from "@xterm/addon-fit";
 import type { SearchAddon } from "@xterm/addon-search";
 import { getTerminalSettings } from "$lib/utils/terminal-options";
 import type { XtermSessionHandle } from "$lib/utils/terminal-xterm";
+import { CommandBlockBuffer } from "$lib/utils/terminal-blocks";
 
 /** Non-reactive per-tab runtime: xterm objects, buffers and cleanups. */
 export interface TabRuntime {
@@ -12,6 +13,8 @@ export interface TabRuntime {
   fitAddon?: FitAddon;
   searchAddon?: SearchAddon;
   ensureSearchAddon?: () => Promise<SearchAddon | undefined>;
+  /** Bounded OSC 133 command-block row-pointer ring buffer. */
+  blocks: CommandBlockBuffer;
   /** Output received while the tab is hidden or still being created. */
   pending: Array<{ data: string; bytes: number }>;
   pendingBytes: number;
@@ -41,6 +44,7 @@ export function createRuntime(tabId: string): TabRuntime {
   const existing = runtimes.get(tabId);
   if (existing) return existing;
   const rt: TabRuntime = {
+    blocks: new CommandBlockBuffer(),
     pending: [],
     pendingBytes: 0,
     fitRaf: null,
@@ -63,6 +67,7 @@ export function disposeRuntime(tabId: string) {
   }
   rt.pending = [];
   rt.pendingBytes = 0;
+  rt.blocks.dispose();
   rt.session?.dispose();
 }
 

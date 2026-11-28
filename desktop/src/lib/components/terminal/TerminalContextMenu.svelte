@@ -4,8 +4,12 @@
   import { copyTextWithFallback } from "$lib/utils/clipboard";
   import { TERMINAL_SHORTCUTS } from "$lib/shortcuts";
   import {
+    BookmarkPlus,
     Copy,
     ClipboardPaste,
+    FileText,
+    FolderOpen,
+    Terminal as TerminalIcon,
     TextSelect,
     Search,
     Eraser,
@@ -34,6 +38,7 @@
   interface MenuItem {
     id: string;
     label: string;
+    title?: string;
     icon: typeof Copy;
     shortcut?: string;
     disabled?: boolean;
@@ -41,47 +46,93 @@
   }
 
   const hasSelection = $derived(term.hasSelection());
+  const hasBlocks = $derived(Boolean(actions.hasCommandBlocks?.()));
+  const cwdHint = $derived(actions.getCwd?.() ?? null);
 
-  const sections = $derived<MenuItem[][]>([
-    [
-      {
-        id: "copy",
-        label: "Copy",
-        icon: Copy,
-        shortcut: getShortcutHint("term-copy"),
-        disabled: !hasSelection,
-        action: () => {
-          const selection = term.getSelection();
-          if (selection) {
-            copyTextWithFallback(selection);
-          }
-          term.clearSelection();
-          onClose(true);
+  const sections = $derived.by<MenuItem[][]>(() => {
+    const out: MenuItem[][] = [
+      [
+        {
+          id: "copy",
+          label: "Copy",
+          icon: Copy,
+          shortcut: getShortcutHint("term-copy"),
+          disabled: !hasSelection,
+          action: () => {
+            const selection = term.getSelection();
+            if (selection) {
+              copyTextWithFallback(selection);
+            }
+            term.clearSelection();
+            onClose(true);
+          },
         },
-      },
-      {
-        id: "paste",
-        label: "Paste",
-        icon: ClipboardPaste,
-        shortcut: getShortcutHint("term-paste"),
-        disabled: false,
-        action: () => {
-          onClose(false);
-          actions.paste();
+        {
+          id: "paste",
+          label: "Paste",
+          icon: ClipboardPaste,
+          shortcut: getShortcutHint("term-paste"),
+          disabled: false,
+          action: () => {
+            onClose(false);
+            actions.paste();
+          },
         },
-      },
-      {
-        id: "select-all",
-        label: "Select all",
-        icon: TextSelect,
-        disabled: false,
-        action: () => {
-          term.selectAll();
-          onClose(true);
+        {
+          id: "select-all",
+          label: "Select all",
+          icon: TextSelect,
+          disabled: false,
+          action: () => {
+            term.selectAll();
+            onClose(true);
+          },
         },
-      },
-    ],
-    [
+      ],
+    ];
+
+    if (hasBlocks) {
+      const blockItems: MenuItem[] = [];
+      if (actions.copyLastCommand) {
+        blockItems.push({
+          id: "copy-last-command",
+          label: "Copy last command",
+          icon: TerminalIcon,
+          disabled: false,
+          action: () => {
+            actions.copyLastCommand?.();
+            onClose(true);
+          },
+        });
+      }
+      if (actions.copyLastOutput) {
+        blockItems.push({
+          id: "copy-last-output",
+          label: "Copy last output",
+          icon: FileText,
+          disabled: false,
+          action: () => {
+            actions.copyLastOutput?.();
+            onClose(true);
+          },
+        });
+      }
+      if (actions.saveLastCommandAsSnippet) {
+        blockItems.push({
+          id: "save-last-command-snippet",
+          label: "Save last command as snippet",
+          icon: BookmarkPlus,
+          disabled: false,
+          action: () => {
+            onClose(false);
+            actions.saveLastCommandAsSnippet?.();
+          },
+        });
+      }
+      if (blockItems.length > 0) out.push(blockItems);
+    }
+
+    const navSection: MenuItem[] = [
       {
         id: "find",
         label: "Find",
@@ -93,8 +144,23 @@
           actions.find();
         },
       },
-    ],
-    [
+    ];
+    if (actions.browseFilesHere) {
+      navSection.push({
+        id: "browse-files-here",
+        label: "Browse files here",
+        title: `Browse files at ${cwdHint ?? "~"}`,
+        icon: FolderOpen,
+        disabled: false,
+        action: () => {
+          onClose(false);
+          actions.browseFilesHere?.();
+        },
+      });
+    }
+    out.push(navSection);
+
+    out.push([
       {
         id: "clear",
         label: "Clear",
@@ -115,8 +181,10 @@
           actions.exportScrollback();
         },
       },
-    ],
-  ]);
+    ]);
+
+    return out;
+  });
 
   const indexedSections = $derived.by(() => {
     let flatIndex = 0;
@@ -246,6 +314,7 @@
         tabindex={focusedIndex === item.flatIndex ? 0 : -1}
         disabled={item.disabled}
         aria-disabled={item.disabled ? "true" : undefined}
+        title={item.title}
         class="menu-item group"
         onclick={(e) => {
           e.stopPropagation();

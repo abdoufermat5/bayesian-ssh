@@ -7,6 +7,14 @@ import type { SearchAddon } from "@xterm/addon-search";
 import type { Connection } from "$lib/types";
 import { ensureKerberosForConnection } from "$lib/stores/kerberos.svelte";
 import { notify } from "$lib/stores/notifications.svelte";
+import { openFilesAt } from "$lib/stores/filesHost.svelte";
+import { copyTextWithFallback } from "$lib/utils/clipboard";
+import {
+  dispatchPrefillSnippet,
+  readBlockCommand,
+  readBlockOutput,
+  type CommandBlock,
+} from "$lib/utils/terminal-blocks";
 import type { PtyChunk } from "$lib/utils/terminal-xterm";
 import {
   containsPane,
@@ -112,7 +120,12 @@ export interface TerminalTab {
   readonly searchAddon: SearchAddon | undefined;
   ensureSearchAddon(): Promise<SearchAddon | undefined>;
   remoteTitle: string | null;
+  /** Sanitized remote working directory reported via OSC 7. */
+  lastCwd: string | null;
+  /** Alias for `lastCwd` preserved for existing consumers. */
   remoteCwd: string | null;
+  /** Number of tracked OSC 133 command blocks currently retained in scrollback. */
+  commandBlockCount: number;
   lastExitCode: number | null;
   triggerAlert: string | null;
   disconnectedUnexpectedly: boolean;
@@ -131,7 +144,8 @@ class TabState implements TerminalTab {
   connectStartedAt = $state(Date.now());
   failure = $state.raw<ConnectFailure | null>(null);
   remoteTitle = $state<string | null>(null);
-  remoteCwd = $state<string | null>(null);
+  lastCwd = $state<string | null>(null);
+  commandBlockCount = $state(0);
   lastExitCode = $state<number | null>(null);
   triggerAlert = $state<string | null>(null);
   disconnectedUnexpectedly = $state(false);
@@ -145,6 +159,14 @@ class TabState implements TerminalTab {
     this.connectionName = connectionName;
     this.status = status;
     this.conn = conn;
+  }
+
+  get remoteCwd(): string | null {
+    return this.lastCwd;
+  }
+
+  set remoteCwd(value: string | null) {
+    this.lastCwd = value;
   }
 
   get term(): Terminal | undefined {
@@ -419,6 +441,20 @@ async function openTerminalInstance(
       toggleTerminalSearch(tabId);
     },
     onShortcut: runTerminalShortcut,
+    onNavigateBlock: (direction) => navigateCommandBlock(tabId, direction),
+    menuActions: {
+      browseFilesHere: tab?.conn ? () => { browseFilesForTab(tabId); } : undefined,
+      getCwd: () => tab?.lastCwd ?? null,
+      hasCommandBlocks: () => {
+        const currentRt = runtimes.get(tabId);
+        if (!currentRt) return false;
+        currentRt.blocks.pruneEvicted();
+        return currentRt.blocks.size > 0;
+      },
+      copyLastCommand: () => { copyLastCommand(tabId); },
+      copyLastOutput: () => { copyLastOutput(tabId); },
+      saveLastCommandAsSnippet: () => { saveLastCommandAsSnippet(tabId); },
+    },
     onZoom: (delta) => {
       updateTerminalFontSize(getTerminalFontSize() + delta);
     },
@@ -433,8 +469,17 @@ async function openTerminalInstance(
       },
       onCwd: (cwd) => {
         if (tab) {
-          tab.remoteCwd = cwd;
+          tab.lastCwd = cwd;
         }
+      },
+      onOsc133: (event, pos) => {
+        const currentRt = runtimes.get(tabId);
+        const liveTerm = currentRt?.term;
+        if (!currentRt || !liveTerm) return;
+        if (liveTerm.buffer.active.type !== "normal") return;
+        currentRt.blocks.handleOsc133(event, pos, Date.now(), () => liveTerm.registerMarker(0));
+        currentRt.blocks.pruneEvicted();
+        if (tab) tab.commandBlockCount = currentRt.blocks.size;
       },
       onCommandDone: (exitCode) => {
         if (!tab) return;
@@ -860,8 +905,11 @@ async function startSession(tab: TabState, conn: Connection): Promise<void> {
   tab.failure = null;
   tab.status = "connecting";
   tab.connectStartedAt = Date.now();
+  tab.lastCwd = null;
+  tab.commandBlockCount = 0;
   const rt = createRuntime(tab.id);
   rt.recentOutput = "";
+  rt.blocks.clear();
   try {
     const outputChannel = new Channel<PtyChunk>((chunk) => {
       deliverPtyOutput(tab.id, chunk.data, chunk.bytes);
@@ -1287,6 +1335,101 @@ export async function closeAllTabs(): Promise<number> {
   activeTabId = null;
   activeSessionCount = 0;
   return count;
+}
+
+// ---- OSC 7 / OSC 133 operator ergonomics -------------------------------
+
+/** Jump to Files (SFTP) for a live terminal tab at its last sanitized CWD (or remote $HOME). */
+export function browseFilesForTab(tabId: string): boolean {
+  const tab = findTab(tabId);
+  if (!tab?.conn) return false;
+  openFilesAt(tab.conn.id, tab.lastCwd);
+  return true;
+}
+
+/** Return the retained OSC 133 command blocks for `tabId` after pruning scrollback-evicted entries. */
+export function getTabCommandBlocks(tabId: string): CommandBlock[] {
+  const rt = runtimes.get(tabId);
+  const tab = findTab(tabId);
+  if (!rt) return [];
+  const blocks = rt.blocks.getBlocks();
+  if (tab) tab.commandBlockCount = rt.blocks.size;
+  return blocks;
+}
+
+/**
+ * Step between OSC 133 command blocks (`Alt+Up` / `Alt+Down`) and scroll xterm smoothly.
+ * Returns false on shells that have not emitted OSC 133 so keystrokes pass through silently.
+ */
+export function navigateCommandBlock(tabId: string, direction: "up" | "down"): boolean {
+  const rt = runtimes.get(tabId);
+  const tab = findTab(tabId);
+  if (!rt?.term) return false;
+  rt.blocks.pruneEvicted();
+  if (tab) tab.commandBlockCount = rt.blocks.size;
+  if (rt.blocks.size === 0) return false;
+
+  const { block, moved } = rt.blocks.navigate(direction);
+  if (block) {
+    rt.term.scrollToLine(Math.max(0, block.promptRow));
+  } else if (moved && direction === "down") {
+    rt.term.scrollToBottom();
+  }
+  return true;
+}
+
+/** Copy the latest OSC 133 command line directly from the active xterm buffer. */
+export function copyLastCommand(tabId: string): boolean {
+  const rt = runtimes.get(tabId);
+  const tab = findTab(tabId);
+  if (!rt?.term) return false;
+  const latest = rt.blocks.getLatest();
+  if (tab) tab.commandBlockCount = rt.blocks.size;
+  if (!latest) return false;
+  const command = readBlockCommand(rt.term, latest);
+  if (!command) {
+    notify("No command text available for last block", "info");
+    return false;
+  }
+  copyTextWithFallback(command);
+  notify("Copied last command", "success");
+  return true;
+}
+
+/** Copy the latest OSC 133 command output directly from the active xterm buffer. */
+export function copyLastOutput(tabId: string): boolean {
+  const rt = runtimes.get(tabId);
+  const tab = findTab(tabId);
+  if (!rt?.term) return false;
+  const latest = rt.blocks.getLatest();
+  if (tab) tab.commandBlockCount = rt.blocks.size;
+  if (!latest) return false;
+  const output = readBlockOutput(rt.term, latest);
+  if (!output) {
+    notify("Last command produced no output", "info");
+    return false;
+  }
+  copyTextWithFallback(output);
+  notify("Copied last output", "success");
+  return true;
+}
+
+/** Dispatch `bssh:prefill-snippet` with the latest OSC 133 command text. */
+export function saveLastCommandAsSnippet(tabId: string): boolean {
+  const rt = runtimes.get(tabId);
+  const tab = findTab(tabId);
+  if (!rt?.term) return false;
+  const latest = rt.blocks.getLatest();
+  if (tab) tab.commandBlockCount = rt.blocks.size;
+  if (!latest) return false;
+  const command = readBlockCommand(rt.term, latest);
+  if (!command) {
+    notify("No command text available to save as snippet", "info");
+    return false;
+  }
+  dispatchPrefillSnippet(command);
+  notify("Prepared snippet from last command", "info");
+  return true;
 }
 
 // ---- Split screen ------------------------------------------------------

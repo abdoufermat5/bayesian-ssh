@@ -18,7 +18,7 @@ import { attachOrphanCompositionEndGuard } from "$lib/utils/terminal-composition
 import { isTerminalPaletteKey, TERMINAL_SHORTCUTS, type Combo } from "$lib/shortcuts";
 import { enableSnapshot, snapshotTerminal } from "$lib/utils/terminal-snapshot";
 import { attachXtermSignals, type TerminalSignalHandlers } from "$lib/utils/terminal-signals";
-import { attachTerminalContextMenu } from "$lib/utils/terminal-context-menu";
+import { attachTerminalContextMenu, type TerminalMenuActions } from "$lib/utils/terminal-context-menu";
 import { copyTextWithFallback, readClipboardText } from "$lib/utils/clipboard";
 import { getTerminalSmartCopy, setTerminalSmartCopy } from "$lib/utils/terminal-options";
 import {
@@ -290,6 +290,8 @@ export function attachXtermKeyHandler(
   onOpenSearch?: () => void,
   /** Runs a tab/zoom/cancel shortcut; false means it did not apply (Esc with nothing connecting). */
   onShortcut?: (id: string) => boolean,
+  /** Steps between OSC 133 command blocks (`Alt+Up`/`Alt+Down`); returns false when unused. */
+  onNavigateBlock?: (direction: "up" | "down") => boolean,
 ): void {
   const copySelection = () => {
     const selection = term.getSelection();
@@ -327,6 +329,25 @@ export function attachXtermKeyHandler(
     // Ctrl/Cmd+, opens Settings; let it bubble to the window like the palette key.
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && (key === "," || event.code === "Comma")) {
       return false;
+    }
+
+    // Alt+Up / Alt+Down -> navigate OSC 133 command blocks (passes through silently when none exist)
+    if (
+      onNavigateBlock &&
+      event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      (event.key === "ArrowUp" || event.key === "ArrowDown")
+    ) {
+      if (event.type !== "keydown") return true;
+      const dir = event.key === "ArrowUp" ? "up" : "down";
+      if (onNavigateBlock(dir)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return false;
+      }
+      return true;
     }
 
     const shortcutId = onShortcut ? terminalShortcutId(event) : null;
@@ -512,6 +533,8 @@ export interface XtermSessionOptions {
   terminalOptions?: Record<string, unknown>;
   onOpenSearch?: () => void;
   onShortcut?: (id: string) => boolean;
+  onNavigateBlock?: (direction: "up" | "down") => boolean;
+  menuActions?: Partial<TerminalMenuActions>;
   signals?: TerminalSignalHandlers;
   onZoom?: (delta: 1 | -1) => void;
   getConnectionName?: () => string;
@@ -595,6 +618,7 @@ export function createXtermSession(
   const cleanupLinuxFix = attachXtermLinuxInputFix(container, term);
 
   const cleanupContextMenu = attachTerminalContextMenu(container, term, {
+    ...options?.menuActions,
     paste: () => {
       void readClipboardText().then((text) => {
         if (text) void pasteIntoTerminal(term, text);
@@ -620,10 +644,11 @@ export function createXtermSession(
       onProgress: (state, value) => options.signals?.onProgress(state, value),
       onCwd: (cwd) => options.signals?.onCwd?.(cwd),
       onCommandDone: (exitCode) => options.signals?.onCommandDone?.(exitCode),
+      onOsc133: (ev, pos) => options.signals?.onOsc133?.(ev, pos),
     });
   }
 
-  attachXtermKeyHandler(term, options?.onOpenSearch, options?.onShortcut);
+  attachXtermKeyHandler(term, options?.onOpenSearch, options?.onShortcut, options?.onNavigateBlock);
   attachXtermPtyResize(sessionId, term);
   attachXtermIo(sessionId, term, options?.onInput);
 

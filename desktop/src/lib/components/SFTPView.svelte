@@ -32,7 +32,7 @@
   import ModalShell from "$lib/components/ui/ModalShell.svelte";
   import { appState } from "$lib/stores/appState.svelte";
   import { notify } from "$lib/stores/notifications.svelte";
-  import { pendingFilesHost, takeFilesHost } from "$lib/stores/filesHost.svelte";
+  import { pendingFilesRequest, takeFilesRequest } from "$lib/stores/filesHost.svelte";
   import { formatBytes } from "$lib/utils/format";
   import { copyTextWithFallback } from "$lib/utils/clipboard";
 
@@ -143,20 +143,22 @@
     return connections.length > 0 ? connections[0] : null;
   });
 
-  // "Browse files" on a host (Hosts list, palette) preselects it and connects immediately.
+  // "Browse files" on a host (Hosts list, palette, or terminal OSC 7 jump) preselects it and connects immediately.
   $effect(() => {
-    const pendingId = pendingFilesHost();
-    if (!pendingId) return;
-    const conn = connections.find((c) => c.id === pendingId);
+    const req = pendingFilesRequest();
+    if (!req) return;
+    const conn = connections.find((c) => c.id === req.connectionId);
     if (!conn) {
-      if (connections.length > 0) takeFilesHost();
+      if (connections.length > 0) takeFilesRequest();
       return;
     }
-    takeFilesHost();
+    takeFilesRequest();
     selectedConnectionId = conn.id;
     selectedPath = null;
     entries = [];
-    loadDirectory(currentPath, conn);
+    const targetPath = req.initialPath ?? currentPath;
+    currentPath = targetPath;
+    loadDirectory(targetPath, conn);
   });
 
   const hostOptions = $derived(

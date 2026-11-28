@@ -36,7 +36,8 @@
   import { showAiReports } from "$lib/stores/ai.svelte";
   import { SETTINGS_SECTIONS, requestSettingsSection } from "$lib/stores/settingsNav.svelte";
   import { requestTeamFocus } from "$lib/stores/attention.svelte";
-  import { requestFilesHost } from "$lib/stores/filesHost.svelte";
+  import { openFilesAt, requestFilesHost } from "$lib/stores/filesHost.svelte";
+  import { getTerminalState } from "$lib/stores/terminal.svelte";
   import { TEAMS_CHANGED_EVENT } from "$lib/stores/teamsAttention.svelte";
   import { THEME_OPTIONS } from "$lib/utils/theme";
   import { toSshCommand } from "$lib/utils/sshCommand";
@@ -125,6 +126,14 @@
   const shortcut = (list: Shortcut[], id: string) => list.find((s) => s.id === id);
   /** First combo of a registry entry, as key caps. */
   const keysOf = (list: Shortcut[], id: string) => shortcut(list, id)?.combos[0];
+
+  const terminalState = getTerminalState();
+  const activeTerminalTab = $derived(terminalState.activeTab);
+  const activeTerminalConn = $derived.by(() => {
+    const tab = activeTerminalTab;
+    if (!tab) return null;
+    return tab.conn ?? connections.find((c) => c.name === tab.connectionName) ?? null;
+  });
 
   let query = $state("");
   let selectedIndex = $state(0);
@@ -228,6 +237,19 @@
     nav.push({ tab: "settings", label: "Go to Settings", icon: Settings, key: null });
 
     const actions: Omit<CommandItem, "searchText">[] = [
+      ...(activeTerminalTab && activeTerminalConn && viewEnabled("sftp", settings)
+        ? [
+            {
+              id: "act-browse-files-here",
+              title: "Browse files here",
+              subtitle: `${activeTerminalConn.name}:${activeTerminalTab.lastCwd ?? "~"}`,
+              keywords: `sftp files cwd folder directory terminal ${activeTerminalConn.name} ${activeTerminalTab.lastCwd ?? ""}`,
+              category: "Actions" as const,
+              icon: FolderOpen,
+              action: () => run(() => openFilesAt(activeTerminalConn.id, activeTerminalTab.lastCwd)),
+            },
+          ]
+        : []),
       {
         id: "act-new-server",
         title: "New host",

@@ -1,16 +1,35 @@
 <script lang="ts">
-  import { Bell, ChevronDown, ChevronUp, FolderUp, Minimize2, RefreshCw, Search, TriangleAlert, X } from "lucide-svelte";
+  import {
+    Bell,
+    BookmarkPlus,
+    ChevronDown,
+    ChevronUp,
+    Copy,
+    FileText,
+    FolderOpen,
+    FolderUp,
+    Minimize2,
+    RefreshCw,
+    Search,
+    TriangleAlert,
+    X,
+  } from "lucide-svelte";
   import type { Connection } from "$lib/types";
   import { appState } from "$lib/stores/appState.svelte";
-  import { requestFilesHost } from "$lib/stores/filesHost.svelte";
+  import { openFilesAt } from "$lib/stores/filesHost.svelte";
   import { HOST_SHORTCUTS, TERMINAL_SHORTCUTS } from "$lib/shortcuts";
   import {
+    browseFilesForTab,
     cancelConnect,
     closeTerminalSearch,
+    copyLastCommand,
+    copyLastOutput,
     disconnectTab,
     dismissTriggerAlert,
     getTerminalState,
+    navigateCommandBlock,
     retryConnect,
+    saveLastCommandAsSnippet,
     unsplitTab,
     type TerminalTab,
   } from "$lib/stores/terminal.svelte";
@@ -43,6 +62,11 @@
     terminalState.broadcastMode !== "off" && terminalState.broadcastTargetIds.includes(tab.id),
   );
   const usesBastionOrKrb = $derived(isBastionOrKerberos(tab.conn));
+  const canBrowseFiles = $derived(Boolean(tab.conn && appState.settings.enable_sftp !== false));
+  const hasCommandBlocks = $derived(tab.commandBlockCount > 0);
+  const showPaneToolbar = $derived(
+    Boolean(rect || canBrowseFiles || tab.lastCwd || hasCommandBlocks || tab.triggerAlert),
+  );
 
   function handleDragOver(e: DragEvent) {
     if (!e.dataTransfer?.types?.includes("Files")) return;
@@ -59,15 +83,33 @@
     e.preventDefault();
     dragOverFiles = false;
     droppedFileNames = Array.from(e.dataTransfer.files).map((f) => f.name);
-    dropRemoteDir = tab.remoteCwd ?? "~";
+    dropRemoteDir = tab.lastCwd ?? "~";
   }
 
   function openFilesForHost() {
     if (tab.conn) {
-      requestFilesHost(tab.conn.id);
-      appState.activeTab = "sftp";
+      openFilesAt(tab.conn.id, dropRemoteDir || tab.lastCwd);
     }
     droppedFileNames = [];
+  }
+
+  function handlePaneKeydown(e: KeyboardEvent) {
+    if (e.defaultPrevented) return;
+    if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      !target.classList.contains("xterm-helper-textarea") &&
+      (target.tagName === "INPUT" || target.tagName === "TEXTAREA")
+    ) {
+      return;
+    }
+    const dir = e.key === "ArrowUp" ? "up" : "down";
+    if (navigateCommandBlock(tab.id, dir)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   }
 
   // Ticks once a second while connecting, for the elapsed time.
@@ -136,6 +178,7 @@
   aria-label={tab.remoteTitle ?? tab.name}
   onfocusin={activate}
   onpointerdowncapture={activate}
+  onkeydown={handlePaneKeydown}
   ondragover={handleDragOver}
   ondragleave={handleDragLeave}
   ondrop={handleDrop}
@@ -188,15 +231,91 @@
   {/if}
 
   <div class="flex h-full w-full flex-col">
-    {#if rect}
-      <div class="flex h-6 shrink-0 items-center gap-1.5 px-1 text-xs {active ? 'text-primary' : 'text-muted'}">
-        <span class="status-dot status-dot-sm {statusDot(tab.status)}" aria-hidden="true"></span>
-        <span class="sr-only">{tab.status}</span>
-        <span class="min-w-0 flex-1 truncate font-medium">{tab.remoteTitle?.trim() || tab.name}</span>
-        {#if tab.remoteCwd}
-          <span class="hidden max-w-44 truncate font-mono text-[11px] text-muted sm:inline" title={tab.remoteCwd}>
-            {tab.remoteCwd}
+    {#if showPaneToolbar}
+      <div
+        class="flex h-6 shrink-0 items-center gap-1.5 px-1 text-xs {active ? 'text-primary' : 'text-muted'}"
+        role="toolbar"
+        aria-label="Pane actions"
+      >
+        {#if rect}
+          <span class="status-dot status-dot-sm {statusDot(tab.status)}" aria-hidden="true"></span>
+          <span class="sr-only">{tab.status}</span>
+          <span class="min-w-0 flex-1 truncate font-medium">{tab.remoteTitle?.trim() || tab.name}</span>
+        {/if}
+        {#if tab.lastCwd}
+          <span
+            class="max-w-56 truncate font-mono text-[11px] text-muted"
+            data-testid="pane-cwd"
+            title={tab.lastCwd}
+          >
+            {tab.lastCwd}
           </span>
+        {/if}
+        {#if !rect}
+          <span class="min-w-0 flex-1" aria-hidden="true"></span>
+        {/if}
+        {#if hasCommandBlocks}
+          <div class="flex shrink-0 items-center gap-0.5" role="group" aria-label="Command block actions">
+            <button
+              type="button"
+              class="btn-icon btn-icon-sm size-6"
+              aria-label="Previous command block"
+              title="Previous command (Alt+Up)"
+              onclick={() => navigateCommandBlock(tab.id, "up")}
+            >
+              <ChevronUp size={12} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              class="btn-icon btn-icon-sm size-6"
+              aria-label="Next command block"
+              title="Next command (Alt+Down)"
+              onclick={() => navigateCommandBlock(tab.id, "down")}
+            >
+              <ChevronDown size={12} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              class="btn-icon btn-icon-sm size-6"
+              aria-label="Copy last command"
+              title="Copy last command"
+              onclick={() => copyLastCommand(tab.id)}
+            >
+              <Copy size={12} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              class="btn-icon btn-icon-sm size-6"
+              aria-label="Copy last output"
+              title="Copy last output"
+              onclick={() => copyLastOutput(tab.id)}
+            >
+              <FileText size={12} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              class="btn-icon btn-icon-sm size-6"
+              aria-label="Save last command as snippet"
+              title="Save last command as snippet"
+              onclick={() => saveLastCommandAsSnippet(tab.id)}
+            >
+              <BookmarkPlus size={12} aria-hidden="true" />
+            </button>
+          </div>
+        {/if}
+        {#if canBrowseFiles}
+          <button
+            type="button"
+            class="btn-icon btn-icon-sm h-6 gap-1 px-1.5 text-[11px] text-secondary hover:text-primary"
+            aria-label="Browse files here"
+            title="Browse files here ({tab.lastCwd ?? '~'})"
+            onclick={() => browseFilesForTab(tab.id)}
+          >
+            <FolderOpen size={12} aria-hidden="true" />
+            {#if !rect}
+              <span class="hidden sm:inline">Browse files here</span>
+            {/if}
+          </button>
         {/if}
         {#if tab.triggerAlert}
           <button
@@ -209,15 +328,17 @@
             {tab.triggerAlert}
           </button>
         {/if}
-        <button
-          type="button"
-          class="btn-icon btn-icon-sm size-6"
-          aria-label="Remove {tab.name} from split"
-          title="Remove from split (the session keeps running)"
-          onclick={() => unsplitTab(tab.id)}
-        >
-          <Minimize2 size={12} />
-        </button>
+        {#if rect}
+          <button
+            type="button"
+            class="btn-icon btn-icon-sm size-6"
+            aria-label="Remove {tab.name} from split"
+            title="Remove from split (the session keeps running)"
+            onclick={() => unsplitTab(tab.id)}
+          >
+            <Minimize2 size={12} />
+          </button>
+        {/if}
       </div>
     {/if}
     {#if tab.status === "connecting"}
