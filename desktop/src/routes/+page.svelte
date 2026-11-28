@@ -32,7 +32,14 @@
     focusPopoutSession,
     terminateDetachedSession,
     terminatePopoutSession,
+    writeToActiveTerminal,
   } from "$lib/stores/terminal.svelte";
+  import {
+    getSnippetsState,
+    setSnippetsDrawerOpen,
+    toggleSnippetsDrawer,
+  } from "$lib/stores/snippets.svelte";
+  import type { SnippetItem } from "$lib/types";
   import { isTerminalPaletteKey } from "$lib/shortcuts";
   import {
     getKerberosState,
@@ -78,6 +85,8 @@
     saveWorkspaceModal: () => import("$lib/components/modals/SaveWorkspaceModal.svelte"),
     commandPalette: () => import("$lib/components/CommandPalette.svelte"),
     tunnelsDrawer: () => import("$lib/components/TunnelsDrawer.svelte"),
+    snippetsDrawer: () => import("$lib/components/SnippetsDrawer.svelte"),
+    snippetRunModal: () => import("$lib/components/modals/SnippetRunModal.svelte"),
   } as const;
 
   type LazyKey = keyof typeof lazyLoaders;
@@ -101,6 +110,7 @@
   const pendingPrompt = $derived(terminalState.pendingChange);
   const kerberosState = getKerberosState();
   const workspacesState = getWorkspacesState();
+  const snippetsState = getSnippetsState();
 
   let lastWorkspaceEnv: string | null = null;
   $effect(() => {
@@ -157,6 +167,9 @@
   let showShortcutsModal = $state(false);
   let showAboutModal = $state(false);
   let showBatchExecModal = $state(false);
+  let batchInitialCommand = $state<string | null>(null);
+  let activeRunSnippet = $state<SnippetItem | null>(null);
+  let activeRunMode = $state<"terminal" | "fleet">("terminal");
   let showUploadModal = $state(false);
   let uploadConnectionIds = $state<string[] | undefined>(undefined);
   let uploadRemoteDir = $state<string | null>(null);
@@ -183,6 +196,8 @@
     if (workspacesState.showSaveModal) ensureLoaded("saveWorkspaceModal");
     if (showCommandPalette) ensureLoaded("commandPalette");
     if (isTunnelsDrawerOpen()) ensureLoaded("tunnelsDrawer");
+    if (snippetsState.drawerOpen) ensureLoaded("snippetsDrawer");
+    if (activeRunSnippet) ensureLoaded("snippetRunModal");
   });
 
   /** Switch into Console if needed and open the tunnels drawer (optionally filtered to a host). */
@@ -191,6 +206,29 @@
       appState.handleTabChange(appState.showTerminalsPanel ? "terminals" : "connections");
     }
     openTunnelsDrawer(connectionId);
+  }
+
+  function openBatchExec(initialCommand: string | null = null) {
+    batchInitialCommand = initialCommand;
+    showBatchExecModal = true;
+  }
+
+  function openSnippetRun(snippet: SnippetItem, mode: "terminal" | "fleet") {
+    activeRunSnippet = snippet;
+    activeRunMode = mode;
+  }
+
+  async function insertSnippetIntoActiveTerminal(command: string, sendNewline: boolean) {
+    const payload = sendNewline ? `${command}\n` : command;
+    const written = await writeToActiveTerminal(payload);
+    if (!written) {
+      notify("No active terminal session to insert into.", "error");
+      return;
+    }
+    notify(
+      sendNewline ? "Sent snippet to active terminal" : "Inserted snippet into active terminal (press Enter to run)",
+      "success",
+    );
   }
 
   /** Open the upload modal, optionally preselecting a host and destination. */
@@ -356,12 +394,14 @@
     onCopyCommand={appState.copyToClipboard}
     onAddHost={appState.openAddModal}
     onImportSshConfig={appState.importSshConfig}
-    onOpenBatchExec={() => (showBatchExecModal = true)}
+    onOpenBatchExec={() => openBatchExec(null)}
     onOpenUpload={() => openUploadModal([])}
     onOpenTunnels={(connectionId?: string) => {
       if (connectionId) openTunnelsForConsole(connectionId);
       else toggleTunnelsDrawer();
     }}
+    snippetsOpen={snippetsState.drawerOpen}
+    onToggleSnippets={toggleSnippetsDrawer}
   />
 {/snippet}
 
@@ -493,6 +533,8 @@
                     onCloseAll={appState.requestCloseAllSessions}
                     onManageSessions={appState.openSessionManager}
                     onToggleTunnels={toggleTunnelsDrawer}
+                    snippetsOpen={snippetsState.drawerOpen}
+                    onToggleSnippets={toggleSnippetsDrawer}
                     onConnect={(conn: import("$lib/types").Connection, options?: { split?: import("$lib/utils/split-layout").SplitSide }) =>
                       appState.handleConnect(conn, { newTab: true, ...options })}
                     home={terminalHome}
@@ -506,6 +548,17 @@
           {#if isTunnelsDrawerOpen() && loaded.tunnelsDrawer}
             {@const TunnelsDrawer = loaded.tunnelsDrawer}
             <TunnelsDrawer connections={appState.allConnections} />
+          {/if}
+          {#if snippetsState.drawerOpen && loaded.snippetsDrawer}
+            {@const SnippetsDrawer = loaded.snippetsDrawer}
+            <SnippetsDrawer
+              open={true}
+              hasActiveTerminal={Boolean(terminalState.activeTab) && appState.showTerminalsPanel}
+              fleetHostCount={appState.allConnections.length}
+              onClose={() => setSnippetsDrawerOpen(false)}
+              onInsertDirect={insertSnippetIntoActiveTerminal}
+              onRunSnippet={openSnippetRun}
+            />
           {/if}
         </div>
       {/if}
@@ -637,7 +690,30 @@
   <BatchExecModal
     show={true}
     connections={appState.allConnections}
-    onClose={() => (showBatchExecModal = false)}
+    initialCommand={batchInitialCommand}
+    onClose={() => {
+      showBatchExecModal = false;
+      batchInitialCommand = null;
+    }}
+  />
+{/if}
+
+{#if activeRunSnippet && loaded.snippetRunModal}
+  {@const SnippetRunModal = loaded.snippetRunModal}
+  <SnippetRunModal
+    open={true}
+    snippet={activeRunSnippet}
+    mode={activeRunMode}
+    targetCount={activeRunMode === "terminal" ? 1 : Math.max(appState.allConnections.length, 1)}
+    activeTerminalName={terminalState.activeTab?.name ?? null}
+    onClose={() => (activeRunSnippet = null)}
+    onConfirm={async ({ rendered, sendNewline }: { rendered: string; sendNewline: boolean }) => {
+      if (activeRunMode === "terminal") {
+        await insertSnippetIntoActiveTerminal(rendered, sendNewline);
+      } else {
+        openBatchExec(rendered);
+      }
+    }}
   />
 {/if}
 
@@ -696,9 +772,19 @@
     onSelectTab={appState.handleTabChange}
     onConnectHost={appState.handleConnect}
     onOpenAddModal={appState.openAddModal}
-    onOpenBatchExec={() => (showBatchExecModal = true)}
+    onOpenBatchExec={() => openBatchExec(null)}
     onOpenUpload={() => openUploadModal(undefined)}
     onOpenTunnels={() => openTunnelsForConsole(null)}
+    onOpenSnippetsDrawer={() => {
+      if (appState.activeTab !== "connections" && appState.activeTab !== "terminals") {
+        appState.handleTabChange("connections");
+      }
+      setSnippetsDrawerOpen(true);
+    }}
+    onRunSnippet={(snippet: SnippetItem) => {
+      const hasLiveTerminal = Boolean(terminalState.activeTab) && appState.activeTab === "terminals";
+      openSnippetRun(snippet, hasLiveTerminal ? "terminal" : "fleet");
+    }}
     onFixPermissions={async () => {
       try {
         const fixed = await invoke("fix_security_permissions");

@@ -2,6 +2,7 @@
   import {
     ArrowLeftRight,
     BookmarkPlus,
+    BookOpen,
     FolderOpen,
     LayoutGrid,
     Lock,
@@ -29,10 +30,12 @@
     Connection,
     DesktopSettings,
     Prediction,
+    SnippetItem,
     TeamAttention,
     TeamSyncResult,
     TeamsStatus,
   } from "$lib/types";
+  import { getSnippetsState, loadSnippets, rankSnippets } from "$lib/stores/snippets.svelte";
   import { predictionReason } from "$lib/utils/prediction";
   import { GLOBAL_SHORTCUTS, HOST_SHORTCUTS, IS_MAC, MOD, VIEW_ORDER, viewDigit, type Shortcut } from "$lib/shortcuts";
   import { AI_REPORTS_META, VIEW_META, viewEnabled } from "$lib/viewMeta";
@@ -66,6 +69,8 @@
     onOpenBatchExec: () => void;
     onOpenUpload: () => void;
     onOpenTunnels?: () => void;
+    onOpenSnippetsDrawer?: () => void;
+    onRunSnippet?: (snippet: SnippetItem) => void;
     onFixPermissions: () => void;
     onOpenKeys: () => void;
     onOpenSessionManager: () => void;
@@ -86,6 +91,8 @@
     onOpenBatchExec,
     onOpenUpload,
     onOpenTunnels,
+    onOpenSnippetsDrawer,
+    onRunSnippet,
     onFixPermissions,
     onOpenKeys,
     onOpenSessionManager,
@@ -94,8 +101,9 @@
     onCopyCommand,
   }: Props = $props();
 
-  type Category = "Suggested" | "Hosts" | "Actions" | "Teams" | "Navigation" | "Settings" | "Themes";
-  const CATEGORY_ORDER: Category[] = ["Suggested", "Hosts", "Actions", "Teams", "Navigation", "Settings", "Themes"];
+  type Category = "Suggested" | "Hosts" | "Snippets" | "Actions" | "Teams" | "Navigation" | "Settings" | "Themes";
+  const CATEGORY_ORDER: Category[] = ["Suggested", "Hosts", "Snippets", "Actions", "Teams", "Navigation", "Settings", "Themes"];
+  const snippetsState = getSnippetsState();
 
   const MAX_HOST_MATCHES = 50;
 
@@ -283,6 +291,19 @@
         icon: Terminal,
         action: () => run(onOpenBatchExec),
       },
+      ...(onOpenSnippetsDrawer
+        ? [
+            {
+              id: "act-snippets-drawer",
+              title: "Snippets drawer",
+              subtitle: "Browse, edit and insert reusable commands",
+              keywords: "snippet snippets runbook runbooks drawer commands",
+              category: "Actions" as Category,
+              icon: BookOpen,
+              action: () => run(onOpenSnippetsDrawer),
+            },
+          ]
+        : []),
       {
         id: "act-upload-files",
         title: "Upload files…",
@@ -457,6 +478,7 @@
     const buckets: Record<Category, CommandItem[]> = {
       Suggested: [],
       Hosts: [],
+      Snippets: [],
       Actions: [],
       Teams: [],
       Navigation: [],
@@ -464,8 +486,27 @@
       Themes: [],
     };
 
+    const rankedSnippets = onRunSnippet ? rankSnippets(query, snippetsState.items) : [];
+    const snippetLimit = q ? 20 : 5;
+    buckets.Snippets = rankedSnippets.slice(0, snippetLimit).map((snippet): CommandItem => {
+      const subtitle = snippet.description || snippet.body;
+      const keywords = `${snippet.tags.join(" ")} ${snippet.risk} ${snippet.body}`;
+      return {
+        id: `snippet-${snippet.id}`,
+        title: snippet.name,
+        subtitle,
+        mono: !snippet.description,
+        keywords,
+        searchText: buildSearchText(snippet.name, "Snippets", subtitle, keywords),
+        category: "Snippets",
+        icon: BookOpen,
+        badge: snippet.risk,
+        action: () => run(() => onRunSnippet?.(snippet)),
+      };
+    });
+
     if (!q) {
-      // Default view: suggested hosts, top-ranked hosts, then actions and navigation.
+      // Default view: suggested hosts, top-ranked hosts, top snippets, then actions and navigation.
       buckets.Suggested = suggestedItems;
       buckets.Hosts = hostItems.slice(0, 5);
       for (const item of staticItems) {
@@ -600,6 +641,7 @@
     let cancelled = false;
     untrack(() => {
       void loadWorkspaces();
+      void loadSnippets().catch(() => {});
     });
     invoke<Prediction[]>("predict_connections", { limit: 3 })
       .then((list) => {

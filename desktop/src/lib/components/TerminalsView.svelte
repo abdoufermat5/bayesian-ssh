@@ -3,6 +3,7 @@
   import {
     AppWindow,
     ArrowLeftRight,
+    BookOpen,
     Columns2,
     Download,
     Eraser,
@@ -81,6 +82,8 @@
     onGoHome: () => void;
     /** Console home surface: the host list, shared with the standalone view. */
     home: Snippet;
+    snippetsOpen?: boolean;
+    onToggleSnippets?: () => void;
   }
 
   let {
@@ -92,6 +95,8 @@
     homeActive,
     onGoHome,
     home,
+    snippetsOpen = false,
+    onToggleSnippets,
   }: Props = $props();
 
   const terminalState = getTerminalState();
@@ -614,6 +619,19 @@
               <Radio size={14} />
             </button>
           {/if}
+        {/if}
+
+        {#if onToggleSnippets}
+          <button
+            type="button"
+            class="btn-icon {snippetsOpen ? 'bg-surface-hover text-primary' : ''}"
+            aria-label="Toggle snippets drawer"
+            aria-pressed={snippetsOpen}
+            title="Snippets & runbooks"
+            onclick={onToggleSnippets}
+          >
+            <BookOpen size={14} />
+          </button>
         {/if}
 
         {#if terminalState.externalSessionCount > 0}

@@ -920,3 +920,51 @@ export interface TunnelStatusEvent {
   tunnel_id: string;
   state: TunnelRuntimeState;
 }
+
+// ── Snippets & Runbooks (backend: crates/gui/src/commands/snippets.rs) ─────
+
+export type SnippetRisk = "readonly" | "mutating" | "destructive";
+
+export interface SnippetParam {
+  name: string;
+  description?: string | null;
+  default?: string | null;
+  required: boolean;
+  choices: string[];
+  /** When false (default), values are POSIX single-quoted on substitution. */
+  raw: boolean;
+}
+
+export interface SnippetItem {
+  id: string;
+  name: string;
+  description?: string | null;
+  body: string;
+  params: SnippetParam[];
+  tags: string[];
+  risk: SnippetRisk;
+  usage_count: number;
+  last_used?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SaveSnippetInput {
+  id?: string | null;
+  name: string;
+  description?: string | null;
+  body: string;
+  params: SnippetParam[];
+  tags: string[];
+  risk: SnippetRisk;
+}
+
+export interface SnippetPreview {
+  snippet_id: string;
+  snippet_name: string;
+  rendered: string;
+  risk: SnippetRisk;
+  target_count: number;
+  requires_confirmation: boolean;
+  raw_params_used: string[];
+}

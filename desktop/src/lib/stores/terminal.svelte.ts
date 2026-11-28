@@ -1092,6 +1092,16 @@ export function dismissTriggerAlert(tabId: string): void {
   if (tab) tab.triggerAlert = null;
 }
 
+/** Write text to the currently active terminal session (e.g. snippet insertion). */
+export async function writeToActiveTerminal(data: string): Promise<boolean> {
+  if (!activeTabId) return false;
+  const tab = findTab(activeTabId);
+  if (!tab) return false;
+  await invoke("write_pty", { sessionId: tab.id, data });
+  runtimes.get(tab.id)?.term?.focus();
+  return true;
+}
+
 /** Abort a connection that is still in progress and close its tab. */
 export async function cancelConnect(tabId: string): Promise<void> {
   const tab = findTab(tabId);

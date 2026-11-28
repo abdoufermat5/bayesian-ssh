@@ -9,6 +9,7 @@
   import { tick } from "svelte";
   import {
     ArrowLeftRight,
+    BookOpen,
     Copy,
     CopyPlus,
     Download,
@@ -75,6 +76,8 @@
     onOpenBatchExec: () => void;
     onOpenUpload: () => void;
     onOpenTunnels?: (connectionId?: string) => void;
+    snippetsOpen?: boolean;
+    onToggleSnippets?: () => void;
   }
 
   let {
@@ -97,6 +100,8 @@
     onOpenBatchExec,
     onOpenUpload,
     onOpenTunnels,
+    snippetsOpen = false,
+    onToggleSnippets,
   }: Props = $props();
 
   type SortKey = "bayesian" | "name" | "recent" | "host";
@@ -593,6 +598,19 @@
           {#if activeTunnels > 0}
             <span class="count">{activeTunnels}</span>
           {/if}
+        </button>
+      {/if}
+      {#if onToggleSnippets}
+        <button
+          type="button"
+          class="btn {snippetsOpen ? 'btn-secondary' : 'btn-ghost'}"
+          class:btn-sm={compact}
+          aria-pressed={snippetsOpen}
+          onclick={onToggleSnippets}
+          title="Toggle snippets and runbooks drawer"
+        >
+          <BookOpen size={14} />
+          Snippets
         </button>
       {/if}
       <button

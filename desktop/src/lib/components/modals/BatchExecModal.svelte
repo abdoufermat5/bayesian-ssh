@@ -3,6 +3,7 @@
   import { untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import {
+    BookOpen,
     Check,
     ChevronRight,
     Copy,
@@ -16,12 +17,19 @@
     TriangleAlert,
     X,
   } from "lucide-svelte";
-  import type { Connection } from "$lib/types";
+  import type { Connection, SnippetItem } from "$lib/types";
   import { MOD } from "$lib/shortcuts";
   import { notify } from "$lib/stores/notifications.svelte";
+  import {
+    getSnippetsState,
+    loadSnippets,
+    rankSnippets,
+    snippetRiskMeta,
+  } from "$lib/stores/snippets.svelte";
   import { copyTextWithFallback } from "$lib/utils/clipboard";
   import ModalShell from "$lib/components/ui/ModalShell.svelte";
   import CustomSelect from "$lib/components/ui/CustomSelect.svelte";
+  import SnippetRunModal from "$lib/components/modals/SnippetRunModal.svelte";
 
   interface BatchExecHostResult {
     connection_id: string;
@@ -63,10 +71,11 @@
   interface Props {
     show: boolean;
     connections: Connection[];
+    initialCommand?: string | null;
     onClose: () => void;
   }
 
-  let { show, connections, onClose }: Props = $props();
+  let { show, connections, initialCommand = null, onClose }: Props = $props();
 
   const DEFAULT_TEMPLATES: CommandTemplate[] = [
     { id: "uptime", name: "Uptime", command: "uptime" },
@@ -118,13 +127,24 @@
   let envStatus = $state<EnvStatus | null>(null);
   let envWarningDismissed = $state(false);
 
+  // ─── Saved snippets picker ───────────────────────────────────────────────────
+  const snippetsState = getSnippetsState();
+  let showSnippetPicker = $state(false);
+  let snippetPickerQuery = $state("");
+  let snippetRunTarget = $state<SnippetItem | null>(null);
+  const rankedSnippets = $derived(rankSnippets(snippetPickerQuery, snippetsState.items));
+
   $effect(() => {
     if (show && !initialized) {
       untrack(() => replaceSelection(connections.map((c) => c.id)));
+      if (initialCommand && initialCommand.trim()) {
+        command = initialCommand;
+      }
       initialized = true;
       invoke<EnvStatus>("get_env_status")
         .then((s) => (envStatus = s))
         .catch(() => {});
+      void untrack(() => loadSnippets()).catch(() => {});
       loadHistory();
       loadTemplates();
     } else if (!show) {
@@ -132,6 +152,9 @@
       results = null;
       envWarningDismissed = false;
       showAllTags = false;
+      showSnippetPicker = false;
+      snippetPickerQuery = "";
+      snippetRunTarget = null;
     }
   });
 
@@ -423,7 +446,7 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => { if (show) handleModalKeydown(e); }} />
+<svelte:window onkeydown={(e) => { if (show && !snippetRunTarget) handleModalKeydown(e); }} />
 
 {#snippet resultOutput(r: BatchExecHostResult)}
   {@const showOut = outputTab !== "stderr" && r.stdout}
@@ -648,11 +671,69 @@
             {/if}
 
             <div class="field">
-              <div class="flex items-center justify-between">
+              <div class="flex items-center justify-between gap-2">
                 <label class="field-label" for="exec-command-input">Command</label>
-                <span class="flex items-center gap-1 text-xs text-muted">
-                  <kbd class="kbd">{MOD}</kbd><kbd class="kbd">↵</kbd> to run
-                </span>
+                <div class="flex items-center gap-2">
+                  <div class="relative">
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      aria-expanded={showSnippetPicker}
+                      onclick={() => {
+                        showSnippetPicker = !showSnippetPicker;
+                        if (showSnippetPicker && !snippetsState.loaded) {
+                          void loadSnippets().catch(() => {});
+                        }
+                      }}
+                    >
+                      <BookOpen size={13} />
+                      Pick snippet
+                    </button>
+                    {#if showSnippetPicker}
+                      <div
+                        class="popover absolute right-0 top-full z-40 mt-1 flex w-80 flex-col gap-2 p-2.5 shadow-lg"
+                        role="region"
+                        aria-label="Saved snippets picker"
+                      >
+                        <label class="search-box h-7">
+                          <Search size={13} class="shrink-0" />
+                          <input
+                            type="text"
+                            bind:value={snippetPickerQuery}
+                            placeholder="Search saved snippets…"
+                            aria-label="Search saved snippets"
+                          />
+                        </label>
+                        <div class="max-h-56 overflow-y-auto">
+                          {#each rankedSnippets.slice(0, 15) as snippet (snippet.id)}
+                            {@const meta = snippetRiskMeta(snippet.risk)}
+                            <button
+                              type="button"
+                              class="flex w-full cursor-pointer flex-col gap-0.5 rounded-md px-2 py-1.5 text-left transition-colors duration-fast hover:bg-surface-hover"
+                              onclick={() => {
+                                showSnippetPicker = false;
+                                snippetRunTarget = snippet;
+                              }}
+                            >
+                              <span class="flex items-center justify-between gap-2">
+                                <span class="truncate text-xs font-medium text-primary">{snippet.name}</span>
+                                <span class="badge badge-mono {meta.badgeClass}">{meta.label}</span>
+                              </span>
+                              <span class="truncate font-mono text-2xs text-muted">{snippet.body}</span>
+                            </button>
+                          {:else}
+                            <p class="m-0 px-2 py-4 text-center text-xs text-muted">
+                              {snippetsState.items.length === 0 ? "No saved snippets yet." : "No matching snippets."}
+                            </p>
+                          {/each}
+                        </div>
+                      </div>
+                    {/if}
+                  </div>
+                  <span class="flex items-center gap-1 text-xs text-muted">
+                    <kbd class="kbd">{MOD}</kbd><kbd class="kbd">↵</kbd> to run
+                  </span>
+                </div>
               </div>
               <textarea
                 id="exec-command-input"
@@ -950,4 +1031,17 @@
       </div>
     {/if}
   </ModalShell>
+
+  <SnippetRunModal
+    open={Boolean(snippetRunTarget)}
+    snippet={snippetRunTarget}
+    mode="batch"
+    targetCount={Math.max(selectedIds.size, 1)}
+    onClose={() => (snippetRunTarget = null)}
+    onConfirm={({ rendered }) => {
+      command = rendered;
+      activeTab = "execute";
+      notify("Snippet loaded into batch command", "info");
+    }}
+  />
 {/if}
