@@ -272,6 +272,33 @@ fn detects_clients() {
     assert!(!codex.present && !codex.configured);
 }
 
+#[test]
+fn installs_and_detects_antigravity_agy() {
+    assert_eq!(Client::parse("agy").unwrap(), Client::Antigravity);
+    assert_eq!(Client::parse("antigravity").unwrap(), Client::Antigravity);
+
+    let h = tempfile::tempdir().unwrap();
+    let ai = h.path().join("ai");
+    let bin = PathBuf::from("/b/bssh");
+    run_install(&opts(Client::Antigravity, h.path(), &ai, &bin, &[])).unwrap();
+
+    let cfg = config_path(Client::Antigravity, h.path());
+    assert!(cfg.ends_with(".gemini/antigravity/mcp_config.json"));
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v["mcpServers"]["bssh"]["command"], "/b/bssh");
+
+    let d = detected_clients_in(h.path());
+    let agy = d.iter().find(|c| c.client == Client::Antigravity).unwrap();
+    assert!(agy.present && agy.configured);
+
+    let mut u = opts(Client::Antigravity, h.path(), &ai, &bin, &[]);
+    u.uninstall = true;
+    run_install(&u).unwrap();
+    let d2 = detected_clients_in(h.path());
+    let agy2 = d2.iter().find(|c| c.client == Client::Antigravity).unwrap();
+    assert!(agy2.present && !agy2.configured);
+}
+
 #[cfg(unix)]
 mod script {
     use super::*;

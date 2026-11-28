@@ -15,16 +15,18 @@ pub enum Client {
     Vscode,
     ClaudeDesktop,
     Omp,
+    Antigravity,
 }
 
 impl Client {
-    pub const ALL: [Client; 6] = [
+    pub const ALL: [Client; 7] = [
         Client::ClaudeCode,
         Client::Codex,
         Client::Cursor,
         Client::Vscode,
         Client::ClaudeDesktop,
         Client::Omp,
+        Client::Antigravity,
     ];
 
     pub fn parse(s: &str) -> Result<Self> {
@@ -35,8 +37,9 @@ impl Client {
             "vscode" | "vs-code" | "code" => Client::Vscode,
             "claude-desktop" | "claudedesktop" => Client::ClaudeDesktop,
             "omp" | "oh-my-pi" => Client::Omp,
+            "antigravity" | "agy" => Client::Antigravity,
             other => bail!(
-                "unknown client '{other}' (use claude-code, codex, cursor, vscode, claude-desktop or omp)"
+                "unknown client '{other}' (use claude-code, codex, cursor, vscode, claude-desktop, omp or antigravity)"
             ),
         })
     }
@@ -49,6 +52,7 @@ impl Client {
             Client::Vscode => "vscode",
             Client::ClaudeDesktop => "claude-desktop",
             Client::Omp => "omp",
+            Client::Antigravity => "antigravity",
         }
     }
 
@@ -94,6 +98,10 @@ pub fn config_path(client: Client, home: &Path) -> PathBuf {
             }
         }
         Client::Omp => home.join(".omp").join("agent").join("mcp.json"),
+        Client::Antigravity => home
+            .join(".gemini")
+            .join("antigravity")
+            .join("mcp_config.json"),
     }
 }
 

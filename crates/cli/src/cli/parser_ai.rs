@@ -22,7 +22,7 @@ pub enum AiCommands {
     Log(AiArgsLog),
     /// Replay the recorded output of an agent run
     Replay(AiArgsReplay),
-    /// Configure an agent client (claude-code, codex, cursor, vscode, claude-desktop, omp) to use bssh
+    /// Configure an agent client (claude-code, codex, cursor, vscode, claude-desktop, omp, antigravity/agy) to use bssh
     Install(AiArgsInstall),
     /// Prepare hosts for agents: create the low-privilege bssh-agent user (needs root once)
     Setup(AiArgsSetup),
@@ -173,7 +173,7 @@ pub struct AiArgsReplay {
 
 #[derive(Args, Debug)]
 pub struct AiArgsInstall {
-    /// claude-code, codex, cursor, vscode, claude-desktop or omp
+    /// claude-code, codex, cursor, vscode, claude-desktop, omp or antigravity (agy)
     pub client: String,
     #[arg(long, default_value = "default")]
     pub policy: String,

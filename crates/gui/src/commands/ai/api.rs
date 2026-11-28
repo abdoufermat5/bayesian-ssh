@@ -92,6 +92,7 @@ fn client_label(client: Client) -> &'static str {
         Client::Vscode => "VS Code",
         Client::ClaudeDesktop => "Claude Desktop",
         Client::Omp => "OMP",
+        Client::Antigravity => "Antigravity",
     }
 }
 

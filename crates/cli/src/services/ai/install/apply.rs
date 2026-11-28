@@ -45,8 +45,17 @@ pub fn diff(before: Option<&str>, after: &str) -> String {
 }
 
 /// Back up the old file (if any) and write the new content atomically.
+/// If `change.path` is a symlink to an existing target, writes through to the
+/// resolved target so user symlink layouts (e.g. Antigravity's `mcp_config.json`)
+/// stay intact.
 pub fn apply(change: &FileChange) -> Result<Option<PathBuf>> {
-    let path = &change.path;
+    let resolved;
+    let path = if change.path.is_symlink() {
+        resolved = std::fs::canonicalize(&change.path).unwrap_or_else(|_| change.path.clone());
+        &resolved
+    } else {
+        &change.path
+    };
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
