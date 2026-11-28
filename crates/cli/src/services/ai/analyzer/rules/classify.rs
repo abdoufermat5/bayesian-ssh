@@ -52,12 +52,11 @@ fn is_version_suffix(s: &str) -> bool {
 }
 
 fn classify_prefixed(prog: &str) -> Option<Class> {
-    use RiskTag::*;
     if prog == "mkfs" || prog.starts_with("mkfs.") || prog == "mke2fs" || prog == "mkswap" {
-        return Some(Class::new("mkfs", &[Destructive]));
+        return Some(Class::new("mkfs", &[RiskTag::Destructive]));
     }
     if prog == "fsck" || prog.starts_with("fsck.") || matches!(prog, "e2fsck" | "xfs_repair") {
-        return Some(Class::new("fsck", &[Destructive]));
+        return Some(Class::new("fsck", &[RiskTag::Destructive]));
     }
     None
 }

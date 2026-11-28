@@ -228,9 +228,8 @@ fn build_scp_argv(
                 argv.push(local.to_string_lossy().into_owned());
             }
         }
-    } else if conn.bastion.is_some() {
+    } else if let Some(bastion) = conn.bastion.as_deref() {
         // Standard jump-host mode — use ProxyJump.
-        let bastion = conn.bastion.as_deref().unwrap();
         let bu = conn.bastion_user.as_deref().unwrap_or(&conn.user);
         argv.push("-o".into());
         argv.push(format!("ProxyJump={bu}@{bastion}"));

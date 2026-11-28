@@ -286,17 +286,19 @@ impl Database {
         })?;
         let matches: Vec<(String, Option<String>)> = rows.collect::<rusqlite::Result<_>>()?;
 
-        match matches.len() {
-            0 => Ok(None),
-            1 => {
-                let (id_str, rec_path) = matches.into_iter().next().unwrap();
-                match rec_path.filter(|p| !p.is_empty()) {
-                    Some(path) => Ok(Some((Uuid::parse_str(&id_str)?, path))),
-                    None => Ok(None),
-                }
-            }
-            _ => {
-                let ids: Vec<&str> = matches.iter().map(|(id, _)| id.as_str()).collect();
+        let mut iter = matches.into_iter();
+        match (iter.next(), iter.next()) {
+            (None, _) => Ok(None),
+            (Some((id_str, rec_path)), None) => match rec_path.filter(|p| !p.is_empty()) {
+                Some(path) => Ok(Some((Uuid::parse_str(&id_str)?, path))),
+                None => Ok(None),
+            },
+            (Some(first), Some(second)) => {
+                let ids: Vec<String> = [first, second]
+                    .into_iter()
+                    .chain(iter)
+                    .map(|(id, _)| id)
+                    .collect();
                 anyhow::bail!(
                     "ambiguous session ID prefix '{}'; matches: {}",
                     trimmed,

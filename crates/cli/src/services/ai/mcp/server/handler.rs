@@ -130,7 +130,11 @@ impl ServerHandler for BsshMcp {
         self.note_client(&context);
         let args = serde_json::Value::Object(request.arguments.unwrap_or_default());
         let token = context.meta.get_progress_token();
-        let out = with_progress_token(token, tools::call(&self.ctx, &request.name, args)).await;
+        let out = Box::pin(with_progress_token(
+            token,
+            tools::call(&self.ctx, &request.name, args),
+        ))
+        .await;
         Ok(to_result(&request.name, out).into())
     }
 }

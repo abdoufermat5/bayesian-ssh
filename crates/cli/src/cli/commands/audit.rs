@@ -245,7 +245,9 @@ fn is_private_key_candidate(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    !(name.ends_with(".pub")
+    !(path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pub"))
         || matches!(
             name,
             "known_hosts" | "known_hosts.old" | "config" | "authorized_keys" | "authorized_keys2"

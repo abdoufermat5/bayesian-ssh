@@ -168,6 +168,10 @@ fn push_str(b: &mut Vec<u8>, s: &str) {
 /// v2 (everything else): `AUDIT_V2 ‖` the same fixed fields `‖ actor ‖ detail`, where
 /// `actor` is `0x00`, or `0x01 ‖ kind (1 human, 2 agent) ‖ len32 ‖ name ‖ flag ‖ [len32 ‖ on_behalf_of]`,
 /// and `detail` is `0x00`, or `0x01 ‖ key_version ‖ nonce ‖ SHA-256(ciphertext)`.
+///
+/// # Panics
+///
+/// Panics if `actor.name` or `actor.on_behalf_of` exceeds `u32::MAX` bytes.
 pub fn audit_signing_bytes(event: &AuditEvent) -> Vec<u8> {
     if audit_is_v1(event) {
         let mut b = Vec::with_capacity(domain::AUDIT.len() + 16 * 4 + 8 + 1 + 8 + 32);
@@ -223,6 +227,10 @@ pub fn audit_detail_aad(event: &AuditEvent, key_version: u32) -> Vec<u8> {
 
 /// Bytes an admin device signs for an agent policy:
 /// `POLICY ‖ team_id ‖ agent_device_id ‖ signer_device_id ‖ version ‖ signed_at_ms ‖ len32 ‖ name ‖ SHA-256(policy_json)`.
+///
+/// # Panics
+///
+/// Panics if `policy.name` exceeds `u32::MAX` bytes.
 pub fn policy_signing_bytes(team_id: Uuid, policy: &SignedAgentPolicy) -> Vec<u8> {
     let mut b =
         Vec::with_capacity(domain::POLICY.len() + 16 * 3 + 8 + 8 + 4 + policy.name.len() + 32);
@@ -269,19 +277,14 @@ pub fn relay_signing_bytes(m: &RelayMessage) -> Vec<u8> {
     let mut b = relay_aad(m);
     b.extend_from_slice(m.nonce.as_bytes());
     b.extend_from_slice(&sha256(&m.ciphertext.0));
-    let cap = m
-        .recipients
-        .len()
-        .checked_mul(92)
-        .expect("relay recipient count overflow");
-    let mut r = Vec::with_capacity(cap);
+    let mut r = Sha256::new();
     for rec in &m.recipients {
-        r.extend_from_slice(rec.device_id.as_bytes());
-        r.extend_from_slice(rec.ephemeral_public.as_bytes());
-        r.extend_from_slice(rec.nonce.as_bytes());
-        r.extend_from_slice(&sha256(&rec.wrapped_key.0));
+        r.update(rec.device_id.as_bytes());
+        r.update(rec.ephemeral_public.as_bytes());
+        r.update(rec.nonce.as_bytes());
+        r.update(sha256(&rec.wrapped_key.0));
     }
-    b.extend_from_slice(&sha256(&r));
+    b.extend_from_slice(&r.finalize());
     b
 }
 

@@ -1,6 +1,9 @@
 //! The rule table: programs whose risk depends on the subcommand or flags.
 
-use super::globals::*;
+use super::globals::{
+    APT_GLOBALS, DOCKER_GLOBALS, GIT_GLOBALS, HELM_GLOBALS, IP_GLOBALS, KUBECTL_GLOBALS,
+    NO_GLOBALS, NPM_GLOBALS, SUPERVISOR_GLOBALS, SYSTEMCTL_GLOBALS,
+};
 use super::types::{Case, Rule};
 use crate::services::ai::types::RiskTag;
 

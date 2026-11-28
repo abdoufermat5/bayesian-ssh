@@ -13,8 +13,7 @@ use tracing::info;
 pub async fn serve_stdio(config: AppConfig, policy: String) -> Result<()> {
     let ctx = RunContext::from_config(config, &policy).await?;
     let server = build_server(ctx.clone());
-    let running = server
-        .serve(rmcp::transport::stdio_pipes())
+    let running = Box::pin(server.serve(rmcp::transport::stdio_pipes()))
         .await
         .map_err(|e| anyhow!("MCP initialization failed: {e}"))?;
     info!("bssh ai mcp: run {} (policy {policy})", ctx.run_id);

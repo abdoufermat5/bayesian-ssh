@@ -97,7 +97,7 @@ pub(super) fn classify_ssh_failure(
 /// Read a pipe to EOF, keeping what `buf` allows and dropping the rest.
 async fn drain_capped<R: AsyncRead + Unpin>(reader: Option<R>, buf: &mut CappedBuf) {
     let Some(mut reader) = reader else { return };
-    let mut chunk = [0u8; 8192];
+    let mut chunk = vec![0u8; 8192];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
