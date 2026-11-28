@@ -29,6 +29,7 @@ pub mod remove;
 pub mod replay;
 pub mod restore;
 pub mod show;
+pub mod snippet;
 pub mod source;
 pub mod stats;
 pub mod teams;

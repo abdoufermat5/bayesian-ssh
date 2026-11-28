@@ -300,6 +300,7 @@ impl Cli {
                 cleanup,
                 force,
             } => commands::close::execute(target, all, cleanup, force, config).await,
+            Commands::Snippet { command } => commands::snippet::execute(command, config).await,
             Commands::Why { target } => commands::why::execute(target, config).await,
         }
     }

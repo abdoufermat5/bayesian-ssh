@@ -4,6 +4,7 @@ use super::alias::AliasSubcommand;
 use super::env::EnvCommands;
 use super::key::KeyCommands;
 use super::org::OrgCommands;
+use super::snippet::SnippetCommands;
 use super::source::SourceCommands;
 use super::teams::TeamsCommands;
 use super::tunnel::TunnelCommands;
@@ -808,6 +809,23 @@ pub enum Commands {
         /// Skip confirmation prompts
         #[arg(short = 'f', long)]
         force: bool,
+    },
+
+    /// Manage and run reusable parameterized snippets and runbooks
+    #[command(
+        display_order = 207,
+        long_about = "Save reusable shell commands and multi-step runbooks with typed {{param}} placeholders.\n\n\
+            Parameter values are POSIX single-quoted automatically unless marked `:raw`.\n\
+            Run snippets against a single host or a tagged fleet with rendered previews and risk gates.\n\n\
+            Examples:\n\
+              bssh snippet add tail-logs \"journalctl -u {{service}} -n {{lines}}\" --param lines:100\n\
+              bssh snippet list\n\
+              bssh snippet run tail-logs web-prod -p service=nginx\n\
+              bssh snippet export -o snippets.json"
+    )]
+    Snippet {
+        #[command(subcommand)]
+        command: SnippetCommands,
     },
 
     /// Explain the predictive ranking score of a connection in the current context

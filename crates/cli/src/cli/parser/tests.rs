@@ -388,3 +388,142 @@ fn tunnel_subcommands_parse() {
     }
     assert!(Cli::try_parse_from(["bssh", "tunnel", "remove"]).is_err());
 }
+
+#[test]
+fn snippet_commands_parse() {
+    let cli = Cli::try_parse_from([
+        "bssh",
+        "snippet",
+        "add",
+        "tail-logs",
+        "journalctl -u {{service}} -n {{lines}}",
+        "--description",
+        "Tail logs",
+        "--tag",
+        "ops,logs",
+        "--risk",
+        "mutating",
+        "--param",
+        "lines:100",
+        "--param",
+        "service",
+    ])
+    .unwrap();
+    match cli.command {
+        Some(Commands::Snippet {
+            command:
+                SnippetCommands::Add {
+                    name,
+                    body,
+                    description,
+                    tag,
+                    risk,
+                    param,
+                },
+        }) => {
+            assert_eq!(name, "tail-logs");
+            assert_eq!(body, vec!["journalctl -u {{service}} -n {{lines}}"]);
+            assert_eq!(description.as_deref(), Some("Tail logs"));
+            assert_eq!(tag, vec!["ops", "logs"]);
+            assert_eq!(risk, crate::models::SnippetRisk::Mutating);
+            assert_eq!(param, vec!["lines:100", "service"]);
+        }
+        _ => panic!("expected `snippet add`"),
+    }
+
+    assert!(
+        Cli::try_parse_from([
+            "bssh",
+            "snippet",
+            "add",
+            "bad-risk",
+            "uptime",
+            "--risk",
+            "unknown"
+        ])
+        .is_err()
+    );
+
+    assert!(
+        Cli::try_parse_from([
+            "bssh",
+            "snippet",
+            "list",
+            "--tag",
+            "ops",
+            "--query",
+            "nginx",
+            "--json"
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["bssh", "snippet", "show", "tail-logs", "--json"]).is_ok());
+    assert!(
+        Cli::try_parse_from([
+            "bssh",
+            "snippet",
+            "edit",
+            "tail-logs",
+            "--body",
+            "uptime",
+            "--description",
+            "Check uptime",
+            "--risk",
+            "readonly",
+            "--tag",
+            "ops"
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["bssh", "snippet", "remove", "tail-logs"]).is_ok());
+
+    let run_cli = Cli::try_parse_from([
+        "bssh",
+        "snippet",
+        "run",
+        "tail-logs",
+        "-t",
+        "prod",
+        "-p",
+        "service=nginx",
+        "-p",
+        "lines=50",
+        "--dry-run",
+        "--yes",
+    ])
+    .unwrap();
+    match run_cli.command {
+        Some(Commands::Snippet {
+            command:
+                SnippetCommands::Run {
+                    name,
+                    target,
+                    tag,
+                    all,
+                    param,
+                    dry_run,
+                    yes,
+                    ..
+                },
+        }) => {
+            assert_eq!(name, "tail-logs");
+            assert_eq!(target, None);
+            assert_eq!(tag.as_deref(), Some("prod"));
+            assert!(!all);
+            assert_eq!(param, vec!["service=nginx", "lines=50"]);
+            assert!(dry_run);
+            assert!(yes);
+        }
+        _ => panic!("expected `snippet run`"),
+    }
+
+    // Target host and --tag are mutually exclusive.
+    assert!(
+        Cli::try_parse_from(["bssh", "snippet", "run", "tail-logs", "web-1", "-t", "prod"])
+            .is_err()
+    );
+    assert!(Cli::try_parse_from(["bssh", "snippet", "export", "-o", "out.json"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["bssh", "snippet", "import", "out.json", "--overwrite"]).is_ok()
+    );
+}

@@ -11,6 +11,7 @@ pub mod pty;
 pub mod recording;
 pub mod security;
 pub mod sftp_shared;
+pub mod snippet;
 pub mod ssh;
 pub mod teams;
 pub mod transfer;

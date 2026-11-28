@@ -43,6 +43,7 @@ Remote Execution, Transfers & Tunnels:
   forward      Forward a local (-L) or remote (-R) port through an SSH tunnel
   tunnel       Manage saved SSH tunnels (add, list, up, remove)
   proxy        Start a SOCKS5 dynamic proxy through an SSH connection [alias: socks]
+  snippet      Manage and run reusable parameterized snippets and runbooks
   close        Close active SSH sessions or clean up stale ones [alias: kill]
 
 Sessions & Insights:

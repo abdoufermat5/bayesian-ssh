@@ -126,11 +126,30 @@ pub async fn execute(
         ssh_service.confirm_pending_change(connection)?;
     }
 
+    if let Some(code) = run_command_on_targets(targets, &cmd_str, limits, &config).await? {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+/// Execute `cmd_str` on one or more pre-resolved target connections using the
+/// standard transport fallback and bounded parallel execution pipeline.
+///
+/// For single-host runs, returns `Ok(Some(code))` when the remote process exits
+/// with a non-zero status so callers can finalize local bookkeeping before
+/// exiting with `code`. For multi-host runs, aggregates partial failures and
+/// returns `Err` if any host failed.
+pub(crate) async fn run_command_on_targets(
+    targets: Vec<Connection>,
+    cmd_str: &str,
+    limits: CliLimits,
+    config: &AppConfig,
+) -> Result<Option<i32>> {
     if targets.len() == 1 {
         let connection = &targets[0];
         info!("exec '{}' on {}", cmd_str, connection.host);
         let opts = limits.options();
-        let output = run_on(connection, &config, &cmd_str, &opts)
+        let output = run_on(connection, config, cmd_str, &opts)
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -149,10 +168,9 @@ pub async fn execute(
 
         let code = exit_status(&output);
         if code != 0 {
-            // Propagate the remote status (or 124 on timeout).
-            std::process::exit(code);
+            return Ok(Some(code));
         }
-        return Ok(());
+        return Ok(None);
     }
 
     println!(
@@ -166,7 +184,7 @@ pub async fn execute(
 
     for conn in targets {
         let cfg = config.clone();
-        let cmd = cmd_str.clone();
+        let cmd = cmd_str.to_string();
         let opts = limits.options();
         let semaphore = Arc::clone(&semaphore);
         set.spawn(async move {
@@ -223,5 +241,5 @@ pub async fn execute(
     if failed > 0 {
         bail!("command failed on {failed} of {total} host(s)");
     }
-    Ok(())
+    Ok(None)
 }
