@@ -122,9 +122,10 @@ impl AllowedPaths {
 
     /// Check that `path` was previously approved as a read file.
     pub fn check_read_file(&self, path: &Path) -> Result<PathBuf, String> {
-        let canon = path
-            .canonicalize()
-            .map_err(|_| format!("File not found: {}", path.display()))?;
+        let canon = path.canonicalize().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("File not found: {}", path.display()),
+            _ => format!("Cannot access file {}: {e}", path.display()),
+        })?;
         let set = self.read_files.lock().unwrap_or_else(|e| e.into_inner());
         if set.contains(&canon) {
             Ok(canon)
@@ -156,9 +157,10 @@ impl AllowedPaths {
     /// Check that `path` is either an approved upload file or a path inside an
     /// approved upload folder.
     pub fn check_upload_path(&self, path: &Path) -> Result<PathBuf, String> {
-        let canon = path
-            .canonicalize()
-            .map_err(|_| format!("Local path not found: {}", path.display()))?;
+        let canon = path.canonicalize().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("Local path not found: {}", path.display()),
+            _ => format!("Cannot access local path {}: {e}", path.display()),
+        })?;
         {
             let files = self.read_files.lock().unwrap_or_else(|e| e.into_inner());
             if files.contains(&canon) {

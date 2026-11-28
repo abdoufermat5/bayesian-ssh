@@ -76,7 +76,7 @@ fn parse_inventory(root: &Value) -> Vec<DiscoveredHost> {
                 .get("ansible_port")
                 .and_then(|port| {
                     port.as_u64()
-                        .map(|port| port as u16)
+                        .and_then(|port| u16::try_from(port).ok())
                         .or_else(|| port.as_str().and_then(|port| port.parse().ok()))
                 })
                 .filter(|&port| port != 0);
@@ -181,5 +181,24 @@ mod tests {
         let db = hosts.iter().find(|host| host.name == "db01").unwrap();
         assert_eq!(db.host, "db01");
         assert_eq!(db.tags, ["prod", "web", "ansible"]);
+    }
+
+    #[test]
+    fn rejects_out_of_range_numeric_ansible_port() {
+        let value = json!({
+            "_meta": {
+                "hostvars": {
+                    "wrapped": { "ansible_port": 65558 },
+                    "zero": { "ansible_port": 0 },
+                    "negative": { "ansible_port": -1 }
+                }
+            },
+            "all": { "hosts": ["wrapped", "zero", "negative"] }
+        });
+
+        let hosts = parse_inventory(&value);
+        for host in hosts {
+            assert_eq!(host.port, None, "host {} should drop invalid port", host.name);
+        }
     }
 }

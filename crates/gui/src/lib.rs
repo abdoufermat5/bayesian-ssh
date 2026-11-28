@@ -25,7 +25,7 @@ use tauri::{Manager, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(mobile)))]
     init_shell_env();
     agent_socket::init_from_env();
 
@@ -239,7 +239,7 @@ pub fn run() {
 ///
 /// Writes the process environment, so it must run before any other thread
 /// exists: `run` calls it first, before building the Tauri app.
-#[cfg(unix)]
+#[cfg(all(unix, not(mobile)))]
 fn init_shell_env() {
     // ── Strategy 1: read systemd user environment (covers PATH, DBUS, DISPLAY …) ──
     if let Ok(output) = std::process::Command::new("systemctl")
@@ -291,7 +291,7 @@ fn init_shell_env() {
 /// selectively set the ones that SSH / Kerberos / PATH need.
 ///
 /// Called only from [`init_shell_env`], so the same single-thread rule applies.
-#[cfg(unix)]
+#[cfg(all(unix, not(mobile)))]
 fn apply_env_vars(text: &str) {
     const KEYS: &[&str] = &[
         "SSH_AUTH_SOCK",

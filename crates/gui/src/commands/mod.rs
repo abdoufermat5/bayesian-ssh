@@ -105,19 +105,27 @@ pub fn load_config() -> Result<AppConfig, CommandError> {
         .join("bayesian-ssh");
     let active_env_stamp = file_stamp(&config_dir.join("active_env"));
 
-    {
+    let cached = {
         let cache = CONFIG_CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = cache.as_ref()
-            && entry.config_dir == config_dir
-            && entry.active_env_stamp == active_env_stamp
-            && file_stamp(&entry.config_file).as_ref() == Some(&entry.config_stamp)
-        {
-            let mut config = entry.config.clone();
-            fill_agent_socket(&mut config, crate::agent_socket::current());
-            return Ok(config);
-        }
+        cache.as_ref().and_then(|entry| {
+            (entry.config_dir == config_dir && entry.active_env_stamp == active_env_stamp).then(
+                || {
+                    (
+                        entry.config_file.clone(),
+                        entry.config_stamp.clone(),
+                        entry.config.clone(),
+                    )
+                },
+            )
+        })
+    };
+    if let Some((config_file, config_stamp, mut config)) = cached
+        && file_stamp(&config_file).as_ref() == Some(&config_stamp)
+    {
+        fill_agent_socket(&mut config, crate::agent_socket::current());
+        return Ok(config);
     }
 
     let raw = AppConfig::load(None)?;
@@ -178,9 +186,12 @@ impl Drop for PooledDatabase {
         let Some(db) = self.db.take() else {
             return;
         };
-        let mut pool = DB_POOL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if std::thread::panicking() {
+            return;
+        }
+        let Ok(mut pool) = DB_POOL.lock() else {
+            return;
+        };
         if pool.len() >= DB_POOL_MAX_IDLE {
             pool.remove(0);
         }
