@@ -1,4 +1,5 @@
 import type { Connection } from "$lib/types";
+import { parseCloudRoute } from "$lib/utils/cloud-route";
 
 /**
  * Split a stored bastion (`host`, `host:port`, `[v6]` or `[v6]:port`) the way
@@ -30,7 +31,11 @@ function shellQuote(value: string): string {
   return /^[A-Za-z0-9/._:~@\[\]-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-/** Mirrors Rust `Connection::to_ssh_command`. */
+function proxyQuote(value: string): string {
+  return shellQuote(value).replace(/%/g, "%%");
+}
+
+/** Mirrors Rust `Connection::to_ssh_command` + `CloudTransport::proxy_command`. */
 export function toSshCommand(conn: Connection): string {
   let cmd = conn.use_kerberos ? "ssh -t " : "ssh ";
   // Agent forwarding is a per-connection opt-in; the Kerberos TGT (-K) is separate.
@@ -44,6 +49,34 @@ export function toSshCommand(conn: Connection): string {
   const target = shellQuote(`${conn.user}@${conn.host}`);
 
   if (conn.bastion) {
+    const route = parseCloudRoute(conn.bastion);
+    if (route.mode === "aws_ssm") {
+      const safeHost = shellQuote(conn.host) === conn.host ? "%h" : proxyQuote(conn.host);
+      let proxy = `aws ssm start-session --target ${safeHost} --document-name AWS-StartSSHSession --parameters portNumber=%p`;
+      if (route.region) proxy += ` --region ${proxyQuote(route.region)}`;
+      if (route.profile) proxy += ` --profile ${proxyQuote(route.profile)}`;
+      cmd += `-o ${shellQuote(`ProxyCommand=${proxy}`)} -p ${conn.port} ${target}`;
+      return cmd;
+    }
+    if (route.mode === "gcp_iap") {
+      const safeHost = shellQuote(conn.host) === conn.host ? "%h" : proxyQuote(conn.host);
+      const proxy = `gcloud compute start-iap-tunnel ${safeHost} %p --listen-on-stdin --project ${proxyQuote(route.project)} --zone ${proxyQuote(route.zone)}`;
+      cmd += `-o ${shellQuote(`ProxyCommand=${proxy}`)} -p ${conn.port} ${target}`;
+      return cmd;
+    }
+    if (route.mode === "cloudflare") {
+      const safeHost = shellQuote(conn.host) === conn.host ? "%h" : proxyQuote(conn.host);
+      const proxy = `cloudflared access ssh --hostname ${safeHost}`;
+      cmd += `-o ${shellQuote(`ProxyCommand=${proxy}`)} -p ${conn.port} ${target}`;
+      return cmd;
+    }
+    if (route.mode === "azure_bastion") {
+      const safeHost = shellQuote(conn.host) === conn.host ? "%h" : proxyQuote(conn.host);
+      const proxy = `az network bastion tunnel --name ${proxyQuote(route.bastionName)} --resource-group ${proxyQuote(route.resourceGroup)} --target-resource-id ${safeHost} --resource-port ${conn.port}`;
+      cmd += `-o ${shellQuote(`ProxyCommand=${proxy}`)} -p ${conn.port} ${target}`;
+      return cmd;
+    }
+
     const bastionUser = conn.bastion_user || conn.user;
     const bastion = splitBastion(conn.bastion);
     if (conn.use_kerberos) {

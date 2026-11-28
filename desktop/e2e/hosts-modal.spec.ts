@@ -59,6 +59,8 @@ test.describe("new host modal", () => {
 
     // Expand Connection options and configure a jump host + Kerberos.
     await modal.getByRole("button", { name: /Connection options/ }).click();
+    await modal.locator("#c-route-mode").click();
+    await page.getByRole("option", { name: /SSH Jump \/ Bastion/ }).click();
     await page.locator("#c-bastion").fill("jump.example.com");
     await page.locator("#c-bastion-user").fill("jumpuser");
     await page.locator("#c-krb").check();

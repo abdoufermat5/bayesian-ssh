@@ -4,6 +4,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import type { Source, SourceKind, SyncReport } from "$lib/types";
   import CustomSelect from "$lib/components/ui/CustomSelect.svelte";
+  import { sourceKindMeta } from "$lib/components/hosts/SourceBadge.svelte";
   import { notify } from "$lib/stores/notifications.svelte";
   import { formatRelative } from "$lib/utils/timezone";
 
@@ -33,6 +34,11 @@
     { value: "tailscale", label: "Tailscale", description: "Devices in your tailnet" },
     { value: "aws", label: "AWS EC2", description: "Running instances" },
     { value: "gcp", label: "Google Cloud", description: "Running Compute Engine instances" },
+    { value: "terraform", label: "Terraform", description: "State file or terraform show -json" },
+    { value: "kubernetes", label: "Kubernetes", description: "Cluster nodes via kubectl" },
+    { value: "azure", label: "Azure VMs", description: "Running Azure virtual machines" },
+    { value: "hetzner", label: "Hetzner Cloud", description: "Servers via hcloud CLI" },
+    { value: "digitalocean", label: "DigitalOcean", description: "Droplets via doctl CLI" },
   ];
 
   const awsAddressOptions = [
@@ -44,16 +50,41 @@
     { value: "internal", label: "Internal IP", description: "Default" },
     { value: "external", label: "External IP" },
   ];
+  const privateDefaultAddressOptions = [
+    { value: "private", label: "Private IP", description: "Default" },
+    { value: "public", label: "Public IP" },
+  ];
+  const publicDefaultAddressOptions = [
+    { value: "public", label: "Public IP", description: "Default" },
+    { value: "private", label: "Private IP" },
+  ];
 
-  const kindLabel = (k: SourceKind) =>
-    k === "team" ? "Team" : (kindOptions.find((o) => o.value === k)?.label ?? k);
+  const supportsCloudConnectionDefaults = (k: SourceKind) =>
+    k === "aws" ||
+    k === "gcp" ||
+    k === "terraform" ||
+    k === "kubernetes" ||
+    k === "azure" ||
+    k === "hetzner" ||
+    k === "digitalocean";
+
+  const kindLabel = (k: SourceKind) => sourceKindMeta(k).label;
+  const kindBadgeClass = (k: SourceKind) => sourceKindMeta(k).badgeClass;
   const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+  const parsedRegions = $derived(
+    regions
+      .split(",")
+      .map((region) => region.trim())
+      .filter(Boolean),
+  );
 
   // Required fields per kind, so "Add source" can't create a source that
   // fails on its first sync.
   const canAdd = $derived(
     name.trim() !== "" &&
       (kind !== "ansible" || inventory.trim() !== "") &&
+      (kind !== "aws" || parsedRegions.length > 0) &&
       (kind !== "gcp" || project.trim() !== ""),
   );
 
@@ -96,29 +127,46 @@
     includeOffline = false;
   }
 
+  function handleKindChange(value: string) {
+    kind = value as SourceKind;
+    // Address enums differ per provider (e.g. private/public/dns vs internal/external).
+    address = "";
+  }
+
   async function addSource() {
     const config: Record<string, unknown> = {};
-    if (kind === "ssh-config" && path) config.path = path;
-    if (kind === "ansible" && inventory) config.inventory = inventory;
+    if (kind === "ssh-config" && path.trim()) config.path = path.trim();
+    if (kind === "ansible" && inventory.trim()) config.inventory = inventory.trim();
     if (kind === "tailscale" && includeOffline) config.include_offline = true;
     if (kind === "aws") {
-      config.regions = regions
-        .split(",")
-        .map((region) => region.trim())
-        .filter(Boolean);
-      if (profile) config.profile = profile;
+      config.regions = parsedRegions;
+      if (profile.trim()) config.profile = profile.trim();
       if (address) config.address = address;
     }
     if (kind === "gcp") {
-      config.project = project;
+      config.project = project.trim();
       if (address) config.address = address;
     }
-    if (user) config.user = user;
-    if (bastion) config.bastion = bastion;
+    if (kind === "terraform") {
+      if (path.trim()) config.path = path.trim();
+      if (address) config.address = address;
+    }
+    if (kind === "kubernetes") {
+      if (profile.trim()) config.profile = profile.trim();
+      if (address) config.address = address;
+    }
+    if (kind === "azure" || kind === "hetzner" || kind === "digitalocean") {
+      if (address) config.address = address;
+    }
+    if (supportsCloudConnectionDefaults(kind)) {
+      if (user.trim()) config.user = user.trim();
+      if (bastion.trim()) config.bastion = bastion.trim();
+    }
 
+    const trimmedName = name.trim();
     try {
-      await invoke<Source>("add_source", { name, kind, config });
-      notify(`Added source ${name}`, "success");
+      await invoke<Source>("add_source", { name: trimmedName, kind, config });
+      notify(`Added source ${trimmedName}`, "success");
       showAdd = false;
       resetForm();
       await load();
@@ -190,7 +238,7 @@
             size="md"
             options={kindOptions}
             value={kind}
-            onChange={(value) => (kind = value as SourceKind)}
+            onChange={handleKindChange}
           />
         </div>
       </div>
@@ -288,9 +336,129 @@
             />
           </div>
         </div>
+      {:else if kind === "terraform"}
+        <div class="setting-row">
+          <div class="setting-row-main">
+            <label class="setting-title" for="source-terraform-path">State file</label>
+            <span class="setting-meta">Optional <code>.tfstate</code> path; leave empty to run <code>terraform show -json</code>.</span>
+          </div>
+          <div class="setting-control">
+            <input
+              id="source-terraform-path"
+              type="text"
+              class="input input-mono w-56"
+              bind:value={path}
+              placeholder="./terraform.tfstate"
+            />
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row-main">
+            <label class="setting-title" for="source-terraform-address">Address</label>
+            <span class="setting-meta">Preferred IP attribute for discovered VM resources.</span>
+          </div>
+          <div class="setting-control">
+            <CustomSelect
+              id="source-terraform-address"
+              ariaLabel="Address"
+              class="w-56"
+              size="md"
+              options={privateDefaultAddressOptions}
+              value={address || "private"}
+              onChange={(value) => (address = value)}
+            />
+          </div>
+        </div>
+      {:else if kind === "kubernetes"}
+        <div class="setting-row">
+          <div class="setting-row-main">
+            <label class="setting-title" for="source-k8s-context">Kubectl context</label>
+            <span class="setting-meta">Optional <code>--context</code> passed to <code>kubectl get nodes</code>.</span>
+          </div>
+          <div class="setting-control">
+            <input
+              id="source-k8s-context"
+              type="text"
+              class="input input-mono w-56"
+              bind:value={profile}
+              placeholder="Current context"
+            />
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row-main">
+            <label class="setting-title" for="source-k8s-address">Node address</label>
+            <span class="setting-meta">InternalIP or ExternalIP from each node's status.</span>
+          </div>
+          <div class="setting-control">
+            <CustomSelect
+              id="source-k8s-address"
+              ariaLabel="Node address"
+              class="w-56"
+              size="md"
+              options={gcpAddressOptions}
+              value={address || "internal"}
+              onChange={(value) => (address = value)}
+            />
+          </div>
+        </div>
+      {:else if kind === "azure"}
+        <div class="setting-row">
+          <div class="setting-row-main">
+            <label class="setting-title" for="source-azure-address">Address</label>
+            <span class="setting-meta">Discovers running VMs via <code>az vm list -d</code>.</span>
+          </div>
+          <div class="setting-control">
+            <CustomSelect
+              id="source-azure-address"
+              ariaLabel="Address"
+              class="w-56"
+              size="md"
+              options={privateDefaultAddressOptions}
+              value={address || "private"}
+              onChange={(value) => (address = value)}
+            />
+          </div>
+        </div>
+      {:else if kind === "hetzner"}
+        <div class="setting-row">
+          <div class="setting-row-main">
+            <label class="setting-title" for="source-hetzner-address">Address</label>
+            <span class="setting-meta">Discovers servers via <code>hcloud server list</code>.</span>
+          </div>
+          <div class="setting-control">
+            <CustomSelect
+              id="source-hetzner-address"
+              ariaLabel="Address"
+              class="w-56"
+              size="md"
+              options={publicDefaultAddressOptions}
+              value={address || "public"}
+              onChange={(value) => (address = value)}
+            />
+          </div>
+        </div>
+      {:else if kind === "digitalocean"}
+        <div class="setting-row">
+          <div class="setting-row-main">
+            <label class="setting-title" for="source-do-address">Address</label>
+            <span class="setting-meta">Discovers droplets via <code>doctl compute droplet list</code>.</span>
+          </div>
+          <div class="setting-control">
+            <CustomSelect
+              id="source-do-address"
+              ariaLabel="Address"
+              class="w-56"
+              size="md"
+              options={publicDefaultAddressOptions}
+              value={address || "public"}
+              onChange={(value) => (address = value)}
+            />
+          </div>
+        </div>
       {/if}
 
-      {#if kind === "aws" || kind === "gcp"}
+      {#if supportsCloudConnectionDefaults(kind)}
         <div class="setting-row">
           <div class="setting-row-main">
             <label class="setting-title" for="source-ssh-user">SSH user</label>
@@ -302,11 +470,11 @@
         </div>
         <div class="setting-row">
           <div class="setting-row-main">
-            <label class="setting-title" for="source-bastion">Bastion</label>
-            <span class="setting-meta">Applied to every host from this source.</span>
+            <label class="setting-title" for="source-bastion">Bastion or cloud route</label>
+            <span class="setting-meta">Jump host or cloud URI (<code>ssm://</code>, <code>iap://</code>, <code>cloudflared://</code>, <code>az-bastion://</code>).</span>
           </div>
           <div class="setting-control">
-            <input id="source-bastion" type="text" class="input w-56" bind:value={bastion} placeholder="bastion.example.com" />
+            <input id="source-bastion" type="text" class="input input-mono w-56" bind:value={bastion} placeholder="bastion.example.com" />
           </div>
         </div>
       {/if}
@@ -337,11 +505,13 @@
   {:else}
     <div class="settings-group">
       {#each sources as source (source.id)}
-        <div class="setting-row">
+        <div class="setting-row" data-source-row={source.name}>
           <div class="setting-row-main">
-            <span class="setting-title">
+            <span class="setting-title flex flex-wrap items-center gap-1.5">
               {source.name}
-              <span class="badge badge-neutral">{kindLabel(source.kind)}</span>
+              <span class="badge {kindBadgeClass(source.kind)}" data-source-kind={source.kind}>
+                {kindLabel(source.kind)}
+              </span>
               {#if (source.stale ?? 0) > 0}
                 <span class="badge badge-warning">{source.stale} stale</span>
               {/if}

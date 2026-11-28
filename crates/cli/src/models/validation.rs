@@ -116,6 +116,98 @@ fn validate_key_path_field(field: Option<&str>) -> Result<(), ValidationError> {
     Ok(())
 }
 
+fn validate_azure_resource_id(field: &str, label: &'static str) -> Result<(), ValidationError> {
+    let trimmed = field.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::Empty { label });
+    }
+    if trimmed.len() > 512 {
+        return Err(ValidationError::TooLong { label, max: 512 });
+    }
+    if trimmed.starts_with('-') {
+        return Err(ValidationError::StartsWithDash { label });
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || (c != '/' && INVALID_HOST_CHARS.contains(&c)))
+    {
+        return Err(ValidationError::InvalidChars { label });
+    }
+    Ok(())
+}
+
+fn validate_bastion_field(field: &str) -> Result<(), ValidationError> {
+    let label = "Bastion host";
+    let trimmed = field.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::Empty { label });
+    }
+    if trimmed.len() > 253 {
+        return Err(ValidationError::TooLong { label, max: 253 });
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ValidationError::InvalidControl { label });
+    }
+
+    if let Some(cloud) = crate::services::transport::cloud::CloudTransport::parse(trimmed) {
+        use crate::services::transport::cloud::CloudTransport;
+        match cloud {
+            CloudTransport::AwsSsm { region, profile } => {
+                // Reject unexpected shell characters in the raw query string as well.
+                if trimmed.chars().any(|c| {
+                    matches!(
+                        c,
+                        ' ' | '\t'
+                            | '\''
+                            | '"'
+                            | '`'
+                            | '$'
+                            | ';'
+                            | '|'
+                            | '<'
+                            | '>'
+                            | '('
+                            | ')'
+                            | '{'
+                            | '}'
+                            | '\\'
+                    )
+                }) {
+                    return Err(ValidationError::InvalidChars { label });
+                }
+                if let Some(r) = region {
+                    validate_host_field(&r, label, false)?;
+                }
+                if let Some(p) = profile {
+                    validate_host_field(&p, label, false)?;
+                }
+                return Ok(());
+            }
+            CloudTransport::GcpIap { project, zone } => {
+                validate_host_field(&project, label, false)?;
+                validate_host_field(&zone, label, false)?;
+                return Ok(());
+            }
+            CloudTransport::CloudflareAccess => {
+                if trimmed == "cloudflared://" || trimmed == "cf://" {
+                    return Ok(());
+                }
+                return Err(ValidationError::InvalidChars { label });
+            }
+            CloudTransport::AzureBastion {
+                resource_group,
+                bastion_name,
+            } => {
+                validate_host_field(&resource_group, label, false)?;
+                validate_host_field(&bastion_name, label, false)?;
+                return Ok(());
+            }
+        }
+    }
+
+    validate_host_field(trimmed, label, true)
+}
+
 /// Validate a connection's fields before they are stored or reach an ssh argv.
 ///
 /// # Errors
@@ -143,11 +235,21 @@ pub fn validate_connection_fields(
         return Err(ValidationError::InvalidControl { label: "Name" });
     }
 
-    validate_host_field(host, "Host", true)?;
+    let is_azure_bastion = bastion.is_some_and(|b| {
+        matches!(
+            crate::services::transport::cloud::CloudTransport::parse(b),
+            Some(crate::services::transport::cloud::CloudTransport::AzureBastion { .. })
+        )
+    });
+    if is_azure_bastion {
+        validate_azure_resource_id(host, "Host")?;
+    } else {
+        validate_host_field(host, "Host", true)?;
+    }
     validate_user_field(user, "User")?;
 
     if let Some(b) = bastion {
-        validate_host_field(b, "Bastion host", true)?;
+        validate_bastion_field(b)?;
     }
     if let Some(bu) = bastion_user {
         validate_user_field(bu, "Bastion user")?;
@@ -192,5 +294,87 @@ mod tests {
         assert!(validate_host_field("[]", "Host", true).is_err());
         assert!(validate_host_field("[::1;touch /tmp/x]", "Host", true).is_err());
         assert!(validate_host_field("[::1", "Host", true).is_err());
+    }
+
+    #[test]
+    fn validates_cloud_transport_bastion_uris() {
+        assert!(
+            validate_connection_fields(
+                "ssm-box",
+                "i-0123456789abcdef0",
+                "ec2-user",
+                Some("ssm://eu-west-1?profile=prod"),
+                None,
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_connection_fields(
+                "ssm-default",
+                "i-0123456789abcdef0",
+                "ec2-user",
+                Some("ssm://"),
+                None,
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_connection_fields(
+                "iap-box",
+                "web-1",
+                "ubuntu",
+                Some("iap://my-proj/europe-west1-b"),
+                None,
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_connection_fields(
+                "cf-box",
+                "ssh.example.com",
+                "deploy",
+                Some("cloudflared://"),
+                None,
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_connection_fields(
+                "az-box",
+                "/subscriptions/sub-1/resourceGroups/rg-prod/providers/Microsoft.Compute/virtualMachines/vm-1",
+                "azureuser",
+                Some("az-bastion://rg-prod/bastion-eu"),
+                None,
+                None,
+            )
+            .is_ok()
+        );
+        // Reject shell injection inside cloud URIs.
+        assert!(
+            validate_connection_fields(
+                "bad-ssm",
+                "i-123",
+                "ec2-user",
+                Some("ssm://eu-west-1?profile=prod;id"),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_connection_fields(
+                "bad-cf",
+                "ssh.example.com",
+                "deploy",
+                Some("cloudflared://evil"),
+                None,
+                None,
+            )
+            .is_err()
+        );
     }
 }

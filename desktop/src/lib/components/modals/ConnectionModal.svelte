@@ -1,6 +1,15 @@
 <script lang="ts">
   import { X, FolderOpen, ChevronRight } from "lucide-svelte";
   import ModalShell from "$lib/components/ui/ModalShell.svelte";
+  import CustomSelect from "$lib/components/ui/CustomSelect.svelte";
+  import {
+    CLOUD_ROUTE_OPTIONS,
+    describeCloudRoute,
+    parseCloudRoute,
+    serializeCloudRoute,
+    type CloudRoute,
+    type CloudRouteMode,
+  } from "$lib/utils/cloud-route";
 
   interface Props {
     isEditing: boolean;
@@ -38,14 +47,73 @@
 
   const title = $derived(isEditing ? "Edit host" : "New host");
 
-  // Connection options starts open when any jump host or auth/agent option is already set.
+  // Capture initial route once on mount; ConnectionModal is freshly mounted each time it opens.
+  // svelte-ignore state_referenced_locally
+  const initialRoute = parseCloudRoute(modalBastion);
+  let routeMode = $state<CloudRouteMode>(initialRoute.mode);
+  let jumpHost = $state(initialRoute.mode === "jump" ? initialRoute.host : "");
+  let ssmRegion = $state(initialRoute.mode === "aws_ssm" ? initialRoute.region : "");
+  let ssmProfile = $state(initialRoute.mode === "aws_ssm" ? initialRoute.profile : "");
+  let iapProject = $state(initialRoute.mode === "gcp_iap" ? initialRoute.project : "");
+  let iapZone = $state(initialRoute.mode === "gcp_iap" ? initialRoute.zone : "");
+  let azureResourceGroup = $state(initialRoute.mode === "azure_bastion" ? initialRoute.resourceGroup : "");
+  let azureBastionName = $state(initialRoute.mode === "azure_bastion" ? initialRoute.bastionName : "");
+
+  // Connection options starts open when any route or auth/agent option is already set.
+  // svelte-ignore state_referenced_locally
   let showOptions = $state(
     Boolean(modalBastion?.trim() || modalBastionUser?.trim() || modalUseKerberos || modalForwardAgent),
   );
 
+  const currentRoute = $derived.by<CloudRoute>(() => {
+    switch (routeMode) {
+      case "direct":
+        return { mode: "direct" };
+      case "jump":
+        return { mode: "jump", host: jumpHost };
+      case "aws_ssm":
+        return { mode: "aws_ssm", region: ssmRegion, profile: ssmProfile };
+      case "gcp_iap":
+        return { mode: "gcp_iap", project: iapProject, zone: iapZone };
+      case "cloudflare":
+        return { mode: "cloudflare" };
+      case "azure_bastion":
+        return {
+          mode: "azure_bastion",
+          resourceGroup: azureResourceGroup,
+          bastionName: azureBastionName,
+        };
+    }
+  });
+
+  const serializedBastion = $derived(serializeCloudRoute(currentRoute) ?? "");
+
+  $effect(() => {
+    modalBastion = serializedBastion;
+    if (routeMode !== "jump" && modalBastionUser) {
+      modalBastionUser = "";
+    }
+  });
+
+  const hostPlaceholder = $derived.by(() => {
+    switch (routeMode) {
+      case "aws_ssm":
+        return "i-0123456789abcdef0";
+      case "gcp_iap":
+        return "web-1";
+      case "cloudflare":
+        return "ssh.example.com";
+      case "azure_bastion":
+        return "/subscriptions/.../virtualMachines/vm-1";
+      default:
+        return "10.0.0.12 or api.example.com";
+    }
+  });
+
   const optionsSummary = $derived.by(() => {
     const parts: string[] = [];
-    if (modalBastion?.trim()) parts.push(`via ${modalBastion.trim()}`);
+    const routeLabel = describeCloudRoute(currentRoute);
+    if (routeLabel) parts.push(routeLabel);
     if (modalUseKerberos) parts.push("Kerberos");
     if (modalForwardAgent) parts.push("Agent fwd");
     return parts.join(" · ");
@@ -55,6 +123,25 @@
   let attempted = $state(false);
   const nameError = $derived(attempted && !modalName.trim() ? "Name is required" : null);
   const hostError = $derived(attempted && !modalHost.trim() ? "Host is required" : null);
+  const jumpHostError = $derived(
+    attempted && routeMode === "jump" && !jumpHost.trim() ? "Jump host is required" : null,
+  );
+  const iapProjectError = $derived(
+    attempted && routeMode === "gcp_iap" && !iapProject.trim() ? "GCP project is required" : null,
+  );
+  const iapZoneError = $derived(
+    attempted && routeMode === "gcp_iap" && !iapZone.trim() ? "GCP zone is required" : null,
+  );
+  const azureRgError = $derived(
+    attempted && routeMode === "azure_bastion" && !azureResourceGroup.trim()
+      ? "Resource group is required"
+      : null,
+  );
+  const azureBastionError = $derived(
+    attempted && routeMode === "azure_bastion" && !azureBastionName.trim()
+      ? "Bastion name is required"
+      : null,
+  );
 
   const parsedTags = $derived(
     modalTagsString
@@ -69,6 +156,13 @@
     modalTagsString = parsedTags.filter((t) => t !== tagToRemove).join(", ");
   }
 
+  function handleRouteModeChange(next: string) {
+    routeMode = next as CloudRouteMode;
+    if (routeMode !== "jump") {
+      modalBastionUser = "";
+    }
+  }
+
   function handleSubmit(e: SubmitEvent) {
     e.preventDefault();
     attempted = true;
@@ -79,6 +173,28 @@
     if (!modalHost.trim()) {
       document.getElementById("c-host")?.focus();
       return;
+    }
+    if (routeMode === "jump" && !jumpHost.trim()) {
+      showOptions = true;
+      requestAnimationFrame(() => document.getElementById("c-bastion")?.focus());
+      return;
+    }
+    if (routeMode === "gcp_iap" && (!iapProject.trim() || !iapZone.trim())) {
+      showOptions = true;
+      const focusId = !iapProject.trim() ? "c-iap-project" : "c-iap-zone";
+      requestAnimationFrame(() => document.getElementById(focusId)?.focus());
+      return;
+    }
+    if (routeMode === "azure_bastion" && (!azureResourceGroup.trim() || !azureBastionName.trim())) {
+      showOptions = true;
+      const focusId = !azureResourceGroup.trim() ? "c-az-rg" : "c-az-bastion";
+      requestAnimationFrame(() => document.getElementById(focusId)?.focus());
+      return;
+    }
+
+    modalBastion = serializedBastion;
+    if (routeMode !== "jump") {
+      modalBastionUser = "";
     }
     onSave();
   }
@@ -125,7 +241,7 @@
           <input
             id="c-host"
             type="text"
-            placeholder="10.0.0.12 or api.example.com"
+            placeholder={hostPlaceholder}
             autocomplete="off"
             spellcheck="false"
             bind:value={modalHost}
@@ -236,33 +352,174 @@
         </button>
         {#if showOptions}
           <div id="c-options" class="flex flex-col gap-3 border-t border-border-subtle px-3 pb-3 pt-3">
-            <div class="grid grid-cols-[1fr_160px] gap-3">
-              <div class="field">
-                <label for="c-bastion" class="field-label">Jump host</label>
-                <input
-                  id="c-bastion"
-                  type="text"
-                  placeholder="bastion.example.com"
-                  autocomplete="off"
-                  spellcheck="false"
-                  bind:value={modalBastion}
-                  class="input input-mono"
-                />
-              </div>
-              <div class="field">
-                <label for="c-bastion-user" class="field-label">Jump user</label>
-                <input
-                  id="c-bastion-user"
-                  type="text"
-                  placeholder="Same as user"
-                  autocomplete="off"
-                  spellcheck="false"
-                  bind:value={modalBastionUser}
-                  class="input input-mono"
-                />
-              </div>
-              <span class="field-hint col-span-2">Sessions connect to the jump host first, then to this host.</span>
+            <div class="field">
+              <label for="c-route-mode" class="field-label">Route / Bastion mode</label>
+              <CustomSelect
+                id="c-route-mode"
+                ariaLabel="Route / Bastion mode"
+                options={CLOUD_ROUTE_OPTIONS}
+                value={routeMode}
+                onChange={handleRouteModeChange}
+              />
             </div>
+
+            {#if routeMode === "jump"}
+              <div class="grid grid-cols-[1fr_160px] gap-3">
+                <div class="field">
+                  <label for="c-bastion" class="field-label">Jump host</label>
+                  <input
+                    id="c-bastion"
+                    type="text"
+                    placeholder="bastion.example.com"
+                    autocomplete="off"
+                    spellcheck="false"
+                    bind:value={jumpHost}
+                    class="input input-mono"
+                    class:input-invalid={jumpHostError}
+                    aria-invalid={jumpHostError ? "true" : undefined}
+                    aria-describedby={jumpHostError ? "c-bastion-error" : undefined}
+                  />
+                  {#if jumpHostError}
+                    <span id="c-bastion-error" class="field-error">{jumpHostError}</span>
+                  {/if}
+                </div>
+                <div class="field">
+                  <label for="c-bastion-user" class="field-label">Jump user</label>
+                  <input
+                    id="c-bastion-user"
+                    type="text"
+                    placeholder="Same as user"
+                    autocomplete="off"
+                    spellcheck="false"
+                    bind:value={modalBastionUser}
+                    class="input input-mono"
+                  />
+                </div>
+                <span class="field-hint col-span-2">Sessions connect to the jump host first, then to this host.</span>
+              </div>
+            {:else if routeMode === "aws_ssm"}
+              <div class="grid grid-cols-2 gap-3">
+                <div class="field">
+                  <label for="c-ssm-region" class="field-label">AWS region</label>
+                  <input
+                    id="c-ssm-region"
+                    type="text"
+                    placeholder="eu-west-1 (optional)"
+                    autocomplete="off"
+                    spellcheck="false"
+                    bind:value={ssmRegion}
+                    class="input input-mono"
+                  />
+                </div>
+                <div class="field">
+                  <label for="c-ssm-profile" class="field-label">AWS profile</label>
+                  <input
+                    id="c-ssm-profile"
+                    type="text"
+                    placeholder="default (optional)"
+                    autocomplete="off"
+                    spellcheck="false"
+                    bind:value={ssmProfile}
+                    class="input input-mono"
+                  />
+                </div>
+              </div>
+              <span class="field-hint">
+                Uses <code>aws ssm start-session</code> with the target EC2 instance ID in Host.
+                Route URI: <code data-route-uri>{serializedBastion}</code>
+              </span>
+            {:else if routeMode === "gcp_iap"}
+              <div class="grid grid-cols-2 gap-3">
+                <div class="field">
+                  <label for="c-iap-project" class="field-label">GCP project</label>
+                  <input
+                    id="c-iap-project"
+                    type="text"
+                    placeholder="my-gcp-project"
+                    autocomplete="off"
+                    spellcheck="false"
+                    bind:value={iapProject}
+                    class="input input-mono"
+                    class:input-invalid={iapProjectError}
+                    aria-invalid={iapProjectError ? "true" : undefined}
+                    aria-describedby={iapProjectError ? "c-iap-project-error" : undefined}
+                  />
+                  {#if iapProjectError}
+                    <span id="c-iap-project-error" class="field-error">{iapProjectError}</span>
+                  {/if}
+                </div>
+                <div class="field">
+                  <label for="c-iap-zone" class="field-label">GCP zone</label>
+                  <input
+                    id="c-iap-zone"
+                    type="text"
+                    placeholder="europe-west1-b"
+                    autocomplete="off"
+                    spellcheck="false"
+                    bind:value={iapZone}
+                    class="input input-mono"
+                    class:input-invalid={iapZoneError}
+                    aria-invalid={iapZoneError ? "true" : undefined}
+                    aria-describedby={iapZoneError ? "c-iap-zone-error" : undefined}
+                  />
+                  {#if iapZoneError}
+                    <span id="c-iap-zone-error" class="field-error">{iapZoneError}</span>
+                  {/if}
+                </div>
+              </div>
+              <span class="field-hint">
+                Uses <code>gcloud compute start-iap-tunnel</code>.
+                {#if serializedBastion}Route URI: <code data-route-uri>{serializedBastion}</code>{/if}
+              </span>
+            {:else if routeMode === "cloudflare"}
+              <span class="field-hint">
+                Connects via <code>cloudflared access ssh --hostname</code> using the Host field.
+                Route URI: <code data-route-uri>{serializedBastion}</code>
+              </span>
+            {:else if routeMode === "azure_bastion"}
+              <div class="grid grid-cols-2 gap-3">
+                <div class="field">
+                  <label for="c-az-rg" class="field-label">Resource group</label>
+                  <input
+                    id="c-az-rg"
+                    type="text"
+                    placeholder="rg-prod"
+                    autocomplete="off"
+                    spellcheck="false"
+                    bind:value={azureResourceGroup}
+                    class="input input-mono"
+                    class:input-invalid={azureRgError}
+                    aria-invalid={azureRgError ? "true" : undefined}
+                    aria-describedby={azureRgError ? "c-az-rg-error" : undefined}
+                  />
+                  {#if azureRgError}
+                    <span id="c-az-rg-error" class="field-error">{azureRgError}</span>
+                  {/if}
+                </div>
+                <div class="field">
+                  <label for="c-az-bastion" class="field-label">Bastion name</label>
+                  <input
+                    id="c-az-bastion"
+                    type="text"
+                    placeholder="bastion-eu"
+                    autocomplete="off"
+                    spellcheck="false"
+                    bind:value={azureBastionName}
+                    class="input input-mono"
+                    class:input-invalid={azureBastionError}
+                    aria-invalid={azureBastionError ? "true" : undefined}
+                    aria-describedby={azureBastionError ? "c-az-bastion-error" : undefined}
+                  />
+                  {#if azureBastionError}
+                    <span id="c-az-bastion-error" class="field-error">{azureBastionError}</span>
+                  {/if}
+                </div>
+              </div>
+              <span class="field-hint">
+                Uses <code>az network bastion tunnel</code> with the VM resource ID in Host.
+                {#if serializedBastion}Route URI: <code data-route-uri>{serializedBastion}</code>{/if}
+              </span>
+            {/if}
 
             <label
               for="c-krb"

@@ -28,6 +28,7 @@
   import type { Connection, Prediction } from "$lib/types";
   import { GLOBAL_SHORTCUTS, HOST_SHORTCUTS, IS_MAC, MOD, type Combo } from "$lib/shortcuts";
   import { predictionDetail, predictionReason } from "$lib/utils/prediction";
+  import { routeBadgesForConnection } from "$lib/utils/cloud-route";
   import { toSshCommand } from "$lib/utils/sshCommand";
   import { formatDateTime, formatRelative } from "$lib/utils/timezone";
   import {
@@ -527,14 +528,15 @@
 <svelte:window onkeydown={onWindowKeydown} bind:innerWidth />
 
 {#snippet kindBadges(conn: Connection)}
-  {#if conn.use_kerberos}
-    <span class="tag" title="Kerberos (GSSAPI) authentication">Kerberos</span>
-  {/if}
-  {#if conn.bastion}
-    <span class="tag" title={`Via jump host ${conn.bastion_user ? `${conn.bastion_user}@` : ""}${conn.bastion}`}>
-      Jump
+  {#each routeBadgesForConnection(conn) as badge (badge.kind)}
+    <span
+      class="badge badge-mono {badge.tone === 'accent' ? 'badge-accent' : 'badge-neutral'}"
+      data-route-badge={badge.kind}
+      title={badge.tooltip}
+    >
+      {badge.label}
     </span>
-  {/if}
+  {/each}
   {#if conn.pending_change}
     <span
       class="badge badge-warning badge-mono"

@@ -35,7 +35,18 @@ export interface PendingChange {
 }
 
 // "team" sources are bssh Teams vaults: created and synced by `bssh teams`, never added here.
-export type SourceKind = "ssh-config" | "ansible" | "tailscale" | "aws" | "gcp" | "team";
+export type SourceKind =
+  | "ssh-config"
+  | "ansible"
+  | "tailscale"
+  | "aws"
+  | "gcp"
+  | "terraform"
+  | "kubernetes"
+  | "azure"
+  | "hetzner"
+  | "digitalocean"
+  | "team";
 
 export interface Source {
   id: string;

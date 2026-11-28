@@ -141,6 +141,7 @@
       ];
   const activeTunnels = new Map();
   let tunnelSeq = 1;
+  let sources = [];
   let envs = [
     { name: "default", is_active: true },
     { name: "work", is_active: false },
@@ -528,6 +529,36 @@
       conns = conns.filter((c) => c.id !== target && c.name !== target);
       return null;
     },
+    list_sources: () => sources,
+    add_source: (a) => {
+      const source = {
+        id: "src-" + newId++,
+        name: (a && a.name) || "source",
+        kind: (a && a.kind) || "ssh-config",
+        config: (a && a.config) || {},
+        created_at: iso(0),
+        hosts: 0,
+        stale: 0,
+      };
+      sources = [...sources, source];
+      return source;
+    },
+    remove_source: (a) => {
+      const target = a && a.name;
+      sources = sources.filter((s) => s.name !== target);
+      return null;
+    },
+    sync_source: (a) => ({
+      added: 0,
+      updated: 0,
+      stale: 0,
+      unstaled: 0,
+      pruned: 0,
+      skipped_invalid: 0,
+      renamed: [],
+      duplicates: [],
+      dry_run: !!(a && (a.dryRun || a.dry_run)),
+    }),
     get_stats: () => ({
       total_connections: conns.length,
       most_used: conns[0],
