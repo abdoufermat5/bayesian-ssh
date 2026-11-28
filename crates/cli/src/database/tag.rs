@@ -97,4 +97,17 @@ impl Database {
         }
         Ok(map)
     }
+
+    /// Return all distinct normalized tags in alphabetical order.
+    pub fn list_tags(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT tag FROM connection_tags ORDER BY tag")?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row.get(0)?);
+        }
+        Ok(out)
+    }
 }

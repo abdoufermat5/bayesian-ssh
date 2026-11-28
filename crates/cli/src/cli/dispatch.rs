@@ -199,6 +199,11 @@ impl Cli {
             Commands::Org { command } => commands::org::execute(command, config).await,
             Commands::Ai { command } => commands::ai::execute(command, config).await,
             Commands::Completions { shell } => commands::completions::execute(shell, config).await,
+            Commands::Complete {
+                kind,
+                prefix,
+                describe,
+            } => commands::completions::complete(kind, prefix, describe, config).await,
             Commands::History {
                 connection,
                 limit,

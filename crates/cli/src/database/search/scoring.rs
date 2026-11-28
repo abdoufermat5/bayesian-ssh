@@ -11,27 +11,43 @@ use uuid::Uuid;
 /// Launch context used at query time for predictive ranking.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RankContext {
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub git_root: Option<String>,
+    #[serde(default)]
+    pub git_branch: Option<String>,
     pub hour: Option<u8>,
+    #[serde(default)]
+    pub weekday: Option<u8>,
     pub prev_connection_id: Option<Uuid>,
+    #[serde(default)]
+    pub network_context: Option<String>,
 }
 
 impl RankContext {
     pub fn current(db: &Database, cfg: &AppConfig) -> Self {
         let ctx = crate::services::context::capture(db, cfg);
         Self {
+            cwd: ctx.cwd,
             git_root: ctx.git_root,
+            git_branch: ctx.git_branch,
             hour: ctx.local_hour,
+            weekday: ctx.local_weekday,
             prev_connection_id: ctx.prev_connection_id,
+            network_context: ctx.network_context,
         }
     }
 
     pub fn current_without_cwd(db: &Database) -> Self {
         let ctx = crate::services::context::capture_without_cwd(db);
         Self {
+            cwd: None,
             git_root: None,
+            git_branch: None,
             hour: ctx.local_hour,
+            weekday: ctx.local_weekday,
             prev_connection_id: ctx.prev_connection_id,
+            network_context: ctx.network_context,
         }
     }
 }
@@ -50,12 +66,24 @@ pub struct ScoreBreakdown {
     pub recency: f64,
     pub success: f64,
     pub repo: Option<f64>,
+    #[serde(default)]
+    pub branch: Option<f64>,
     pub hour: Option<f64>,
+    #[serde(default)]
+    pub weekday: Option<f64>,
     pub after_prev: Option<f64>,
+    #[serde(default)]
+    pub network: Option<f64>,
     pub context_factor: f64,
     pub repo_hits: i64,
+    #[serde(default)]
+    pub branch_hits: i64,
     pub hour_hits: i64,
+    #[serde(default)]
+    pub weekday_hits: i64,
     pub after_prev_hits: i64,
+    #[serde(default)]
+    pub network_hits: i64,
     pub total_w: i64,
 }
 
@@ -73,8 +101,11 @@ impl Prediction {
         let mut best: Option<(&str, f64)> = None;
         for (name, lr_opt, hits) in [
             ("repo", b.repo, b.repo_hits),
+            ("branch", b.branch, b.branch_hits),
+            ("network", b.network, b.network_hits),
             ("after_prev", b.after_prev, b.after_prev_hits),
             ("hour", b.hour, b.hour_hits),
+            ("weekday", b.weekday, b.weekday_hits),
         ] {
             if let Some(lr) = lr_opt
                 && lr > 1.0
@@ -95,6 +126,29 @@ impl Prediction {
                             b.repo_hits, b.total_w
                         );
                     }
+                    if let Some(ref cwd) = ctx.cwd {
+                        let abbr = crate::services::context::abbreviate_home(cwd);
+                        return format!(
+                            "{}/{} of your sessions from {abbr}",
+                            b.repo_hits, b.total_w
+                        );
+                    }
+                }
+                "branch" => {
+                    if let Some(ref br) = ctx.git_branch {
+                        return format!(
+                            "{}/{} of your sessions on branch {br}",
+                            b.branch_hits, b.total_w
+                        );
+                    }
+                }
+                "network" => {
+                    if let Some(ref net) = ctx.network_context {
+                        return format!(
+                            "{}/{} of your sessions on {net}",
+                            b.network_hits, b.total_w
+                        );
+                    }
                 }
                 "after_prev" => {
                     if let Some(prev) = prev_name {
@@ -104,6 +158,11 @@ impl Prediction {
                 "hour" => {
                     if let Some(h) = ctx.hour {
                         return format!("used often around {h:02}:00");
+                    }
+                }
+                "weekday" => {
+                    if let Some(d) = ctx.weekday {
+                        return format!("used often on {}", weekday_name(d));
                     }
                 }
                 _ => {}
@@ -131,22 +190,34 @@ pub(crate) struct FeatureCounts {
     pub global: i64,
 }
 
-/// Compute the clamped product of smoothed likelihood ratios across `{repo, hour, after_prev}`.
+pub(crate) fn weekday_name(day: u8) -> &'static str {
+    match day % 7 {
+        0 => "Monday",
+        1 => "Tuesday",
+        2 => "Wednesday",
+        3 => "Thursday",
+        4 => "Friday",
+        5 => "Saturday",
+        _ => "Sunday",
+    }
+}
+
+/// Compute the clamped product of smoothed likelihood ratios across context features.
 ///
 /// Each feature `f` is used only when `Some` (current context value is known) and `global >= 3`.
-pub(crate) fn context_factor(
-    features: &[Option<FeatureCounts>],
+pub(crate) fn context_factor<const N: usize>(
+    features: &[Option<FeatureCounts>; N],
     total_w: i64,
     n: i64,
-) -> (f64, [Option<f64>; 3]) {
+) -> (f64, [Option<f64>; N]) {
     const ALPHA: f64 = 1.0;
-    let mut lrs = [None; 3];
+    let mut lrs = [None; N];
     let mut product = 1.0;
     let mut any_used = false;
     let total_w_f = total_w.max(0) as f64;
     let n_f = n.max(0) as f64;
 
-    for (idx, feat_opt) in features.iter().take(3).enumerate() {
+    for (idx, feat_opt) in features.iter().enumerate() {
         if let Some(fc) = feat_opt
             && fc.global >= 3
         {
@@ -396,9 +467,17 @@ impl Database {
             .map(|(c, _, _)| c.id.to_string())
             .collect();
         let git_root: Option<&str> = ctx.and_then(|c| c.git_root.as_deref());
+        let cwd_fallback: Option<&str> = if git_root.is_none() {
+            ctx.and_then(|c| c.cwd.as_deref())
+        } else {
+            None
+        };
+        let git_branch: Option<&str> = ctx.and_then(|c| c.git_branch.as_deref());
         let [h0, h1, h2] = neighbour_hours(ctx.and_then(|c| c.hour));
+        let weekday: i64 = ctx.and_then(|c| c.weekday).map(i64::from).unwrap_or(-1);
         let prev_id: Option<String> =
             ctx.and_then(|c| c.prev_connection_id.map(|id| id.to_string()));
+        let network_ctx: Option<&str> = ctx.and_then(|c| c.network_context.as_deref());
 
         for chunk in ids.chunks(500) {
             let placeholders = vec!["?"; chunk.len()].join(",");
@@ -407,16 +486,35 @@ impl Database {
                         COUNT(*) AS total,
                         COALESCE(SUM(CASE WHEN exit_code = 0 OR exit_code IS NULL THEN 1 ELSE 0 END), 0) AS successes,
                         COALESCE(SUM(CASE WHEN started_at >= ? THEN 1 ELSE 0 END), 0) AS total_w,
-                        COALESCE(SUM(CASE WHEN started_at >= ? AND git_root = ? THEN 1 ELSE 0 END), 0) AS repo_hits,
+                        COALESCE(SUM(CASE WHEN started_at >= ? AND (git_root = ? OR (? IS NOT NULL AND cwd = ?)) THEN 1 ELSE 0 END), 0) AS repo_hits,
+                        COALESCE(SUM(CASE WHEN started_at >= ? AND git_branch = ? THEN 1 ELSE 0 END), 0) AS branch_hits,
                         COALESCE(SUM(CASE WHEN started_at >= ? AND local_hour IN (?, ?, ?) THEN 1 ELSE 0 END), 0) AS hour_hits,
-                        COALESCE(SUM(CASE WHEN started_at >= ? AND prev_connection_id = ? THEN 1 ELSE 0 END), 0) AS after_prev_hits
+                        COALESCE(SUM(CASE WHEN started_at >= ? AND local_weekday = ? THEN 1 ELSE 0 END), 0) AS weekday_hits,
+                        COALESCE(SUM(CASE WHEN started_at >= ? AND prev_connection_id = ? THEN 1 ELSE 0 END), 0) AS after_prev_hits,
+                        COALESCE(SUM(CASE WHEN started_at >= ? AND network_context = ? THEN 1 ELSE 0 END), 0) AS network_hits
                  FROM sessions
                  WHERE connection_id IN ({placeholders})
                  GROUP BY connection_id"
             );
 
             let mut sql_params: Vec<&dyn rusqlite::ToSql> = vec![
-                &cutoff, &cutoff, &git_root, &cutoff, &h0, &h1, &h2, &cutoff, &prev_id,
+                &cutoff,
+                &cutoff,
+                &git_root,
+                &cwd_fallback,
+                &cwd_fallback,
+                &cutoff,
+                &git_branch,
+                &cutoff,
+                &h0,
+                &h1,
+                &h2,
+                &cutoff,
+                &weekday,
+                &cutoff,
+                &prev_id,
+                &cutoff,
+                &network_ctx,
             ];
             for id in chunk {
                 sql_params.push(id as &dyn rusqlite::ToSql);
@@ -446,8 +544,11 @@ impl Database {
                             successes: row.get(2).unwrap_or(0),
                             total_w: row.get(3).unwrap_or(0),
                             repo_hits: row.get(4).unwrap_or(0),
-                            hour_hits: row.get(5).unwrap_or(0),
-                            after_prev_hits: row.get(6).unwrap_or(0),
+                            branch_hits: row.get(5).unwrap_or(0),
+                            hour_hits: row.get(6).unwrap_or(0),
+                            weekday_hits: row.get(7).unwrap_or(0),
+                            after_prev_hits: row.get(8).unwrap_or(0),
+                            network_hits: row.get(9).unwrap_or(0),
                         },
                     );
                 }
@@ -456,30 +557,56 @@ impl Database {
         out
     }
 
-    /// Fetch global session totals (`N`, `N_repo`, `N_hour`, `N_prev`) over the window in one query.
+    /// Fetch global session totals over the window in one query.
     fn global_window_totals(&self, ctx: Option<&RankContext>, cutoff: &str) -> GlobalTotals {
         let Some(ctx) = ctx else {
             return GlobalTotals::default();
         };
         let git_root: Option<&str> = ctx.git_root.as_deref();
+        let cwd_fallback: Option<&str> = if git_root.is_none() {
+            ctx.cwd.as_deref()
+        } else {
+            None
+        };
+        let git_branch: Option<&str> = ctx.git_branch.as_deref();
         let [h0, h1, h2] = neighbour_hours(ctx.hour);
+        let weekday: i64 = ctx.weekday.map(i64::from).unwrap_or(-1);
         let prev_id: Option<String> = ctx.prev_connection_id.map(|id| id.to_string());
+        let network_ctx: Option<&str> = ctx.network_context.as_deref();
 
         self.conn
             .query_row(
                 "SELECT COUNT(*) AS n,
-                        COALESCE(SUM(CASE WHEN git_root = ? THEN 1 ELSE 0 END), 0) AS n_repo,
+                        COALESCE(SUM(CASE WHEN git_root = ? OR (? IS NOT NULL AND cwd = ?) THEN 1 ELSE 0 END), 0) AS n_repo,
+                        COALESCE(SUM(CASE WHEN git_branch = ? THEN 1 ELSE 0 END), 0) AS n_branch,
                         COALESCE(SUM(CASE WHEN local_hour IN (?, ?, ?) THEN 1 ELSE 0 END), 0) AS n_hour,
-                        COALESCE(SUM(CASE WHEN prev_connection_id = ? THEN 1 ELSE 0 END), 0) AS n_prev
+                        COALESCE(SUM(CASE WHEN local_weekday = ? THEN 1 ELSE 0 END), 0) AS n_weekday,
+                        COALESCE(SUM(CASE WHEN prev_connection_id = ? THEN 1 ELSE 0 END), 0) AS n_prev,
+                        COALESCE(SUM(CASE WHEN network_context = ? THEN 1 ELSE 0 END), 0) AS n_network
                  FROM sessions
                  WHERE started_at >= ? AND connection_id IS NOT NULL",
-                rusqlite::params![git_root, h0, h1, h2, prev_id, cutoff],
+                rusqlite::params![
+                    git_root,
+                    cwd_fallback,
+                    cwd_fallback,
+                    git_branch,
+                    h0,
+                    h1,
+                    h2,
+                    weekday,
+                    prev_id,
+                    network_ctx,
+                    cutoff
+                ],
                 |row| {
                     Ok(GlobalTotals {
                         n: row.get(0).unwrap_or(0),
                         n_repo: row.get(1).unwrap_or(0),
-                        n_hour: row.get(2).unwrap_or(0),
-                        n_prev: row.get(3).unwrap_or(0),
+                        n_branch: row.get(2).unwrap_or(0),
+                        n_hour: row.get(3).unwrap_or(0),
+                        n_weekday: row.get(4).unwrap_or(0),
+                        n_prev: row.get(5).unwrap_or(0),
+                        n_network: row.get(6).unwrap_or(0),
                     })
                 },
             )
@@ -517,14 +644,25 @@ impl Database {
         let features = [
             input
                 .ctx
-                .and_then(|c| c.git_root.as_ref())
+                .and_then(|c| c.git_root.as_ref().or(c.cwd.as_ref()))
                 .map(|_| FeatureCounts {
                     hits: agg.repo_hits,
                     global: input.totals.n_repo,
                 }),
+            input
+                .ctx
+                .and_then(|c| c.git_branch.as_ref())
+                .map(|_| FeatureCounts {
+                    hits: agg.branch_hits,
+                    global: input.totals.n_branch,
+                }),
             input.ctx.and_then(|c| c.hour).map(|_| FeatureCounts {
                 hits: agg.hour_hits,
                 global: input.totals.n_hour,
+            }),
+            input.ctx.and_then(|c| c.weekday).map(|_| FeatureCounts {
+                hits: agg.weekday_hits,
+                global: input.totals.n_weekday,
             }),
             input
                 .ctx
@@ -533,8 +671,15 @@ impl Database {
                     hits: agg.after_prev_hits,
                     global: input.totals.n_prev,
                 }),
+            input
+                .ctx
+                .and_then(|c| c.network_context.as_ref())
+                .map(|_| FeatureCounts {
+                    hits: agg.network_hits,
+                    global: input.totals.n_network,
+                }),
         ];
-        let (ctx_factor, [repo, hour, after_prev]) =
+        let (ctx_factor, [repo, branch, hour, weekday, after_prev, network]) =
             context_factor(&features, agg.total_w, input.totals.n);
 
         ScoreBreakdown {
@@ -543,12 +688,18 @@ impl Database {
             recency,
             success,
             repo,
+            branch,
             hour,
+            weekday,
             after_prev,
+            network,
             context_factor: ctx_factor,
             repo_hits: agg.repo_hits,
+            branch_hits: agg.branch_hits,
             hour_hits: agg.hour_hits,
+            weekday_hits: agg.weekday_hits,
             after_prev_hits: agg.after_prev_hits,
+            network_hits: agg.network_hits,
             total_w: agg.total_w,
         }
     }
@@ -683,16 +834,22 @@ struct SessionAggregate {
     successes: i64,
     total_w: i64,
     repo_hits: i64,
+    branch_hits: i64,
     hour_hits: i64,
+    weekday_hits: i64,
     after_prev_hits: i64,
+    network_hits: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct GlobalTotals {
     n: i64,
     n_repo: i64,
+    n_branch: i64,
     n_hour: i64,
+    n_weekday: i64,
     n_prev: i64,
+    n_network: i64,
 }
 
 /// Inputs to [`Database::calculate_bayesian_score`]. The lowercase name and
@@ -813,8 +970,7 @@ mod tests {
             .predict(
                 &RankContext {
                     git_root: Some("/r/a".into()),
-                    hour: None,
-                    prev_connection_id: None,
+                    ..Default::default()
                 },
                 10,
             )
@@ -826,13 +982,77 @@ mod tests {
             .predict(
                 &RankContext {
                     git_root: Some("/r/b".into()),
-                    hour: None,
-                    prev_connection_id: None,
+                    ..Default::default()
                 },
                 10,
             )
             .unwrap();
         assert_eq!(preds_b[0].connection.name, "host-b");
         assert_eq!(preds_b[1].connection.name, "host-a");
+    }
+
+    #[test]
+    fn predictive_ranking_by_git_branch_and_network() {
+        let dir = tempdir().unwrap();
+        let config = AppConfig {
+            database_path: dir.path().join("test.db"),
+            ..Default::default()
+        };
+        let db = Database::new(&config).unwrap();
+
+        let conn_prod =
+            Connection::new("api-prod".into(), "prod.example.com".into(), "root".into(), 22);
+        let conn_dev =
+            Connection::new("api-dev".into(), "dev.example.com".into(), "root".into(), 22);
+        db.add_connection(&conn_prod).unwrap();
+        db.add_connection(&conn_dev).unwrap();
+
+        for _ in 0..5 {
+            let mut s_prod = Session::new(conn_prod.clone());
+            s_prod.context = SessionContext {
+                git_branch: Some("main".into()),
+                network_context: Some("net:tailscale0".into()),
+                local_weekday: Some(0),
+                ..Default::default()
+            };
+            s_prod.mark_terminated(0);
+            db.add_session(&s_prod).unwrap();
+
+            let mut s_dev = Session::new(conn_dev.clone());
+            s_dev.context = SessionContext {
+                git_branch: Some("feat/new-ui".into()),
+                network_context: Some("net:wg0".into()),
+                local_weekday: Some(4),
+                ..Default::default()
+            };
+            s_dev.mark_terminated(0);
+            db.add_session(&s_dev).unwrap();
+        }
+
+        let preds_prod = db
+            .predict(
+                &RankContext {
+                    git_branch: Some("main".into()),
+                    network_context: Some("net:tailscale0".into()),
+                    ..Default::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(preds_prod[0].connection.name, "api-prod");
+        assert!(preds_prod[0].breakdown.branch.unwrap() > 1.0);
+        assert!(preds_prod[0].breakdown.network.unwrap() > 1.0);
+
+        let preds_dev = db
+            .predict(
+                &RankContext {
+                    git_branch: Some("feat/new-ui".into()),
+                    network_context: Some("net:wg0".into()),
+                    ..Default::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(preds_dev[0].connection.name, "api-dev");
     }
 }

@@ -523,6 +523,18 @@ pub enum Commands {
         shell: clap_complete::Shell,
     },
 
+    /// Internal: emit dynamic Bayesian-ranked completion candidates
+    #[command(name = "_complete", hide = true)]
+    Complete {
+        /// Candidate kind: hosts, tags, envs
+        kind: String,
+        /// Optional prefix typed so far
+        prefix: Option<String>,
+        /// Include tab-separated descriptions (for zsh/fish)
+        #[arg(long)]
+        describe: bool,
+    },
+
     /// Show past SSH session history (timestamps, durations, exit codes)
     #[command(
         display_order = 301,

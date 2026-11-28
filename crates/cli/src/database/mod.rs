@@ -18,11 +18,12 @@ mod session;
 mod source;
 mod tag;
 
+pub(crate) use search::weekday_name;
 pub use search::{Prediction, RankContext, ScoreBreakdown, SearchField};
 pub use session::{ActiveSession, live_pid};
 pub use source::SourceSummary;
 
-const SCHEMA_VERSION: i32 = 12;
+const SCHEMA_VERSION: i32 = 13;
 
 /// How long a statement waits on a lock held by another process (the CLI
 /// and the desktop app share the same database file) before failing with
@@ -188,6 +189,10 @@ impl Database {
         if current < 12 {
             self.migrate_v12_perf_indexes()?;
             self.set_schema_version(12)?;
+        }
+        if current < 13 {
+            self.migrate_v13_richer_context()?;
+            self.set_schema_version(13)?;
         }
         Ok(())
     }
@@ -470,6 +475,14 @@ impl Database {
                  ON sessions(started_at) WHERE recording_path IS NOT NULL;
              CREATE INDEX IF NOT EXISTS idx_sessions_conn_started
                  ON sessions(connection_id, started_at);",
+        )?;
+        Ok(())
+    }
+
+    fn migrate_v13_richer_context(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN git_branch TEXT;
+             ALTER TABLE sessions ADD COLUMN network_context TEXT;",
         )?;
         Ok(())
     }

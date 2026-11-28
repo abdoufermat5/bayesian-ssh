@@ -32,6 +32,24 @@ fn environments_dir() -> Result<PathBuf> {
     Ok(base.join("bayesian-ssh").join("environments"))
 }
 
+/// Return sorted environment names from `~/.config/bayesian-ssh/environments`.
+pub(crate) fn list_environment_names() -> Vec<String> {
+    let Ok(envs_dir) = environments_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&envs_dir) else {
+        return Vec::new();
+    };
+    let mut envs: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        .collect();
+    envs.sort();
+    envs
+}
+
 fn list_environments() -> Result<()> {
     let envs_dir = environments_dir()?;
     if !envs_dir.exists() {

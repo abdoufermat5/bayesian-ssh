@@ -30,12 +30,18 @@ pub struct SessionContext {
     pub cwd: Option<String>,
     /// Top-level directory of the git repository containing `cwd`.
     pub git_root: Option<String>,
+    /// Active git branch name when `git_root` is present.
+    #[serde(default)]
+    pub git_branch: Option<String>,
     /// Connection of the previous session started within the lookback window.
     pub prev_connection_id: Option<Uuid>,
     /// Local hour of day (0-23) at session start.
     pub local_hour: Option<u8>,
     /// Local weekday at session start, Monday = 0.
     pub local_weekday: Option<u8>,
+    /// Compact local network/VPN/realm fingerprint (no network I/O).
+    #[serde(default)]
+    pub network_context: Option<String>,
 }
 
 /// Stable, lower-case discriminator stored in the `sessions.status_kind`

@@ -28,17 +28,30 @@ pub async fn execute(target: String, config: AppConfig) -> Result<()> {
         .and_then(|id| db.connection(&id.to_string()).ok().flatten())
         .map(|c| c.name);
 
-    let repo_label = match &captured.git_root {
-        Some(root) => format!("repo {}", abbreviate_home(root)),
-        None => "repo".to_string(),
+    let repo_label = match (&captured.git_root, &captured.cwd) {
+        (Some(root), _) => format!("repo {}", abbreviate_home(root)),
+        (None, Some(cwd)) => format!("dir {}", abbreviate_home(cwd)),
+        (None, None) => "repo".to_string(),
+    };
+    let branch_label = match &captured.git_branch {
+        Some(br) => format!("branch {br}"),
+        None => "branch".to_string(),
     };
     let hour_label = match captured.hour {
         Some(h) => format!("hour {h:02}:00 ±1"),
         None => "hour".to_string(),
     };
+    let weekday_label = match captured.weekday {
+        Some(d) => format!("day {}", crate::database::weekday_name(d)),
+        None => "day".to_string(),
+    };
     let after_label = match &prev_name {
         Some(name) => format!("after {name}"),
         None => "after previous".to_string(),
+    };
+    let network_label = match &captured.network_context {
+        Some(net) => format!("network {net}"),
+        None => "network".to_string(),
     };
 
     let sessions_word = if b.total_w == 1 {
@@ -119,6 +132,58 @@ pub async fn execute(target: String, config: AppConfig) -> Result<()> {
         )
     };
 
+    let (branch_val, branch_note) = if let Some(lr) = b.branch {
+        (paint_lr(lr), format!("{} of {}", b.branch_hits, b.total_w))
+    } else if !config.prediction.enabled {
+        (
+            style.paint(Tone::Dim, "-"),
+            "prediction disabled".to_string(),
+        )
+    } else if captured.git_branch.is_none() {
+        (
+            style.paint(Tone::Dim, "-"),
+            "not on a git branch".to_string(),
+        )
+    } else {
+        (
+            style.paint(Tone::Dim, "-"),
+            format!("{} of {}", b.branch_hits, b.total_w),
+        )
+    };
+
+    let (weekday_val, weekday_note) = if let Some(lr) = b.weekday {
+        (paint_lr(lr), format!("{} of {}", b.weekday_hits, b.total_w))
+    } else if !config.prediction.enabled {
+        (
+            style.paint(Tone::Dim, "-"),
+            "prediction disabled".to_string(),
+        )
+    } else {
+        (
+            style.paint(Tone::Dim, "-"),
+            format!("{} of {}", b.weekday_hits, b.total_w),
+        )
+    };
+
+    let (network_val, network_note) = if let Some(lr) = b.network {
+        (paint_lr(lr), format!("{} of {}", b.network_hits, b.total_w))
+    } else if !config.prediction.enabled {
+        (
+            style.paint(Tone::Dim, "-"),
+            "prediction disabled".to_string(),
+        )
+    } else if captured.network_context.is_none() {
+        (
+            style.paint(Tone::Dim, "-"),
+            "no VPN/overlay interface".to_string(),
+        )
+    } else {
+        (
+            style.paint(Tone::Dim, "-"),
+            format!("{} of {}", b.network_hits, b.total_w),
+        )
+    };
+
     let dot = style.glyph(Glyph::Dot);
     let meta = format!(
         "score {:.2} {dot} rank {} of {}",
@@ -148,14 +213,29 @@ pub async fn execute(target: String, config: AppConfig) -> Result<()> {
         style.paint(Tone::Dim, &repo_note),
     ]);
     table.row(vec![
+        branch_label,
+        branch_val,
+        style.paint(Tone::Dim, &branch_note),
+    ]);
+    table.row(vec![
         hour_label,
         hour_val,
         style.paint(Tone::Dim, &hour_note),
     ]);
     table.row(vec![
+        weekday_label,
+        weekday_val,
+        style.paint(Tone::Dim, &weekday_note),
+    ]);
+    table.row(vec![
         after_label,
         after_val,
         style.paint(Tone::Dim, &after_note),
+    ]);
+    table.row(vec![
+        network_label,
+        network_val,
+        style.paint(Tone::Dim, &network_note),
     ]);
     table.row(vec![
         style.paint(Tone::Strong, "context factor"),

@@ -14,8 +14,8 @@ impl Database {
             // `connection_id` is set only when the host is saved: a direct
             // connection is recorded by its target alone.
             "INSERT INTO sessions (id, connection_id, target, started_at, ended_at, status, status_kind, pid, exit_code,
-                                   transport, recording_path, cwd, git_root, prev_connection_id, local_hour, local_weekday)
-             VALUES (?, (SELECT id FROM connections WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                   transport, recording_path, cwd, git_root, git_branch, prev_connection_id, local_hour, local_weekday, network_context)
+             VALUES (?, (SELECT id FROM connections WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 session.id.to_string(),
                 session.connection.id.to_string(),
@@ -30,9 +30,11 @@ impl Database {
                 session.recording_path.as_deref(),
                 session.context.cwd.as_deref(),
                 session.context.git_root.as_deref(),
+                session.context.git_branch.as_deref(),
                 session.context.prev_connection_id.map(|id| id.to_string()),
                 session.context.local_hour,
                 session.context.local_weekday,
+                session.context.network_context.as_deref(),
             ],
         )?;
         Ok(())
