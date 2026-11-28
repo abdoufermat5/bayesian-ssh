@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     ArrowLeftRight,
+    BarChart3,
     BookmarkPlus,
     BookOpen,
     FolderOpen,
@@ -77,6 +78,7 @@
     onSelectTheme: (theme: string) => void;
     onEditHost: (conn: Connection) => void;
     onCopyCommand: (text: string, id: string) => void;
+    onExplainRank?: (conn: Connection, query?: string) => void;
   }
 
   let {
@@ -99,6 +101,7 @@
     onSelectTheme,
     onEditHost,
     onCopyCommand,
+    onExplainRank,
   }: Props = $props();
 
   type Category = "Suggested" | "Hosts" | "Snippets" | "Actions" | "Teams" | "Navigation" | "Settings" | "Themes";
@@ -369,6 +372,23 @@
         icon: Wrench,
         action: () => run(onFixPermissions),
       },
+      ...(onExplainRank && connections.length > 0
+        ? [
+            {
+              id: "act-why-rank",
+              title: "Why this rank?",
+              subtitle: `Inspect Bayesian score for ${suggestions[0]?.connection.name ?? connections[0].name}`,
+              keywords: "why rank score bayesian explain prediction",
+              category: "Actions" as Category,
+              icon: BarChart3,
+              action: () =>
+                run(() => {
+                  const target = suggestions[0]?.connection ?? connections[0];
+                  if (target) onExplainRank(target);
+                }),
+            },
+          ]
+        : []),
     ];
 
     const navItems: Omit<CommandItem, "searchText">[] = nav.map((item) => ({
@@ -597,9 +617,24 @@
       cli: shortcut(HOST_SHORTCUTS, "host-edit")?.cli,
       run: (c) => onEditHost(c),
     },
+    {
+      id: "host-why",
+      label: "Why this rank?",
+      title: "Explain why this host is ranked here",
+      icon: BarChart3,
+      keys: [ALT, "W"],
+      cli: "bssh why <host>",
+      run: (c) => onExplainRank?.(c, query.trim() || undefined),
+    },
   ];
 
-  const visibleVerbs = $derived(HOST_VERBS.filter((v) => v.id !== "host-files" || viewEnabled("sftp", settings)));
+  const visibleVerbs = $derived(
+    HOST_VERBS.filter(
+      (v) =>
+        (v.id !== "host-files" || viewEnabled("sftp", settings)) &&
+        (v.id !== "host-why" || Boolean(onExplainRank)),
+    ),
+  );
   let hoveredVerb = $state<string | null>(null);
   const verbCli = $derived.by(() => {
     if (!highlightedHost) return null;
@@ -751,6 +786,17 @@
     ) {
       e.preventDefault();
       const verb = HOST_VERBS.find((v) => v.id === "host-edit");
+      if (verb) runVerb(verb);
+    } else if (
+      highlightedHost &&
+      e.altKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      (e.code === "KeyW" || e.key.toLowerCase() === "w")
+    ) {
+      e.preventDefault();
+      const verb = HOST_VERBS.find((v) => v.id === "host-why");
       if (verb) runVerb(verb);
     } else if (e.key === "Enter") {
       e.preventDefault();

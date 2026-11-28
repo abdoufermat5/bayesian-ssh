@@ -98,6 +98,12 @@ export const AI_ATTENTION = {
   handoff: (id: string) => `ai:handoff:${id}`,
 } as const;
 
+export const CERT_ATTENTION_PREFIX = "cert:expiry:";
+
+export const CERT_ATTENTION = {
+  expiry: (certPath: string) => `${CERT_ATTENTION_PREFIX}${certPath}`,
+} as const;
+
 let focusTeamId = $state<string | null>(null);
 let focusTeamTab: "hosts" | "members" | "audit" | null = null;
 

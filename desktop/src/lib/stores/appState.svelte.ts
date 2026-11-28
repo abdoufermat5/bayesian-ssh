@@ -57,6 +57,11 @@ import {
   startKerberosMonitoring,
   stopKerberosMonitoring,
 } from "$lib/stores/kerberos.svelte";
+import {
+  refreshCertExpiryAttention,
+  resetCertExpiryAttention,
+  startCertExpiryMonitoring,
+} from "$lib/stores/certAttention.svelte";
 
 const terminalState = getTerminalState();
 const kerberosState = getKerberosState();
@@ -247,6 +252,9 @@ export class AppStateStore {
     // Idempotent; also re-checks after a profile switch reloads the data.
     startTeamsAttentionPoller();
     void refreshTeamsAttention(true);
+    startCertExpiryMonitoring({
+      shouldWarn: () => !this.showOnboarding,
+    });
   }
 
   loadData = async () => {
@@ -614,6 +622,8 @@ export class AppStateStore {
       if (seq === this.connectionsRequestSeq) this.connections = allConnections;
     } catch (e: unknown) {
       notify(String(e), "error");
+    } finally {
+      void refreshCertExpiryAttention();
     }
   }
 
@@ -681,6 +691,7 @@ export class AppStateStore {
   switchEnv = async (envName: string) => {
     try {
       resetKerberosWarnings();
+      resetCertExpiryAttention();
       await invoke("set_active_env", { name: envName });
       await this.loadData();
       notify(`Switched to profile '${envName}'`, "success");

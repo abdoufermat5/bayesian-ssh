@@ -670,6 +670,56 @@
       });
     },
     list_ssh_keys: () => sshKeys,
+    check_env_cert_expiry: () => [],
+    explain_connection_rank: (a) => {
+      const target = findConn(a && (a.nameOrId || a.name_or_id)) || conns[0];
+      const rank = Math.max(1, conns.findIndex((c) => c.id === target.id) + 1);
+      const q = a && a.query ? String(a.query).trim() : null;
+      return {
+        connection_id: target.id,
+        connection_name: target.name,
+        host: target.host,
+        user: target.user,
+        last_used: target.last_used || null,
+        query: q || null,
+        score: 2.15,
+        rank,
+        total_connections: conns.length,
+        prediction_enabled: true,
+        capture_cwd: true,
+        reason: `4/5 of your sessions from ~/work/api`,
+        prev_connection_name: "staging-web",
+        breakdown: {
+          prior: 0.55,
+          likelihood: q ? 0.9 : 1.0,
+          recency: 0.92,
+          success: 1.0,
+          repo: 2.1,
+          branch: 1.4,
+          hour: 1.35,
+          weekday: 1.1,
+          after_prev: 1.8,
+          network: 1.25,
+          context_factor: 4.25,
+          repo_hits: 4,
+          branch_hits: 3,
+          hour_hits: 4,
+          weekday_hits: 2,
+          after_prev_hits: 3,
+          network_hits: 4,
+          total_w: 5,
+        },
+        context: {
+          cwd: "/home/me/work/api",
+          git_root: "/home/me/work/api",
+          git_branch: "main",
+          hour: 14,
+          weekday: 2,
+          prev_connection_id: "id-3",
+          network_context: "net:tailscale0",
+        },
+      };
+    },
     generate_ssh_key: (a) => {
       sshKeys.push({
         name: a && a.name,

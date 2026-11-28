@@ -111,7 +111,7 @@
     {
       label: "Secure",
       items: [
-        navItem("keys"),
+        navItem("keys", { attention: attentionCount("keys") }),
         navItem("audit"),
         navItem("teams", { attention: attentionCount("teams") }),
       ],

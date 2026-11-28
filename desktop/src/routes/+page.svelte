@@ -53,6 +53,7 @@
     getWorkspacesState,
     loadWorkspaces,
   } from "$lib/stores/workspaces.svelte";
+  import { stopCertExpiryMonitoring } from "$lib/stores/certAttention.svelte";
   import { appState } from "$lib/stores/appState.svelte";
 
   // Cached lazy loaders for secondary views and modals so they stay off the initial
@@ -87,6 +88,7 @@
     tunnelsDrawer: () => import("$lib/components/TunnelsDrawer.svelte"),
     snippetsDrawer: () => import("$lib/components/SnippetsDrawer.svelte"),
     snippetRunModal: () => import("$lib/components/modals/SnippetRunModal.svelte"),
+    whyRankPopover: () => import("$lib/components/hosts/WhyRankPopover.svelte"),
   } as const;
 
   type LazyKey = keyof typeof lazyLoaders;
@@ -175,6 +177,7 @@
   let uploadRemoteDir = $state<string | null>(null);
   let showQuitConfirmModal = $state(false);
   let showCommandPalette = $state(false);
+  let whyRankTarget = $state<{ conn: import("$lib/types").Connection; query?: string } | null>(null);
 
   $effect(() => {
     const tab = appState.activeTab;
@@ -198,6 +201,7 @@
     if (isTunnelsDrawerOpen()) ensureLoaded("tunnelsDrawer");
     if (snippetsState.drawerOpen) ensureLoaded("snippetsDrawer");
     if (activeRunSnippet) ensureLoaded("snippetRunModal");
+    if (whyRankTarget) ensureLoaded("whyRankPopover");
   });
 
   /** Switch into Console if needed and open the tunnels drawer (optionally filtered to a host). */
@@ -366,6 +370,7 @@
       stopTunnelListeners();
       stopKerberosMonitoring();
       stopTeamsAttentionPoller();
+      stopCertExpiryMonitoring();
       unlistenConnect?.();
       unlistenQuitConfirm?.();
       unlistenCloseRequested?.();
@@ -798,5 +803,15 @@
     onSelectTheme={appState.handleThemeChange}
     onEditHost={appState.openEditModal}
     onCopyCommand={appState.copyToClipboard}
+    onExplainRank={(conn: import("$lib/types").Connection, query?: string) => (whyRankTarget = { conn, query })}
+  />
+{/if}
+
+{#if whyRankTarget && loaded.whyRankPopover}
+  {@const WhyRankPopover = loaded.whyRankPopover}
+  <WhyRankPopover
+    connection={whyRankTarget.conn}
+    query={whyRankTarget.query ?? null}
+    onClose={() => (whyRankTarget = null)}
   />
 {/if}

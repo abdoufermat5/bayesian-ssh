@@ -1,16 +1,158 @@
-use super::{AllowedPaths, CommandError};
+use super::{AllowedPaths, CommandError, open_db_and_config};
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::database::Database;
 use bayesian_ssh::models::Connection;
 use bayesian_ssh::services::security;
+use bayesian_ssh::services::user_cert::{UserCertStatus, companion_cert_path, inspect_user_cert};
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tauri::State;
 use uuid::Uuid;
+
+/// Threshold (in seconds) below which a valid OpenSSH user certificate is
+/// flagged as expiring soon in Desktop inspection and attention notices.
+pub const CERT_EXPIRING_SOON_SECS: i64 = 1800;
+
+/// Serialized status of an OpenSSH user certificate (`<key>-cert.pub`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UserCertStatusDto {
+    pub cert_path: String,
+    pub key_id: String,
+    pub principals: Vec<String>,
+    pub valid_after: u64,
+    pub valid_before: u64,
+    pub valid: bool,
+    pub expired: bool,
+    pub expiring_soon: bool,
+    /// Positive when valid; negative when expired.
+    pub seconds_remaining: i64,
+    pub summary: String,
+}
+
+impl UserCertStatusDto {
+    pub fn from_status(status: &UserCertStatus) -> Self {
+        let expiring_soon = status.valid && status.seconds_remaining <= CERT_EXPIRING_SOON_SECS;
+        Self {
+            cert_path: status.cert_path.display().to_string(),
+            key_id: status.key_id.clone(),
+            principals: status.principals.clone(),
+            valid_after: status.valid_after,
+            valid_before: status.valid_before,
+            valid: status.valid,
+            expired: status.expired,
+            expiring_soon,
+            seconds_remaining: status.seconds_remaining,
+            summary: status.format_summary(),
+        }
+    }
+}
+
+/// SSH key entry returned by `list_ssh_keys`, enriched with companion user
+/// certificate status (read strictly from public `-cert.pub` files).
+#[derive(Serialize, Clone, Debug)]
+pub struct SshKeyEntryDto {
+    #[serde(flatten)]
+    pub key: security::SshKeyInfo,
+    pub cert_status: Option<UserCertStatusDto>,
+}
+
+/// Active-environment certificate expiry notice returned by
+/// `check_env_cert_expiry`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct EnvCertExpiryNotice {
+    pub key_path: String,
+    pub cert_path: String,
+    pub key_id: String,
+    pub principals: Vec<String>,
+    pub expired: bool,
+    pub expiring_soon: bool,
+    pub seconds_remaining: i64,
+    pub valid_before: u64,
+    pub summary: String,
+    pub connection_names: Vec<String>,
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn enrich_ssh_key(key: security::SshKeyInfo) -> SshKeyEntryDto {
+    let cert_status =
+        inspect_user_cert(Path::new(&key.public_key_path)).map(|s| UserCertStatusDto::from_status(&s));
+    SshKeyEntryDto { key, cert_status }
+}
+
+fn collect_env_cert_expiry_notices<F>(
+    connections: &[Connection],
+    mut inspect: F,
+) -> Vec<EnvCertExpiryNotice>
+where
+    F: FnMut(&Path) -> Option<UserCertStatus>,
+{
+    // Deduplicate by resolved companion `-cert.pub` path so `~/...` and an
+    // absolute path to the same key produce a single notice listing every
+    // affected host in the active environment.
+    let mut by_cert: BTreeMap<PathBuf, (String, PathBuf, Vec<String>)> = BTreeMap::new();
+    for conn in connections {
+        let Some(raw_key) = conn.key_path.as_deref().map(str::trim) else {
+            continue;
+        };
+        if raw_key.is_empty() {
+            continue;
+        }
+        let resolved_key = expand_tilde(raw_key);
+        let cert_key = companion_cert_path(&resolved_key);
+        let entry = by_cert
+            .entry(cert_key)
+            .or_insert_with(|| (raw_key.to_string(), resolved_key, Vec::new()));
+        if !entry.2.contains(&conn.name) {
+            entry.2.push(conn.name.clone());
+        }
+    }
+
+    let mut notices = Vec::new();
+    for (_, (display_key_path, resolved_key, mut connection_names)) in by_cert {
+        let Some(status) = inspect(&resolved_key) else {
+            continue;
+        };
+        let dto = UserCertStatusDto::from_status(&status);
+        if !dto.expired && !dto.expiring_soon {
+            continue;
+        }
+        connection_names.sort();
+        notices.push(EnvCertExpiryNotice {
+            key_path: display_key_path,
+            cert_path: dto.cert_path,
+            key_id: dto.key_id,
+            principals: dto.principals,
+            expired: dto.expired,
+            expiring_soon: dto.expiring_soon,
+            seconds_remaining: dto.seconds_remaining,
+            valid_before: dto.valid_before,
+            summary: dto.summary,
+            connection_names,
+        });
+    }
+
+    // Expired certs first, then shortest remaining TTL, then deterministic path order.
+    notices.sort_by(|a, b| {
+        b.expired
+            .cmp(&a.expired)
+            .then_with(|| a.seconds_remaining.cmp(&b.seconds_remaining))
+            .then_with(|| a.cert_path.cmp(&b.cert_path))
+    });
+    notices
+}
 
 const RESERVED_SSH_FILENAMES: &[&str] = &[
     "config",
@@ -121,17 +263,34 @@ pub fn get_app_version() -> String {
 #[tauri::command]
 pub async fn list_ssh_keys(
     allowed: State<'_, AllowedPaths>,
-) -> Result<Vec<security::SshKeyInfo>, CommandError> {
-    let keys = tokio::task::spawn_blocking(security::scan_ssh_keys)
-        .await
-        .map_err(|e| CommandError::from(format!("Background task failed: {e}")))??;
-    for key in &keys {
-        let pub_path = Path::new(&key.public_key_path);
+) -> Result<Vec<SshKeyEntryDto>, CommandError> {
+    let entries = tokio::task::spawn_blocking(|| {
+        let keys = security::scan_ssh_keys()?;
+        Ok::<_, String>(keys.into_iter().map(enrich_ssh_key).collect::<Vec<_>>())
+    })
+    .await
+    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))??;
+    for entry in &entries {
+        let pub_path = Path::new(&entry.key.public_key_path);
         if pub_path.exists() {
             allowed.allow_read_file(pub_path);
         }
     }
-    Ok(keys)
+    Ok(entries)
+}
+
+#[tauri::command]
+pub async fn check_env_cert_expiry() -> Result<Vec<EnvCertExpiryNotice>, CommandError> {
+    tokio::task::spawn_blocking(|| {
+        let (db, _config) = open_db_and_config()?;
+        let connections = db.list_connections(None, false)?;
+        Ok(collect_env_cert_expiry_notices(
+            &connections,
+            inspect_user_cert,
+        ))
+    })
+    .await
+    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))?
 }
 
 // ssh-keygen can block (RSA generation, touch prompts for *-sk keys): keep it
@@ -566,5 +725,172 @@ mod tests {
         assert!(validate_ssh_public_key("not-a-key AAAAC3==").is_err());
         assert!(validate_ssh_public_key("ssh-ed25519").is_err());
         assert!(validate_ssh_public_key("ssh-ed25519 bad$chars").is_err());
+    }
+
+    fn make_cert_status(
+        cert_path: &str,
+        key_id: &str,
+        principals: &[&str],
+        valid: bool,
+        expired: bool,
+        seconds_remaining: i64,
+    ) -> UserCertStatus {
+        UserCertStatus {
+            cert_path: PathBuf::from(cert_path),
+            key_id: key_id.to_string(),
+            principals: principals.iter().map(|s| (*s).to_string()).collect(),
+            valid_after: 1_000,
+            valid_before: 5_000,
+            valid,
+            expired,
+            seconds_remaining,
+        }
+    }
+
+    #[test]
+    fn user_cert_status_dto_maps_valid_expiring_soon_and_expired_boundaries() {
+        // Strictly above 1800s -> valid, not expiring soon.
+        let fresh = make_cert_status(
+            "/home/me/.ssh/id_ed25519-cert.pub",
+            "alice@corp",
+            &["deploy", "ops"],
+            true,
+            false,
+            CERT_EXPIRING_SOON_SECS + 1,
+        );
+        let fresh_dto = UserCertStatusDto::from_status(&fresh);
+        assert!(fresh_dto.valid);
+        assert!(!fresh_dto.expired);
+        assert!(!fresh_dto.expiring_soon);
+        assert_eq!(fresh_dto.key_id, "alice@corp");
+        assert_eq!(fresh_dto.principals, vec!["deploy", "ops"]);
+        assert!(fresh_dto.summary.contains("cert valid"));
+
+        // Exact boundary 1800s -> valid AND expiring_soon.
+        let boundary = make_cert_status(
+            "/home/me/.ssh/id_ed25519-cert.pub",
+            "alice@corp",
+            &["deploy"],
+            true,
+            false,
+            CERT_EXPIRING_SOON_SECS,
+        );
+        let boundary_dto = UserCertStatusDto::from_status(&boundary);
+        assert!(boundary_dto.valid);
+        assert!(!boundary_dto.expired);
+        assert!(boundary_dto.expiring_soon);
+
+        // Expired -> expired=true, valid=false, expiring_soon=false.
+        let expired = make_cert_status(
+            "/home/me/.ssh/id_old-cert.pub",
+            "bob@corp",
+            &["admin"],
+            false,
+            true,
+            -420,
+        );
+        let expired_dto = UserCertStatusDto::from_status(&expired);
+        assert!(!expired_dto.valid);
+        assert!(expired_dto.expired);
+        assert!(!expired_dto.expiring_soon);
+        assert_eq!(expired_dto.seconds_remaining, -420);
+        assert!(expired_dto.summary.contains("cert EXPIRED"));
+
+        // Not yet valid -> valid=false, expired=false, expiring_soon=false.
+        let future = make_cert_status(
+            "/home/me/.ssh/id_future-cert.pub",
+            "future@corp",
+            &[],
+            false,
+            false,
+            3_600,
+        );
+        let future_dto = UserCertStatusDto::from_status(&future);
+        assert!(!future_dto.valid);
+        assert!(!future_dto.expired);
+        assert!(!future_dto.expiring_soon);
+        assert!(future_dto.summary.contains("not yet valid"));
+    }
+
+    #[test]
+    fn corrupt_companion_cert_degrades_cleanly_to_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let pub_path = dir.path().join("id_ed25519.pub");
+        let cert_path = dir.path().join("id_ed25519-cert.pub");
+        fs::write(&pub_path, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@host\n").unwrap();
+        fs::write(&cert_path, "not-a-valid-openssh-certificate!!!\n").unwrap();
+
+        let key = security::SshKeyInfo {
+            name: "id_ed25519".into(),
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:mock".into(),
+            comment: "test@host".into(),
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey test@host".into(),
+            public_key_path: pub_path.display().to_string(),
+            private_key_path: None,
+            private_key_permission: "PUBLIC_ONLY".into(),
+            is_secure: true,
+        };
+        let enriched = enrich_ssh_key(key);
+        assert!(enriched.cert_status.is_none());
+    }
+
+    #[test]
+    fn collect_env_cert_expiry_notices_filters_deduplicates_and_orders() {
+        let mut prod_a = Connection::new("prod-a".into(), "10.0.0.1".into(), "deploy".into(), 22);
+        prod_a.key_path = Some("/keys/id_expiring".into());
+        let mut prod_b = Connection::new("prod-b".into(), "10.0.0.2".into(), "deploy".into(), 22);
+        prod_b.key_path = Some("/keys/id_expiring".into());
+        let mut legacy = Connection::new("legacy".into(), "10.0.0.3".into(), "root".into(), 22);
+        legacy.key_path = Some("/keys/id_expired".into());
+        let mut healthy = Connection::new("healthy".into(), "10.0.0.4".into(), "ops".into(), 22);
+        healthy.key_path = Some("/keys/id_fresh".into());
+        let mut corrupt = Connection::new("corrupt".into(), "10.0.0.5".into(), "ops".into(), 22);
+        corrupt.key_path = Some("/keys/id_corrupt".into());
+        let no_key = Connection::new("no-key".into(), "10.0.0.6".into(), "ops".into(), 22);
+
+        let notices = collect_env_cert_expiry_notices(
+            &[prod_b, prod_a, legacy, healthy, corrupt, no_key],
+            |path| match path.to_string_lossy().as_ref() {
+                "/keys/id_expiring" => Some(make_cert_status(
+                    "/keys/id_expiring-cert.pub",
+                    "deploy@corp",
+                    &["deploy"],
+                    true,
+                    false,
+                    900,
+                )),
+                "/keys/id_expired" => Some(make_cert_status(
+                    "/keys/id_expired-cert.pub",
+                    "root@corp",
+                    &["root"],
+                    false,
+                    true,
+                    -120,
+                )),
+                "/keys/id_fresh" => Some(make_cert_status(
+                    "/keys/id_fresh-cert.pub",
+                    "ops@corp",
+                    &["ops"],
+                    true,
+                    false,
+                    7_200,
+                )),
+                _ => None,
+            },
+        );
+
+        assert_eq!(notices.len(), 2);
+        // Expired comes first.
+        assert_eq!(notices[0].key_id, "root@corp");
+        assert!(notices[0].expired);
+        assert!(!notices[0].expiring_soon);
+        assert_eq!(notices[0].connection_names, vec!["legacy"]);
+
+        // Expiring soon comes second, deduplicated with sorted connection names.
+        assert_eq!(notices[1].key_id, "deploy@corp");
+        assert!(!notices[1].expired);
+        assert!(notices[1].expiring_soon);
+        assert_eq!(notices[1].connection_names, vec!["prod-a", "prod-b"]);
     }
 }

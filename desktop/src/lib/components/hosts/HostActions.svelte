@@ -16,6 +16,7 @@
 <script lang="ts">
   import {
     ArrowLeftRight,
+    BarChart3,
     Copy,
     CopyPlus,
     FolderOpen,
@@ -43,6 +44,7 @@
     onEdit: () => void;
     onDuplicate: () => void;
     onShare: () => void;
+    onWhyRank?: (anchor: HTMLElement | undefined) => void;
     onDelete: () => void;
   }
 
@@ -59,6 +61,7 @@
     onEdit,
     onDuplicate,
     onShare,
+    onWhyRank,
     onDelete,
   }: Props = $props();
 
@@ -74,6 +77,9 @@
     ...(onTunnels ? [{ id: "tunnels", label: "Tunnels…", icon: ArrowLeftRight, run: onTunnels }] : []),
     { id: "edit", label: hostLabel("host-edit"), keys: hostKeys("host-edit"), icon: Pencil, run: onEdit },
     { id: "duplicate", label: "Duplicate", icon: CopyPlus, run: onDuplicate },
+    ...(onWhyRank
+      ? [{ id: "why-rank", label: "Why this rank?", icon: BarChart3, run: () => onWhyRank(moreButton) }]
+      : []),
     { id: "share", label: shareLabel, keys: hostKeys("host-share"), icon: Share2, run: onShare },
     { id: "delete", label: hostLabel("host-delete"), keys: hostKeys("host-delete"), icon: Trash2, danger: true, run: onDelete },
   ]);

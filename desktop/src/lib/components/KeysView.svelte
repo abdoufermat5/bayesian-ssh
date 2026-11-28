@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { Check, Copy, KeyRound, Plus, RefreshCw, Send, ShieldAlert, Wrench, X } from "lucide-svelte";
-  import type { Connection, SshKeyInfo } from "$lib/types";
+  import { Check, Copy, KeyRound, Plus, RefreshCw, Send, ShieldAlert, ShieldCheck, ShieldX, Wrench, X } from "lucide-svelte";
+  import type { Connection, SshKeyInfo, UserCertStatus } from "$lib/types";
   import CustomSelect from "$lib/components/ui/CustomSelect.svelte";
   import ModalShell from "$lib/components/ui/ModalShell.svelte";
   import { notify } from "$lib/stores/notifications.svelte";
+  import { formatCertTtl, refreshCertExpiryAttention } from "$lib/stores/certAttention.svelte";
   import { copyTextWithFallback } from "$lib/utils/clipboard";
 
   interface Props {
@@ -48,10 +49,46 @@
     connections.map((c) => ({ value: `${c.user}@${c.host}`, label: `${c.name} (${c.user}@${c.host})` })),
   );
 
+  const hasAnyCert = $derived(keys.some((k) => Boolean(k.cert_status)));
+
+  function certBadge(cert: UserCertStatus): {
+    label: string;
+    tone: "badge-success" | "badge-warning" | "badge-error";
+    kind: "valid" | "expiring" | "expired" | "pending";
+  } {
+    if (cert.expired) {
+      return {
+        label: "Expired",
+        tone: "badge-error",
+        kind: "expired",
+      };
+    }
+    if (cert.expiring_soon) {
+      return {
+        label: `Expiring soon · ${formatCertTtl(cert.seconds_remaining)}`,
+        tone: "badge-warning",
+        kind: "expiring",
+      };
+    }
+    if (cert.valid) {
+      return {
+        label: `Valid · ${formatCertTtl(cert.seconds_remaining)}`,
+        tone: "badge-success",
+        kind: "valid",
+      };
+    }
+    return {
+      label: "Not yet valid",
+      tone: "badge-warning",
+      kind: "pending",
+    };
+  }
+
   async function loadKeys() {
     loading = true;
     try {
       keys = await invoke<SshKeyInfo[]>("list_ssh_keys");
+      void refreshCertExpiryAttention();
     } catch (err) {
       notify(`Failed to load SSH keys: ${err}`, "error");
     } finally {
@@ -249,16 +286,20 @@
         <table class="data-table table-fixed">
           <thead>
             <tr>
-              <th class="w-[32%]">Key</th>
-              <th class="w-[108px]">Type</th>
+              <th class={hasAnyCert ? "w-[26%]" : "w-[32%]"}>Key</th>
+              <th class="w-[100px]">Type</th>
+              {#if hasAnyCert}
+                <th class="w-[24%]">Certificate</th>
+              {/if}
               <th>Fingerprint</th>
               <th class="w-[108px]">Permissions</th>
-              <th class="w-[144px]"><span class="sr-only">Actions</span></th>
+              <th class="w-[136px]"><span class="sr-only">Actions</span></th>
             </tr>
           </thead>
           <tbody>
             {#each keys as key (key.public_key_path)}
               {@const path = key.private_key_path ?? key.public_key_path}
+              {@const cert = key.cert_status ?? null}
               <tr style="min-height: var(--row-height, 40px)">
                 <td class="h-auto py-2">
                   <div class="flex min-w-0 flex-col gap-0.5">
@@ -283,6 +324,46 @@
                 <td class="h-auto py-2">
                   <span class="badge badge-neutral badge-mono">{key.key_type}</span>
                 </td>
+                {#if hasAnyCert}
+                  <td class="h-auto py-2">
+                    {#if cert}
+                      {@const badge = certBadge(cert)}
+                      <div class="flex min-w-0 flex-col gap-1" data-cert-cell={key.name}>
+                        <div class="flex min-w-0 items-center gap-1.5">
+                          <span
+                            class="badge {badge.tone}"
+                            title={`${cert.summary}\n${shortPath(cert.cert_path)}`}
+                          >
+                            {#if badge.kind === "valid"}
+                              <ShieldCheck size={11} aria-hidden="true" />
+                            {:else if badge.kind === "expired"}
+                              <ShieldX size={11} aria-hidden="true" />
+                            {:else}
+                              <ShieldAlert size={11} aria-hidden="true" />
+                            {/if}
+                            {badge.label}
+                          </span>
+                        </div>
+                        {#if cert.key_id}
+                          <span class="truncate font-mono text-2xs text-secondary" title="Key ID: {cert.key_id}">
+                            {cert.key_id}
+                          </span>
+                        {/if}
+                        <div class="flex min-w-0 flex-wrap items-center gap-1">
+                          {#if cert.principals.length > 0}
+                            {#each cert.principals as principal (principal)}
+                              <span class="tag" title="Principal: {principal}">{principal}</span>
+                            {/each}
+                          {:else}
+                            <span class="text-2xs text-muted">principals: any</span>
+                          {/if}
+                        </div>
+                      </div>
+                    {:else}
+                      <span class="text-xs text-muted" aria-label="No certificate">—</span>
+                    {/if}
+                  </td>
+                {/if}
                 <td class="h-auto py-2">
                   <div class="flex min-w-0 items-center gap-1">
                     <span class="truncate font-mono text-xs text-secondary select-text" title={key.fingerprint}>

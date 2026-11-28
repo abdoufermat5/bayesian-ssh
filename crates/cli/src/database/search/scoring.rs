@@ -343,7 +343,23 @@ impl Database {
         connection: &Connection,
         ctx: &RankContext,
     ) -> Result<(Prediction, usize, usize)> {
-        let all = self.predict(ctx, usize::MAX)?;
+        self.explain_connection_with_query(connection, ctx, None)
+    }
+
+    /// Explain the score and rank of `connection` in `ctx` across all active connections,
+    /// optionally applying a search `query` to the match likelihood factor.
+    pub fn explain_connection_with_query(
+        &self,
+        connection: &Connection,
+        ctx: &RankContext,
+        query: Option<&str>,
+    ) -> Result<(Prediction, usize, usize)> {
+        let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
+        let all = if let Some(q) = trimmed_query {
+            self.predict_with_query(ctx, q, usize::MAX)?
+        } else {
+            self.predict(ctx, usize::MAX)?
+        };
         if let Some(idx) = all.iter().position(|p| p.connection.id == connection.id) {
             let total = all.len();
             return Ok((all[idx].clone(), idx + 1, total));
@@ -355,10 +371,10 @@ impl Database {
         let cutoff = self.window_cutoff_rfc3339();
         let aggregates = self.session_aggregates(&indexed, Some(ctx), &cutoff);
         let totals = self.global_window_totals(Some(ctx), &cutoff);
-        let empty_query = PreparedQuery::new("");
+        let prepared_query = PreparedQuery::new(trimmed_query.unwrap_or(""));
         let breakdown = self.calculate_bayesian_score(&ScoreInput {
             connection,
-            query: &empty_query,
+            query: &prepared_query,
             name_lower: &name_lower,
             host_lower: &host_lower,
             aggregate: aggregates.get(&connection.id).copied(),
@@ -378,6 +394,96 @@ impl Database {
             rank,
             total,
         ))
+    }
+
+    fn predict_with_query(
+        &self,
+        ctx: &RankContext,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Prediction>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let connections: Vec<Connection> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path,
+                        created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+                 FROM connections
+                 WHERE stale_since IS NULL
+                 ORDER BY last_used DESC NULLS LAST, name ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(self.row_to_connection(row)?);
+            }
+            out
+        };
+        if connections.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let indexed: Vec<(Connection, String, String)> = connections
+            .into_iter()
+            .map(|c| {
+                let name_lower = c.name.to_lowercase();
+                let host_lower = c.host.to_lowercase();
+                (c, name_lower, host_lower)
+            })
+            .collect();
+
+        let now = Utc::now();
+        let prepared = PreparedQuery::new(query);
+        let cutoff = self.window_cutoff_rfc3339();
+        let aggregates = self.session_aggregates(&indexed, Some(ctx), &cutoff);
+        let totals = self.global_window_totals(Some(ctx), &cutoff);
+
+        let mut predictions: Vec<Prediction> = indexed
+            .into_iter()
+            .map(|(conn, name_lower, host_lower)| {
+                let breakdown = self.calculate_bayesian_score(&ScoreInput {
+                    connection: &conn,
+                    query: &prepared,
+                    name_lower: &name_lower,
+                    host_lower: &host_lower,
+                    aggregate: aggregates.get(&conn.id).copied(),
+                    ctx: Some(ctx),
+                    totals,
+                    now,
+                });
+                let score = breakdown.score();
+                Prediction {
+                    connection: conn,
+                    score,
+                    breakdown,
+                }
+            })
+            .collect();
+
+        predictions.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.connection.name.cmp(&b.connection.name))
+        });
+        predictions.truncate(limit);
+
+        let ids: Vec<String> = predictions
+            .iter()
+            .map(|p| p.connection.id.to_string())
+            .collect();
+        let tag_map = self.tags_for_connections(&ids)?;
+        let alias_map = self.aliases_for_connections(&ids)?;
+        for (pred, id) in predictions.iter_mut().zip(&ids) {
+            if let Some(tags) = tag_map.get(id) {
+                pred.connection.tags = tags.clone();
+            }
+            if let Some(aliases) = alias_map.get(id) {
+                pred.connection.aliases = aliases.clone();
+            }
+        }
+        Ok(predictions)
     }
 
     pub(super) fn deduplicate_and_rank(

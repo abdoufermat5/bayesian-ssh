@@ -180,6 +180,33 @@ export type AppTab =
   | "settings";
 export type NotificationType = "success" | "error" | "info";
 
+export interface UserCertStatus {
+  cert_path: string;
+  key_id: string;
+  principals: string[];
+  valid_after: number;
+  valid_before: number;
+  valid: boolean;
+  expired: boolean;
+  expiring_soon: boolean;
+  /** Positive when valid; negative when expired. */
+  seconds_remaining: number;
+  summary: string;
+}
+
+export interface EnvCertExpiryNotice {
+  key_path: string;
+  cert_path: string;
+  key_id: string;
+  principals: string[];
+  expired: boolean;
+  expiring_soon: boolean;
+  seconds_remaining: number;
+  valid_before: number;
+  summary: string;
+  connection_names: string[];
+}
+
 export interface SshKeyInfo {
   name: string;
   key_type: string;
@@ -190,6 +217,7 @@ export interface SshKeyInfo {
   private_key_path?: string;
   private_key_permission: string;
   is_secure: boolean;
+  cert_status?: UserCertStatus | null;
 }
 
 export interface AuditFinding {
@@ -259,18 +287,34 @@ export interface UploadFinishedPayload {
   error?: string | null;
 }
 
+export interface RankContext {
+  cwd?: string | null;
+  git_root?: string | null;
+  git_branch?: string | null;
+  hour?: number | null;
+  weekday?: number | null;
+  prev_connection_id?: string | null;
+  network_context?: string | null;
+}
+
 export interface ScoreBreakdown {
   prior: number;
   likelihood: number;
   recency: number;
   success: number;
   repo?: number | null;
+  branch?: number | null;
   hour?: number | null;
+  weekday?: number | null;
   after_prev?: number | null;
+  network?: number | null;
   context_factor: number;
   repo_hits: number;
+  branch_hits?: number;
   hour_hits: number;
+  weekday_hits?: number;
   after_prev_hits: number;
+  network_hits?: number;
   total_w: number;
 }
 
@@ -278,6 +322,24 @@ export interface Prediction {
   connection: Connection;
   score: number;
   breakdown: ScoreBreakdown;
+}
+
+export interface ConnectionRankExplanation {
+  connection_id: string;
+  connection_name: string;
+  host: string;
+  user: string;
+  last_used?: string | null;
+  query?: string | null;
+  score: number;
+  rank: number;
+  total_connections: number;
+  prediction_enabled: boolean;
+  capture_cwd: boolean;
+  reason: string;
+  prev_connection_name?: string | null;
+  breakdown: ScoreBreakdown;
+  context: RankContext;
 }
 
 // ── bssh Teams (crates/gui/src/commands/teams.rs) ──────────────────────────

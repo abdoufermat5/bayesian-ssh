@@ -9,6 +9,7 @@
   import { tick } from "svelte";
   import {
     ArrowLeftRight,
+    BarChart3,
     BookOpen,
     Copy,
     CopyPlus,
@@ -51,6 +52,7 @@
   import SourceFilter from "$lib/components/hosts/SourceFilter.svelte";
   import TagList from "$lib/components/hosts/TagList.svelte";
   import HostActions, { hostKeys, hostLabel } from "$lib/components/hosts/HostActions.svelte";
+  import WhyRankPopover from "$lib/components/hosts/WhyRankPopover.svelte";
   import FloatingMenu from "$lib/components/terminal/FloatingMenu.svelte";
   import ShareToTeamModal from "$lib/components/modals/ShareToTeamModal.svelte";
 
@@ -120,6 +122,7 @@
   let sortBy = $state<SortKey>("bayesian");
   let suggestions = $state.raw<Prediction[]>([]);
   let shareTarget = $state.raw<Connection | null>(null);
+  let whyTarget = $state<{ conn: Connection; anchor?: HTMLElement | null } | null>(null);
   let contextMenu = $state<{ conn: Connection; x: number; y: number } | null>(null);
   let innerWidth = $state(typeof window === "undefined" ? 1280 : window.innerWidth);
   // Re-render relative timestamps once a minute, not per frame.
@@ -568,6 +571,7 @@
     onTunnels={onOpenTunnels ? () => onOpenTunnels(conn.id) : undefined}
     onEdit={() => onEdit(conn)}
     onDuplicate={() => onDuplicate(conn)}
+    onWhyRank={(anchor) => (whyTarget = { conn, anchor })}
     onShare={() => (shareTarget = conn)}
     onDelete={() => onDelete(conn)}
   />
@@ -942,6 +946,15 @@
       type="button"
       role="menuitem"
       class="menu-item"
+      onclick={() => runContextAction(() => (whyTarget = { conn, anchor: null }))}
+    >
+      <BarChart3 size={14} aria-hidden="true" />
+      <span class="min-w-0 flex-1 truncate">Why this rank?</span>
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="menu-item"
       onclick={() => runContextAction(() => (shareTarget = conn))}
     >
       <Share2 size={14} aria-hidden="true" />
@@ -968,6 +981,15 @@
     onClose={() => (shareTarget = null)}
     onShared={() => void appState.reloadConnectionsAfterMutation()}
     onOpenTeams={() => appState.handleTabChange("teams")}
+  />
+{/if}
+
+{#if whyTarget}
+  <WhyRankPopover
+    connection={whyTarget.conn}
+    anchor={whyTarget.anchor ?? null}
+    query={searchQuery.trim() || null}
+    onClose={() => (whyTarget = null)}
   />
 {/if}
 

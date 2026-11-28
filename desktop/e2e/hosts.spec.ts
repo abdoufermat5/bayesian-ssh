@@ -193,6 +193,7 @@ test.describe("hosts row actions", () => {
       /Copy ssh command/,
       /Edit/,
       /Duplicate/,
+      /Why this rank\?/,
       /Share with a team…/,
       /Delete…/,
     ]);

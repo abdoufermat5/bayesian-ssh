@@ -56,6 +56,90 @@ pub async fn predict_connections(
     .map_err(|e| CommandError::from(format!("Background task failed: {e}")))?
 }
 
+/// Structured Bayesian ranking explanation matching `bssh why`.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct ConnectionRankExplanationDto {
+    pub connection_id: String,
+    pub connection_name: String,
+    pub host: String,
+    pub user: String,
+    pub last_used: Option<String>,
+    pub query: Option<String>,
+    pub score: f64,
+    pub rank: usize,
+    pub total_connections: usize,
+    pub prediction_enabled: bool,
+    pub capture_cwd: bool,
+    pub reason: String,
+    pub prev_connection_name: Option<String>,
+    pub breakdown: bayesian_ssh::database::ScoreBreakdown,
+    pub context: bayesian_ssh::database::RankContext,
+}
+
+fn build_rank_explanation(
+    db: &bayesian_ssh::database::Database,
+    config: &bayesian_ssh::config::AppConfig,
+    name_or_id: &str,
+    query: Option<&str>,
+    captured: bayesian_ssh::database::RankContext,
+) -> Result<ConnectionRankExplanationDto, CommandError> {
+    let connection = db
+        .connection_or_alias(name_or_id)
+        .map_err(friendly_db_error)?
+        .ok_or_else(|| CommandError::from(format!("Connection '{name_or_id}' not found")))?;
+
+    let disabled_ctx = bayesian_ssh::database::RankContext::default();
+    let rank_ctx = if config.prediction.enabled {
+        &captured
+    } else {
+        &disabled_ctx
+    };
+
+    let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
+    let (pred, rank, total_connections) = db
+        .explain_connection_with_query(&connection, rank_ctx, trimmed_query)
+        .map_err(friendly_db_error)?;
+
+    let prev_connection_name = captured
+        .prev_connection_id
+        .and_then(|id| db.connection(&id.to_string()).ok().flatten())
+        .map(|c| c.name);
+
+    let reason = pred.format_reason(rank_ctx, prev_connection_name.as_deref());
+
+    Ok(ConnectionRankExplanationDto {
+        connection_id: connection.id.to_string(),
+        connection_name: connection.name,
+        host: connection.host,
+        user: connection.user,
+        last_used: connection.last_used.map(|dt| dt.to_rfc3339()),
+        query: trimmed_query.map(str::to_string),
+        score: pred.score,
+        rank,
+        total_connections,
+        prediction_enabled: config.prediction.enabled,
+        capture_cwd: config.prediction.capture_cwd,
+        reason,
+        prev_connection_name,
+        breakdown: pred.breakdown,
+        context: captured,
+    })
+}
+
+#[tauri::command]
+pub async fn explain_connection_rank(
+    name_or_id: String,
+    query: Option<String>,
+) -> Result<ConnectionRankExplanationDto, CommandError> {
+    tokio::task::spawn_blocking(move || {
+        let (db, config) = open_db_and_config()?;
+        let captured = bayesian_ssh::database::RankContext::current_without_cwd(&db);
+        build_rank_explanation(&db, &config, &name_or_id, query.as_deref(), captured)
+    })
+    .await
+    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))?
+}
+
 #[tauri::command]
 #[expect(
     clippy::too_many_arguments,
@@ -408,4 +492,155 @@ pub async fn run_batch_command(
     .await;
 
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bayesian_ssh::config::AppConfig;
+    use bayesian_ssh::database::{Database, RankContext};
+    use bayesian_ssh::models::SessionContext;
+
+    fn test_db_and_config() -> (tempfile::TempDir, Database, AppConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.database_path = dir.path().join("bssh-test.sqlite");
+        let db = Database::new(&config).unwrap();
+        (dir, db, config)
+    }
+
+    fn seed_session(
+        db: &Database,
+        conn: &Connection,
+        ctx: SessionContext,
+        exit_code: Option<i32>,
+    ) {
+        let now = Utc::now();
+        let session = Session {
+            id: Uuid::new_v4(),
+            connection: conn.clone(),
+            transport: Some("native".to_string()),
+            started_at: now - chrono::Duration::minutes(5),
+            ended_at: Some(now - chrono::Duration::minutes(1)),
+            status: SessionStatus::Terminated,
+            pid: None,
+            exit_code,
+            recording_path: None,
+            context: ctx,
+        };
+        db.add_session(&session).unwrap();
+    }
+
+    #[test]
+    fn explain_connection_rank_returns_exact_breakdown_context_and_query_likelihood() {
+        let (_dir, db, config) = test_db_and_config();
+
+        let mut prod = Connection::new("prod-api".into(), "10.0.4.12".into(), "deploy".into(), 22);
+        prod.last_used = Some(Utc::now() - chrono::Duration::minutes(2));
+        let mut staging = Connection::new(
+            "staging-web".into(),
+            "10.0.4.20".into(),
+            "ubuntu".into(),
+            22,
+        );
+        staging.last_used = Some(Utc::now() - chrono::Duration::hours(12));
+
+        db.add_connection(&prod).unwrap();
+        db.add_connection(&staging).unwrap();
+
+        let prev_id = staging.id;
+        for _ in 0..4 {
+            seed_session(
+                &db,
+                &prod,
+                SessionContext {
+                    cwd: Some("/home/me/work/api".into()),
+                    git_root: Some("/home/me/work/api".into()),
+                    git_branch: Some("main".into()),
+                    prev_connection_id: Some(prev_id),
+                    local_hour: Some(14),
+                    local_weekday: Some(2),
+                    network_context: Some("net:tailscale0".into()),
+                },
+                Some(0),
+            );
+        }
+
+        let captured = RankContext {
+            cwd: Some("/home/me/work/api".into()),
+            git_root: Some("/home/me/work/api".into()),
+            git_branch: Some("main".into()),
+            hour: Some(14),
+            weekday: Some(2),
+            prev_connection_id: Some(prev_id),
+            network_context: Some("net:tailscale0".into()),
+        };
+
+        let dto = build_rank_explanation(&db, &config, "prod-api", None, captured.clone()).unwrap();
+        assert_eq!(dto.connection_id, prod.id.to_string());
+        assert_eq!(dto.connection_name, "prod-api");
+        assert_eq!(dto.rank, 1);
+        assert_eq!(dto.total_connections, 2);
+        assert_eq!(dto.query, None);
+        assert!(dto.prediction_enabled);
+        assert_eq!(dto.prev_connection_name.as_deref(), Some("staging-web"));
+        assert_eq!(dto.breakdown.total_w, 4);
+        assert_eq!(dto.breakdown.repo_hits, 4);
+        assert_eq!(dto.breakdown.branch_hits, 4);
+        assert_eq!(dto.breakdown.hour_hits, 4);
+        assert_eq!(dto.breakdown.weekday_hits, 4);
+        assert_eq!(dto.breakdown.after_prev_hits, 4);
+        assert_eq!(dto.breakdown.network_hits, 4);
+        assert!((dto.breakdown.likelihood - 1.0).abs() < f64::EPSILON);
+        assert!((dto.score - dto.breakdown.score()).abs() < 1e-9);
+        assert_eq!(dto.context.git_root.as_deref(), Some("/home/me/work/api"));
+        assert_eq!(dto.context.git_branch.as_deref(), Some("main"));
+        assert_eq!(dto.context.network_context.as_deref(), Some("net:tailscale0"));
+
+        // With a query matching staging-web, staging-web should outrank prod-api
+        // and carry a higher match likelihood.
+        let staging_q = build_rank_explanation(
+            &db,
+            &config,
+            &staging.id.to_string(),
+            Some("staging"),
+            captured.clone(),
+        )
+        .unwrap();
+        let prod_q = build_rank_explanation(
+            &db,
+            &config,
+            &prod.id.to_string(),
+            Some("staging"),
+            captured,
+        )
+        .unwrap();
+        assert_eq!(staging_q.query.as_deref(), Some("staging"));
+        assert!(staging_q.breakdown.likelihood > prod_q.breakdown.likelihood);
+        assert_eq!(staging_q.rank, 1);
+    }
+
+    #[test]
+    fn explain_connection_rank_respects_disabled_prediction_and_errors_on_unknown() {
+        let (_dir, db, mut config) = test_db_and_config();
+        config.prediction.enabled = false;
+
+        let conn = Connection::new("solo".into(), "10.0.0.9".into(), "root".into(), 22);
+        db.add_connection(&conn).unwrap();
+
+        let captured = RankContext {
+            hour: Some(9),
+            weekday: Some(1),
+            ..RankContext::default()
+        };
+        let dto = build_rank_explanation(&db, &config, "solo", None, captured).unwrap();
+        assert!(!dto.prediction_enabled);
+        assert_eq!(dto.breakdown.repo, None);
+        assert_eq!(dto.breakdown.hour, None);
+        assert_eq!(dto.breakdown.after_prev, None);
+        assert!((dto.breakdown.context_factor - 1.0).abs() < f64::EPSILON);
+
+        let err = build_rank_explanation(&db, &config, "does-not-exist", None, RankContext::default());
+        assert!(err.is_err());
+    }
 }
