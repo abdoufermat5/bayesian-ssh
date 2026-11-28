@@ -628,11 +628,20 @@ fn limits_and_garbage() {
     }
     let nested = format!("{}ls{}", "$(echo ".repeat(30), ")".repeat(30));
     assert!(analyze(&nested).unknown_reason.is_some());
-    // brace bombs
+    // brace bombs & integer-boundary brace ranges
     let bomb = "echo {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}{o,p}{q,r}{s,t}";
     assert!(analyze(bomb).tags.contains(&Read));
     let bomb = "rm {1..99999999}";
     assert!(analyze(bomb).tags.contains(&Destructive));
+    for extreme in [
+        "echo {1..2..-9223372036854775808}",
+        "echo {-9223372036854775808..9223372036854775807}",
+        "echo {9223372036854775800..9223372036854775807..10}",
+        "echo {-9223372036854775800..-9223372036854775808..10}",
+        "echo {a..z..9223372036854775807}",
+    ] {
+        assert!(analyze(extreme).tags.contains(&Read), "{extreme}");
+    }
 }
 
 /// Deterministic noise: the analyzer must never panic and must stay consistent.

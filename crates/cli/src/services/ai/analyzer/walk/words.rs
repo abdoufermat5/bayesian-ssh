@@ -196,23 +196,27 @@ pub(super) fn parse_brace(cs: &[(char, bool)], open: usize) -> Brace {
     if pieces.len() < 2 || pieces.len() > 3 {
         return Brace::Literal;
     }
-    let step = match pieces.get(2) {
+    let step: u64 = match pieces.get(2) {
         Some(s) => match s.parse::<i64>() {
-            Ok(v) if v != 0 => v.abs(),
+            Ok(v) if v != 0 => v.unsigned_abs(),
             _ => return Brace::Literal,
         },
         None => 1,
     };
     let items: Vec<String> =
         if let (Ok(a), Ok(b)) = (pieces[0].parse::<i64>(), pieces[1].parse::<i64>()) {
-            if (b - a).unsigned_abs() / step as u64 > 256 {
+            if a.abs_diff(b) / step > 256 {
                 return Brace::TooBig;
             }
             let mut v = Vec::new();
-            let mut x = a;
-            while if a <= b { x <= b } else { x >= b } {
+            let mut cur = Some(a);
+            while let Some(x) = cur.filter(|&x| if a <= b { x <= b } else { x >= b }) {
                 v.push(x.to_string());
-                x += if a <= b { step } else { -step };
+                cur = if a <= b {
+                    x.checked_add_unsigned(step)
+                } else {
+                    x.checked_sub_unsigned(step)
+                };
             }
             v
         } else {
@@ -221,12 +225,18 @@ pub(super) fn parse_brace(cs: &[(char, bool)], open: usize) -> Brace {
                 (Some(x), None, Some(y), None)
                     if x.is_ascii_alphabetic() && y.is_ascii_alphabetic() =>
                 {
-                    let (x, y) = (x as i64, y as i64);
+                    let (x, y) = (x as u8, y as u8);
                     let mut v = Vec::new();
-                    let mut c = x;
-                    while if x <= y { c <= y } else { c >= y } {
-                        v.push(((c as u8) as char).to_string());
-                        c += if x <= y { step } else { -step };
+                    let mut cur = Some(x);
+                    while let Some(c) = cur.filter(|&c| if x <= y { c <= y } else { c >= y }) {
+                        v.push((c as char).to_string());
+                        cur = u8::try_from(step).ok().and_then(|s| {
+                            if x <= y {
+                                c.checked_add(s)
+                            } else {
+                                c.checked_sub(s)
+                            }
+                        });
                     }
                     v
                 }

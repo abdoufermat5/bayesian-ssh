@@ -189,7 +189,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.to_string().contains("use observe, operate or oncall"),
+            err.to_string()
+                .contains("use observe, operate, oncall or yolo"),
             "{err}"
         );
 
@@ -233,10 +234,11 @@ mod tests {
         assert_eq!(parse_profile(" Observe ").unwrap(), Profile::Observe);
         assert_eq!(parse_profile("operate").unwrap(), Profile::Operate);
         assert_eq!(parse_profile("ONCALL").unwrap(), Profile::Oncall);
+        assert_eq!(parse_profile("yolo").unwrap(), Profile::Yolo);
         let err = parse_profile("admin").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "unknown profile 'admin': use observe, operate or oncall"
+            "unknown profile 'admin': use observe, operate, oncall or yolo"
         );
     }
 }

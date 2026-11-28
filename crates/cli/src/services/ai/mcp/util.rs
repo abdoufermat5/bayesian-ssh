@@ -2,6 +2,7 @@
 //!
 //!
 
+use crate::services::ai::policy::glob::{self, GlobMode};
 use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -19,32 +20,11 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// Glob over paths: `*` and `?` stay inside one path segment, `**` crosses `/`.
+///
+/// Delegates to [`crate::services::ai::policy::glob::glob_match`] so policy and MCP
+/// path checks share identical DP matching semantics and stay polynomial on crafted inputs.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    fn go(p: &[u8], t: &[u8]) -> bool {
-        match p.split_first() {
-            None => t.is_empty(),
-            Some((b'*', rest)) => {
-                if rest.first() == Some(&b'*') {
-                    let rest = &rest[1..];
-                    (0..=t.len()).any(|i| go(rest, &t[i..]))
-                } else {
-                    let mut i = 0;
-                    loop {
-                        if go(rest, &t[i..]) {
-                            return true;
-                        }
-                        if i >= t.len() || t[i] == b'/' {
-                            return false;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            Some((b'?', rest)) => !t.is_empty() && t[0] != b'/' && go(rest, &t[1..]),
-            Some((c, rest)) => t.first() == Some(c) && go(rest, &t[1..]),
-        }
-    }
-    go(pattern.as_bytes(), text.as_bytes())
+    glob::glob_match(pattern, text, GlobMode::Path)
 }
 
 /// A deny/read path entry matches a path when the glob matches it, or it names a directory
@@ -208,7 +188,13 @@ mod tests {
         assert!(glob_match("/etc/**", "/etc/x/y/z"));
         assert!(glob_match("/var/log/**/*.log", "/var/log/nginx/error.log"));
         assert!(glob_match("web-?", "web-1"));
+        assert!(glob_match("web-?", "web-é"));
         assert!(!glob_match("web-?", "web-12"));
+        assert!(glob_match("/etc/**/shadow", "/etc/shadow"));
+        // Exponential-backtracking trap for recursive glob matchers must stay instant.
+        let pat = format!("{}x", "**/a".repeat(20));
+        let text = format!("{}/b", "/a".repeat(40));
+        assert!(!glob_match(&pat, &text));
     }
 
     #[test]

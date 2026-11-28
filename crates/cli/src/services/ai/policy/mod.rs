@@ -45,7 +45,7 @@ mod candidates;
 mod commands;
 mod deny_paths;
 mod engine;
-mod glob;
+pub(crate) mod glob;
 mod grants;
 mod profile;
 mod scope;
