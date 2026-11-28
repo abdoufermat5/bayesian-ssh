@@ -15,15 +15,18 @@ mod alias;
 mod connection;
 mod search;
 mod session;
+mod snippet;
 mod source;
 mod tag;
+mod tunnel;
+mod workspace;
 
 pub(crate) use search::weekday_name;
 pub use search::{Prediction, RankContext, ScoreBreakdown, SearchField};
 pub use session::{ActiveSession, live_pid};
 pub use source::SourceSummary;
 
-const SCHEMA_VERSION: i32 = 13;
+const SCHEMA_VERSION: i32 = 14;
 
 /// How long a statement waits on a lock held by another process (the CLI
 /// and the desktop app share the same database file) before failing with
@@ -193,6 +196,10 @@ impl Database {
         if current < 13 {
             self.migrate_v13_richer_context()?;
             self.set_schema_version(13)?;
+        }
+        if current < 14 {
+            self.migrate_v14_operator_primitives()?;
+            self.set_schema_version(14)?;
         }
         Ok(())
     }
@@ -487,6 +494,49 @@ impl Database {
         Ok(())
     }
 
+    /// v14: add additive operator primitive tables (`tunnels`, `snippets`, `workspaces`).
+    fn migrate_v14_operator_primitives(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tunnels (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL UNIQUE,
+                 connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+                 kind TEXT NOT NULL CHECK(kind IN ('local', 'remote', 'dynamic')),
+                 bind_host TEXT NOT NULL,
+                 bind_port INTEGER NOT NULL,
+                 remote_host TEXT,
+                 remote_port INTEGER,
+                 auto_reconnect BOOLEAN NOT NULL DEFAULT 0,
+                 description TEXT,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS snippets (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL UNIQUE,
+                 description TEXT,
+                 body TEXT NOT NULL,
+                 params_json TEXT NOT NULL DEFAULT '[]',
+                 tags_json TEXT NOT NULL DEFAULT '[]',
+                 risk TEXT NOT NULL DEFAULT 'readonly'
+                     CHECK(risk IN ('readonly', 'mutating', 'destructive')),
+                 usage_count INTEGER NOT NULL DEFAULT 0,
+                 last_used TEXT,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS workspaces (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL UNIQUE,
+                 description TEXT,
+                 layout_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );",
+        )?;
+        Ok(())
+    }
+
     fn create_indexes(&self) -> Result<()> {
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_connections_host ON connections(host)",
@@ -548,6 +598,14 @@ impl Database {
         )?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_conn_started ON sessions(connection_id, started_at)",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tunnels_connection_id ON tunnels(connection_id)",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_snippets_usage ON snippets(usage_count DESC, last_used DESC)",
             [],
         )?;
         Ok(())
@@ -1001,5 +1059,111 @@ mod tests {
             )
             .unwrap();
         assert_eq!(indexes, 9, "indexes are rebuilt with the table");
+    }
+
+    #[test]
+    fn v14_operator_primitives_crud_and_cascade() {
+        use crate::models::{Snippet, SnippetParam, SnippetRisk, Tunnel, TunnelKind, Workspace};
+
+        let dir = tempdir().unwrap();
+        let db = open(dir.path());
+        assert_eq!(db.current_schema_version().unwrap(), 14);
+
+        let conn = sample("prod-db");
+        db.add_connection(&conn).unwrap();
+
+        let tunnel = Tunnel::new(
+            "pg-local".into(),
+            conn.id,
+            TunnelKind::Local,
+            "127.0.0.1".into(),
+            15432,
+            Some("127.0.0.1".into()),
+            Some(5432),
+            true,
+            Some("Postgres tunnel".into()),
+        );
+        db.add_tunnel(&tunnel).unwrap();
+        assert_eq!(db.list_tunnels().unwrap().len(), 1);
+        assert_eq!(db.tunnels_for_connection(&conn.id).unwrap().len(), 1);
+        assert!(!tunnel.requires_exposure_warning());
+
+        // Removing the host cascades to its tunnels.
+        assert!(db.remove_connection("prod-db").unwrap());
+        assert!(db.list_tunnels().unwrap().is_empty());
+
+        // Snippet CRUD + usage bump.
+        let snippet = Snippet::new(
+            "tail-logs".into(),
+            "journalctl -u {{unit}} -n {{lines}}".into(),
+            Some("Tail systemd unit".into()),
+            vec![
+                SnippetParam {
+                    name: "unit".into(),
+                    description: None,
+                    default: Some("nginx".into()),
+                    required: true,
+                    choices: vec![],
+                    raw: false,
+                },
+                SnippetParam {
+                    name: "lines".into(),
+                    description: None,
+                    default: Some("100".into()),
+                    required: false,
+                    choices: vec![],
+                    raw: false,
+                },
+            ],
+            vec!["systemd".into()],
+            SnippetRisk::Readonly,
+        );
+        db.add_snippet(&snippet).unwrap();
+        assert!(db.record_snippet_usage("tail-logs").unwrap());
+        let loaded_snippet = db.snippet("tail-logs").unwrap().unwrap();
+        assert_eq!(loaded_snippet.usage_count, 1);
+        assert!(loaded_snippet.last_used.is_some());
+
+        // Workspace upsert & fetch.
+        let ws = Workspace::new(
+            "oncall".into(),
+            Some("Primary triage layout".into()),
+            r#"{"version":1,"tabs":[]}"#.into(),
+        );
+        db.upsert_workspace(&ws).unwrap();
+        assert_eq!(db.list_workspaces().unwrap().len(), 1);
+        assert!(db.remove_workspace("oncall").unwrap());
+        assert!(db.list_workspaces().unwrap().is_empty());
+    }
+
+    #[test]
+    fn v13_upgrades_cleanly_to_v14() {
+        let dir = tempdir().unwrap();
+        let config = AppConfig {
+            database_path: dir.path().join("v13.db"),
+            ..Default::default()
+        };
+        {
+            let db = Database::open(&config).unwrap();
+            db.migrate_v1_create_core_tables().unwrap();
+            db.migrate_v2_add_sessions_transport().unwrap();
+            db.migrate_v3_create_tags_and_status().unwrap();
+            db.migrate_v4_purge_orphans().unwrap();
+            db.migrate_v5_session_recordings().unwrap();
+            db.migrate_v6_session_context().unwrap();
+            db.migrate_v7_inventory_sources().unwrap();
+            db.migrate_v8_teams_tables().unwrap();
+            db.migrate_v9_teams_trust().unwrap();
+            db.migrate_v10_sessions_target().unwrap();
+            db.migrate_v11_forward_agent().unwrap();
+            db.migrate_v12_perf_indexes().unwrap();
+            db.migrate_v13_richer_context().unwrap();
+            db.set_schema_version(13).unwrap();
+        }
+        let db = Database::new(&config).unwrap();
+        assert_eq!(db.current_schema_version().unwrap(), 14);
+        assert!(db.list_tunnels().unwrap().is_empty());
+        assert!(db.list_snippets().unwrap().is_empty());
+        assert!(db.list_workspaces().unwrap().is_empty());
     }
 }
