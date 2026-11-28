@@ -503,8 +503,10 @@ mod tests {
 
     fn test_db_and_config() -> (tempfile::TempDir, Database, AppConfig) {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = AppConfig::default();
-        config.database_path = dir.path().join("bssh-test.sqlite");
+        let config = AppConfig {
+            database_path: dir.path().join("bssh-test.sqlite"),
+            ..Default::default()
+        };
         let db = Database::new(&config).unwrap();
         (dir, db, config)
     }
@@ -566,6 +568,23 @@ mod tests {
             );
         }
 
+        for _ in 0..2 {
+            seed_session(
+                &db,
+                &staging,
+                SessionContext {
+                    cwd: Some("/home/me/work/other".into()),
+                    git_root: Some("/home/me/work/other".into()),
+                    git_branch: Some("develop".into()),
+                    prev_connection_id: None,
+                    local_hour: Some(3),
+                    local_weekday: Some(6),
+                    network_context: Some("net:eth0".into()),
+                },
+                Some(0),
+            );
+        }
+
         let captured = RankContext {
             cwd: Some("/home/me/work/api".into()),
             git_root: Some("/home/me/work/api".into()),
@@ -591,14 +610,16 @@ mod tests {
         assert_eq!(dto.breakdown.weekday_hits, 4);
         assert_eq!(dto.breakdown.after_prev_hits, 4);
         assert_eq!(dto.breakdown.network_hits, 4);
+        assert!(dto.breakdown.context_factor > 1.0);
         assert!((dto.breakdown.likelihood - 1.0).abs() < f64::EPSILON);
         assert!((dto.score - dto.breakdown.score()).abs() < 1e-9);
         assert_eq!(dto.context.git_root.as_deref(), Some("/home/me/work/api"));
         assert_eq!(dto.context.git_branch.as_deref(), Some("main"));
         assert_eq!(dto.context.network_context.as_deref(), Some("net:tailscale0"));
 
-        // With a query matching staging-web, staging-web should outrank prod-api
-        // and carry a higher match likelihood.
+        // With a query matching staging-web, staging-web carries a much higher
+        // match likelihood than prod-api under any context, and outranks
+        // prod-api when context is neutral.
         let staging_q = build_rank_explanation(
             &db,
             &config,
@@ -617,7 +638,16 @@ mod tests {
         .unwrap();
         assert_eq!(staging_q.query.as_deref(), Some("staging"));
         assert!(staging_q.breakdown.likelihood > prod_q.breakdown.likelihood);
-        assert_eq!(staging_q.rank, 1);
+
+        let staging_neutral = build_rank_explanation(
+            &db,
+            &config,
+            &staging.id.to_string(),
+            Some("staging"),
+            RankContext::default(),
+        )
+        .unwrap();
+        assert_eq!(staging_neutral.rank, 1);
     }
 
     #[test]

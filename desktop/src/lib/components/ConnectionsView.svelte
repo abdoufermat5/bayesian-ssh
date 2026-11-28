@@ -987,7 +987,7 @@
 {#if whyTarget}
   <WhyRankPopover
     connection={whyTarget.conn}
-    anchor={whyTarget.anchor ?? null}
+    anchor={whyTarget?.anchor ?? null}
     query={searchQuery.trim() || null}
     onClose={() => (whyTarget = null)}
   />
