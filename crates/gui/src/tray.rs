@@ -10,7 +10,9 @@ use tauri::{
 // Tray icons must stay small; use the dedicated 32x32 asset instead of the 512px window icon.
 const TRAY_ICON: tauri::image::Image<'static> = include_image!("icons/32x32.png");
 
-use crate::commands::{CommandError, PtyState, close_all_ptys_and_wait, open_db_and_config};
+use crate::commands::{
+    CommandError, PtyState, close_all_ptys_and_wait, open_db_and_config, stop_all_tunnels,
+};
 
 pub fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let show_i = MenuItemBuilder::new("Open Bayesian SSH")
@@ -109,6 +111,7 @@ pub fn quit_application(app: &AppHandle) {
         }
         close_all_ptys_and_wait(app.clone(), &state, Duration::from_secs(2));
     }
+    stop_all_tunnels(app);
     app.exit(0);
 }
 
@@ -116,6 +119,7 @@ pub fn force_quit_application(app: &AppHandle) {
     if let Some(state) = app.try_state::<PtyState>() {
         close_all_ptys_and_wait(app.clone(), &state, Duration::from_secs(2));
     }
+    stop_all_tunnels(app);
     app.exit(0);
 }
 

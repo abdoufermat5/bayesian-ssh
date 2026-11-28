@@ -50,6 +50,7 @@ pub fn run() {
         .manage(UploadState::default())
         .manage(commands::AllowedPaths::default())
         .manage(commands::TeamsState::default())
+        .manage(commands::TunnelRegistry::default())
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_background_color(Some(tauri::window::Color(9, 9, 11, 255)));
@@ -208,10 +209,21 @@ pub fn run() {
             commands::ai::api::ai_storage,
             commands::ai::api::ai_prune_plan,
             commands::ai::api::ai_prune,
-            commands::ai::api::ai_pick_archive_dir
+            commands::ai::api::ai_pick_archive_dir,
+            commands::tunnels::list_tunnels,
+            commands::tunnels::save_tunnel,
+            commands::tunnels::delete_tunnel,
+            commands::tunnels::start_tunnel,
+            commands::tunnels::stop_tunnel,
+            commands::tunnels::list_active_tunnels
         ])
-        .run(context)
-        .expect("error while running tauri application");
+        .build(context)
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                commands::tunnels::stop_all_tunnels(app_handle);
+            }
+        });
 }
 
 /// Import the login shell's environment (PATH, ssh-agent, Kerberos, display).

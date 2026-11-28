@@ -26,6 +26,7 @@ pub mod settings;
 pub mod sftp;
 pub mod sources;
 pub mod teams;
+pub mod tunnels;
 pub mod upload;
 pub mod workspaces;
 
@@ -44,6 +45,7 @@ pub use settings::*;
 pub use sftp::*;
 pub use sources::*;
 pub use teams::*;
+pub use tunnels::*;
 pub use upload::*;
 pub use workspaces::*;
 

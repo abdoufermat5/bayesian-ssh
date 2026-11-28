@@ -40,6 +40,8 @@ export type MockOptions = {
   auditDelay?: number;
   /** Artificial delay (ms) for `run_batch_command`. */
   batchDelay?: number;
+  /** Initial saved tunnels returned by `list_tunnels`. */
+  tunnels?: unknown[];
   /**
    * Replace built-in IPC handlers. The function source is stringified into an
    * init script, so it MUST be self-contained (do not close over test scope;
@@ -74,6 +76,7 @@ function optionsScript(options: MockOptions): string {
   if (options.sftpDelay) globals.__SFTP_DELAY = options.sftpDelay;
   if (options.auditDelay) globals.__AUDIT_DELAY = options.auditDelay;
   if (options.batchDelay) globals.__BATCH_DELAY = options.batchDelay;
+  if (options.tunnels) globals.__MOCK_TUNNELS = options.tunnels;
 
   const lines = Object.entries(globals).map(([k, v]) => `window.${k} = ${JSON.stringify(v)};`);
   const overrides = options.overrides

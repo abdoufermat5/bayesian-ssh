@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    ArrowLeftRight,
     BookmarkPlus,
     FolderOpen,
     LayoutGrid,
@@ -64,6 +65,7 @@
     onOpenAddModal: () => void;
     onOpenBatchExec: () => void;
     onOpenUpload: () => void;
+    onOpenTunnels?: () => void;
     onFixPermissions: () => void;
     onOpenKeys: () => void;
     onOpenSessionManager: () => void;
@@ -83,6 +85,7 @@
     onOpenAddModal,
     onOpenBatchExec,
     onOpenUpload,
+    onOpenTunnels,
     onFixPermissions,
     onOpenKeys,
     onOpenSessionManager,
@@ -297,6 +300,19 @@
         icon: TerminalSquare,
         action: () => run(onOpenSessionManager),
       },
+      ...(onOpenTunnels
+        ? [
+            {
+              id: "act-tunnels",
+              title: "Manage tunnels",
+              subtitle: "Open the Console tunnels drawer for -L, -R, and SOCKS5 forwards",
+              keywords: "tunnel tunnels port forward socks5 proxy local remote",
+              category: "Actions" as const,
+              icon: ArrowLeftRight,
+              action: () => run(onOpenTunnels),
+            },
+          ]
+        : []),
       {
         id: "act-save-workspace",
         title: "Save current layout…",

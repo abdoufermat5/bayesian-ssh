@@ -8,6 +8,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import {
+    ArrowLeftRight,
     Copy,
     CopyPlus,
     Download,
@@ -36,6 +37,7 @@
   import { notify } from "$lib/stores/notifications.svelte";
   import { appState } from "$lib/stores/appState.svelte";
   import { requestFilesHost } from "$lib/stores/filesHost.svelte";
+  import { getActiveTunnelCount, isTunnelsDrawerOpen } from "$lib/stores/tunnels.svelte";
   import TagFilter from "./hosts/TagFilter.svelte";
   import CustomSelect from "$lib/components/ui/CustomSelect.svelte";
   import SourceBadge, {
@@ -72,6 +74,7 @@
     onImportSshConfig: () => void;
     onOpenBatchExec: () => void;
     onOpenUpload: () => void;
+    onOpenTunnels?: (connectionId?: string) => void;
   }
 
   let {
@@ -93,6 +96,7 @@
     onImportSshConfig,
     onOpenBatchExec,
     onOpenUpload,
+    onOpenTunnels,
   }: Props = $props();
 
   type SortKey = "bayesian" | "name" | "recent" | "host";
@@ -554,6 +558,7 @@
     onConnect={() => void handleConnectHost(conn)}
     onFiles={() => openFiles(conn)}
     onCopy={() => onCopyCommand(toSshCommand(conn), conn.id)}
+    onTunnels={onOpenTunnels ? () => onOpenTunnels(conn.id) : undefined}
     onEdit={() => onEdit(conn)}
     onDuplicate={() => onDuplicate(conn)}
     onShare={() => (shareTarget = conn)}
@@ -573,6 +578,23 @@
       </span>
     </div>
     <div class="view-actions">
+      {#if onOpenTunnels}
+        {@const activeTunnels = getActiveTunnelCount()}
+        <button
+          type="button"
+          class="btn btn-ghost {isTunnelsDrawerOpen() ? 'bg-surface-hover text-primary' : ''}"
+          class:btn-sm={compact}
+          aria-expanded={isTunnelsDrawerOpen()}
+          onclick={() => onOpenTunnels()}
+          title="Open managed SSH tunnels drawer"
+        >
+          <ArrowLeftRight size={14} />
+          Tunnels
+          {#if activeTunnels > 0}
+            <span class="count">{activeTunnels}</span>
+          {/if}
+        </button>
+      {/if}
       <button
         type="button"
         class="btn btn-ghost"

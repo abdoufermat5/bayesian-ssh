@@ -876,3 +876,47 @@ export interface AiStorage {
   runs: number;
   oldest: string | null;
 }
+
+// Managed tunnels
+
+export type TunnelKind = "local" | "remote" | "dynamic";
+
+export interface Tunnel {
+  id: string;
+  name: string;
+  connection_id: string;
+  kind: TunnelKind;
+  bind_host: string;
+  bind_port: number;
+  remote_host?: string | null;
+  remote_port?: number | null;
+  auto_reconnect: boolean;
+  description?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SaveTunnelPayload {
+  id?: string | null;
+  name: string;
+  connection_id: string;
+  kind: TunnelKind;
+  bind_host: string;
+  bind_port: number;
+  remote_host?: string | null;
+  remote_port?: number | null;
+  auto_reconnect: boolean;
+  description?: string | null;
+}
+
+export type TunnelRuntimeState =
+  | { state: "stopped" }
+  | { state: "starting" }
+  | { state: "active"; since: string; active_conns: number }
+  | { state: "reconnecting"; attempt: number; next_retry_ms: number; last_error: string }
+  | { state: "failed"; reason: string; permanent: boolean };
+
+export interface TunnelStatusEvent {
+  tunnel_id: string;
+  state: TunnelRuntimeState;
+}

@@ -12,6 +12,13 @@
   import AppLoader from "$lib/components/AppLoader.svelte";
   import Toast from "$lib/components/Toast.svelte";
   import { startAi, stopAiListeners } from "$lib/stores/ai.svelte";
+  import {
+    isTunnelsDrawerOpen,
+    openTunnelsDrawer,
+    startTunnels,
+    stopTunnelListeners,
+    toggleTunnelsDrawer,
+  } from "$lib/stores/tunnels.svelte";
 
   import { notify } from "$lib/stores/notifications.svelte";
   import {
@@ -70,6 +77,7 @@
     quitConfirmModal: () => import("$lib/components/modals/QuitConfirmModal.svelte"),
     saveWorkspaceModal: () => import("$lib/components/modals/SaveWorkspaceModal.svelte"),
     commandPalette: () => import("$lib/components/CommandPalette.svelte"),
+    tunnelsDrawer: () => import("$lib/components/TunnelsDrawer.svelte"),
   } as const;
 
   type LazyKey = keyof typeof lazyLoaders;
@@ -174,7 +182,16 @@
     if (showQuitConfirmModal) ensureLoaded("quitConfirmModal");
     if (workspacesState.showSaveModal) ensureLoaded("saveWorkspaceModal");
     if (showCommandPalette) ensureLoaded("commandPalette");
+    if (isTunnelsDrawerOpen()) ensureLoaded("tunnelsDrawer");
   });
+
+  /** Switch into Console if needed and open the tunnels drawer (optionally filtered to a host). */
+  function openTunnelsForConsole(connectionId?: string | null) {
+    if (appState.activeTab !== "connections" && appState.activeTab !== "terminals") {
+      appState.handleTabChange(appState.showTerminalsPanel ? "terminals" : "connections");
+    }
+    openTunnelsDrawer(connectionId);
+  }
 
   /** Open the upload modal, optionally preselecting a host and destination. */
   function openUploadModal(connectionIds?: string[], remoteDir?: string | null) {
@@ -228,6 +245,7 @@
     });
 
     void startAi();
+    void startTunnels();
 
     let disposed = false;
 
@@ -307,6 +325,7 @@
       window.removeEventListener("resize", handleWindowResize);
       teardownTerminalListeners();
       stopAiListeners();
+      stopTunnelListeners();
       stopKerberosMonitoring();
       stopTeamsAttentionPoller();
       unlistenConnect?.();
@@ -339,6 +358,10 @@
     onImportSshConfig={appState.importSshConfig}
     onOpenBatchExec={() => (showBatchExecModal = true)}
     onOpenUpload={() => openUploadModal([])}
+    onOpenTunnels={(connectionId?: string) => {
+      if (connectionId) openTunnelsForConsole(connectionId);
+      else toggleTunnelsDrawer();
+    }}
   />
 {/snippet}
 
@@ -453,27 +476,38 @@
            survive view switches; hidden with display:none only when the
            Console is not the active workspace. With sessions open the Console
            is TerminalsView, whose first strip tab is the host list. -->
-      {#if appState.showTerminalsPanel}
+      {#if appState.showTerminalsPanel || appState.activeTab === "connections"}
         <div
-          class="view"
+          class="flex min-h-0 flex-1 overflow-hidden"
           class:hidden={appState.activeTab !== "connections" && appState.activeTab !== "terminals"}
         >
-          {#if loaded.terminals}
-            {@const TerminalsView = loaded.terminals}
-            <TerminalsView
-              connections={appState.allConnections}
-              homeActive={appState.activeTab === "connections" || terminalState.tabs.length === 0}
-              onGoHome={() => appState.handleTabChange("connections")}
-              onCloseAll={appState.requestCloseAllSessions}
-              onManageSessions={appState.openSessionManager}
-              onConnect={(conn: import("$lib/types").Connection, options?: { split?: import("$lib/utils/split-layout").SplitSide }) =>
-                appState.handleConnect(conn, { newTab: true, ...options })}
-              home={terminalHome}
-            />
+          <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            {#if appState.showTerminalsPanel}
+              <div class="view">
+                {#if loaded.terminals}
+                  {@const TerminalsView = loaded.terminals}
+                  <TerminalsView
+                    connections={appState.allConnections}
+                    homeActive={appState.activeTab === "connections" || terminalState.tabs.length === 0}
+                    onGoHome={() => appState.handleTabChange("connections")}
+                    onCloseAll={appState.requestCloseAllSessions}
+                    onManageSessions={appState.openSessionManager}
+                    onToggleTunnels={toggleTunnelsDrawer}
+                    onConnect={(conn: import("$lib/types").Connection, options?: { split?: import("$lib/utils/split-layout").SplitSide }) =>
+                      appState.handleConnect(conn, { newTab: true, ...options })}
+                    home={terminalHome}
+                  />
+                {/if}
+              </div>
+            {:else if appState.activeTab === "connections"}
+              {@render connectionsView(false)}
+            {/if}
+          </div>
+          {#if isTunnelsDrawerOpen() && loaded.tunnelsDrawer}
+            {@const TunnelsDrawer = loaded.tunnelsDrawer}
+            <TunnelsDrawer connections={appState.allConnections} />
           {/if}
         </div>
-      {:else if appState.activeTab === "connections"}
-        {@render connectionsView(false)}
       {/if}
     </main>
   </div>
@@ -664,6 +698,7 @@
     onOpenAddModal={appState.openAddModal}
     onOpenBatchExec={() => (showBatchExecModal = true)}
     onOpenUpload={() => openUploadModal(undefined)}
+    onOpenTunnels={() => openTunnelsForConsole(null)}
     onFixPermissions={async () => {
       try {
         const fixed = await invoke("fix_security_permissions");

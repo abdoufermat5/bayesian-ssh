@@ -15,6 +15,7 @@
 
 <script lang="ts">
   import {
+    ArrowLeftRight,
     Copy,
     CopyPlus,
     FolderOpen,
@@ -38,6 +39,7 @@
     onConnect: () => void;
     onFiles: () => void;
     onCopy: () => void;
+    onTunnels?: () => void;
     onEdit: () => void;
     onDuplicate: () => void;
     onShare: () => void;
@@ -53,6 +55,7 @@
     onConnect,
     onFiles,
     onCopy,
+    onTunnels,
     onEdit,
     onDuplicate,
     onShare,
@@ -68,6 +71,7 @@
   type Item = { id: string; label: string; keys?: string; icon: typeof Copy; danger?: boolean; run: () => void };
   const items = $derived<Item[]>([
     { id: "copy", label: hostLabel("host-copy"), keys: hostKeys("host-copy"), icon: Copy, run: onCopy },
+    ...(onTunnels ? [{ id: "tunnels", label: "Tunnels…", icon: ArrowLeftRight, run: onTunnels }] : []),
     { id: "edit", label: hostLabel("host-edit"), keys: hostKeys("host-edit"), icon: Pencil, run: onEdit },
     { id: "duplicate", label: "Duplicate", icon: CopyPlus, run: onDuplicate },
     { id: "share", label: shareLabel, keys: hostKeys("host-share"), icon: Share2, run: onShare },

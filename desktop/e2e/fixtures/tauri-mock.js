@@ -79,6 +79,68 @@
 
   // Mutable server state; mutations update it so reloads are observable.
   let conns = seedConnections();
+  let tunnels = Array.isArray(window.__MOCK_TUNNELS)
+    ? window.__MOCK_TUNNELS.map((t) => ({ ...t }))
+    : [
+        {
+          id: "tun-pg-prod",
+          name: "pg-prod",
+          connection_id: "id-2",
+          kind: "local",
+          bind_host: "127.0.0.1",
+          bind_port: 15432,
+          remote_host: "127.0.0.1",
+          remote_port: 5432,
+          auto_reconnect: true,
+          description: "Primary Postgres",
+          created_at: iso(60 * 24 * 5),
+          updated_at: iso(60 * 24 * 5),
+        },
+        {
+          id: "tun-corp-socks",
+          name: "corp-socks",
+          connection_id: "id-0",
+          kind: "dynamic",
+          bind_host: "127.0.0.1",
+          bind_port: 1080,
+          remote_host: null,
+          remote_port: null,
+          auto_reconnect: true,
+          description: "SOCKS5 bastion proxy",
+          created_at: iso(60 * 24 * 4),
+          updated_at: iso(60 * 24 * 4),
+        },
+        {
+          id: "tun-lan-web",
+          name: "lan-web",
+          connection_id: "id-3",
+          kind: "local",
+          bind_host: "0.0.0.0",
+          bind_port: 8080,
+          remote_host: "127.0.0.1",
+          remote_port: 80,
+          auto_reconnect: false,
+          description: "Shared LAN preview",
+          created_at: iso(60 * 24 * 3),
+          updated_at: iso(60 * 24 * 3),
+        },
+        {
+          id: "tun-webhook-dev",
+          name: "webhook-dev",
+          connection_id: "id-3",
+          kind: "remote",
+          bind_host: "127.0.0.1",
+          bind_port: 9000,
+          remote_host: "127.0.0.1",
+          remote_port: 3000,
+          auto_reconnect: false,
+          description: "Remote webhook callback",
+          created_at: iso(60 * 24 * 2),
+          updated_at: iso(60 * 24 * 2),
+        },
+      ];
+  const activeTunnels = new Map();
+  let tunnelSeq = 1;
   let envs = [
     { name: "default", is_active: true },
     { name: "work", is_active: false },
@@ -718,6 +780,78 @@
       if (workspaces.length === before) throw `Workspace '${target}' not found.`;
       saveMockWorkspaces(workspaces);
       return null;
+    },
+    list_tunnels: () => [...tunnels].sort((a, b) => a.name.localeCompare(b.name)),
+    list_active_tunnels: () =>
+      Array.from(activeTunnels.entries()).map(([tunnel_id, state]) => ({ tunnel_id, state })),
+    save_tunnel: (a) => {
+      const p = (a && a.payload) || {};
+      const name = String(p.name || "").trim();
+      if (!name) throw "Tunnel name cannot be empty.";
+      if (tunnels.some((t) => t.name === name && t.id !== p.id)) {
+        throw "A tunnel with this name already exists.";
+      }
+      const nowIso = new Date().toISOString();
+      const normalized = {
+        id: p.id || "tun-new-" + tunnelSeq++,
+        name,
+        connection_id: p.connection_id,
+        kind: p.kind || "local",
+        bind_host: String(p.bind_host || "127.0.0.1").trim(),
+        bind_port: Number(p.bind_port),
+        remote_host: p.kind === "dynamic" ? null : p.remote_host ?? null,
+        remote_port: p.kind === "dynamic" ? null : p.remote_port != null ? Number(p.remote_port) : null,
+        auto_reconnect: !!p.auto_reconnect,
+        description: p.description ? String(p.description).trim() : null,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      const idx = tunnels.findIndex((t) => t.id === normalized.id);
+      if (idx >= 0) {
+        normalized.created_at = tunnels[idx].created_at;
+        tunnels[idx] = normalized;
+      } else {
+        tunnels.push(normalized);
+      }
+      return normalized;
+    },
+    delete_tunnel: (a) => {
+      const id = a && a.id;
+      const target = tunnels.find((t) => t.id === id || t.name === id);
+      if (!target) throw "Tunnel not found.";
+      if (activeTunnels.delete(target.id)) {
+        window.__MOCK_EMIT("tunnel-status", {
+          tunnel_id: target.id,
+          state: { state: "stopped" },
+        });
+      }
+      tunnels = tunnels.filter((t) => t.id !== target.id);
+      return null;
+    },
+    start_tunnel: (a) => {
+      const id = a && a.id;
+      const target = tunnels.find((t) => t.id === id || t.name === id);
+      if (!target) throw "Tunnel not found.";
+      if (activeTunnels.size >= 32) {
+        throw "Maximum concurrent active tunnels reached (32). Stop an active tunnel first.";
+      }
+      const state = {
+        state: "active",
+        since: new Date().toISOString(),
+        active_conns: 0,
+      };
+      activeTunnels.set(target.id, state);
+      window.__MOCK_EMIT("tunnel-status", { tunnel_id: target.id, state });
+      return { tunnel_id: target.id, state };
+    },
+    stop_tunnel: (a) => {
+      const id = a && a.id;
+      const target = tunnels.find((t) => t.id === id || t.name === id);
+      const tid = target ? target.id : id;
+      activeTunnels.delete(tid);
+      const state = { state: "stopped" };
+      window.__MOCK_EMIT("tunnel-status", { tunnel_id: tid, state });
+      return { tunnel_id: tid, state };
     },
   };
 

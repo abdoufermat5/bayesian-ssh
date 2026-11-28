@@ -2,6 +2,7 @@
   import { tick, type Snippet } from "svelte";
   import {
     AppWindow,
+    ArrowLeftRight,
     Columns2,
     Download,
     Eraser,
@@ -67,11 +68,13 @@
     type TerminalTab,
   } from "$lib/stores/terminal.svelte";
   import { isBastionOrKerberos, isProductionHost } from "$lib/utils/terminal-safety";
+  import { getActiveTunnelCount, isTunnelsDrawerOpen } from "$lib/stores/tunnels.svelte";
 
   interface Props {
     connections: Connection[];
     onCloseAll: () => void;
     onManageSessions: () => void;
+    onToggleTunnels?: () => void;
     onConnect: (conn: Connection, options?: Pick<ConnectOptions, "split">) => void | Promise<void>;
     /** The host list (home) is the surface in view; terminals stay mounted. */
     homeActive: boolean;
@@ -84,6 +87,7 @@
     connections,
     onCloseAll,
     onManageSessions,
+    onToggleTunnels,
     onConnect,
     homeActive,
     onGoHome,
@@ -621,6 +625,23 @@
           >
             <Layers size={14} />
             {terminalState.externalSessionCount} away
+          </button>
+        {/if}
+
+        {#if onToggleTunnels}
+          {@const activeTunnels = getActiveTunnelCount()}
+          <button
+            type="button"
+            class="{activeTunnels > 0 ? 'btn btn-ghost btn-sm' : 'btn-icon'} {isTunnelsDrawerOpen() ? 'bg-surface-hover text-primary' : ''}"
+            aria-label="Toggle tunnels drawer"
+            aria-pressed={isTunnelsDrawerOpen()}
+            title="Managed SSH tunnels"
+            onclick={onToggleTunnels}
+          >
+            <ArrowLeftRight size={14} aria-hidden="true" />
+            {#if activeTunnels > 0}
+              <span class="count">{activeTunnels}</span>
+            {/if}
           </button>
         {/if}
 
