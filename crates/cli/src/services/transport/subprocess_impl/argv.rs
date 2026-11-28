@@ -398,25 +398,66 @@ impl SubprocessTransport {
             "StrictHostKeyChecking={}",
             ssh_strict_host_key_value(shkc)
         ));
-        if let Some(bastion) = &conn.bastion {
-            let bu = conn.bastion_user.as_deref().unwrap_or(&conn.user);
-            argv.push("-J".into());
-            argv.push(format!("{bu}@{bastion}"));
-        }
+        argv.push("-o".into());
+        argv.push("ExitOnForwardFailure=yes".into());
+        push_forward_bastion_args(&mut argv, conn, shkc);
         argv.push("-p".into());
         argv.push(conn.port.to_string());
         argv.push("-L".into());
         argv.push(format!(
-            "{bind_host}:{bind_port}:{remote_host}:{remote_port}"
+            "{}:{}:{}:{}",
+            format_forward_host(bind_host),
+            bind_port,
+            format_forward_host(remote_host),
+            remote_port
         ));
         argv.push("-N".into());
         argv.push("--".into());
         argv.push(format!("{}@{}", conn.user, conn.host));
         argv
     }
-}
 
-impl SubprocessTransport {
+    /// Build the argv for a remote port-forward session
+    /// (`ssh -N -o ExitOnForwardFailure=yes -R [bind:]remote_port:local_host:local_port`).
+    pub(crate) fn build_remote_forward_argv(
+        conn: &Connection,
+        remote_bind_host: &str,
+        remote_bind_port: u16,
+        local_host: &str,
+        local_port: u16,
+        shkc: &str,
+    ) -> Vec<String> {
+        let mut argv: Vec<String> = vec!["ssh".into()];
+        if conn.use_kerberos {
+            argv.push("-K".into());
+        }
+        if let Some(key) = &conn.key_path {
+            argv.push("-i".into());
+            argv.push(key.clone());
+        }
+        argv.push("-o".into());
+        argv.push(format!(
+            "StrictHostKeyChecking={}",
+            ssh_strict_host_key_value(shkc)
+        ));
+        argv.push("-o".into());
+        argv.push("ExitOnForwardFailure=yes".into());
+        push_forward_bastion_args(&mut argv, conn, shkc);
+        argv.push("-p".into());
+        argv.push(conn.port.to_string());
+        argv.push("-R".into());
+        argv.push(format_remote_forward_spec(
+            remote_bind_host,
+            remote_bind_port,
+            local_host,
+            local_port,
+        ));
+        argv.push("-N".into());
+        argv.push("--".into());
+        argv.push(format!("{}@{}", conn.user, conn.host));
+        argv
+    }
+
     /// Build the argv for a SOCKS5 dynamic proxy session (`ssh -D -N`).
     pub(crate) fn build_dynamic_argv(
         conn: &Connection,
@@ -437,11 +478,9 @@ impl SubprocessTransport {
             "StrictHostKeyChecking={}",
             ssh_strict_host_key_value(shkc)
         ));
-        if let Some(bastion) = &conn.bastion {
-            let bu = conn.bastion_user.as_deref().unwrap_or(&conn.user);
-            argv.push("-J".into());
-            argv.push(format!("{bu}@{bastion}"));
-        }
+        argv.push("-o".into());
+        argv.push("ExitOnForwardFailure=yes".into());
+        push_forward_bastion_args(&mut argv, conn, shkc);
         argv.push("-p".into());
         argv.push(conn.port.to_string());
         argv.push("-D".into());
@@ -449,11 +488,62 @@ impl SubprocessTransport {
         if bind_host == "127.0.0.1" || bind_host == "localhost" {
             argv.push(format!("{bind_port}"));
         } else {
-            argv.push(format!("{bind_host}:{bind_port}"));
+            argv.push(format!("{}:{bind_port}", format_forward_host(bind_host)));
         }
         argv.push("-N".into());
         argv.push("--".into());
         argv.push(format!("{}@{}", conn.user, conn.host));
         argv
+    }
+}
+
+/// Bracket raw IPv6 addresses for OpenSSH `-L`/`-R`/`-D` specs without double-bracketing.
+fn format_forward_host(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Format an OpenSSH `-R [bind:]remote_port:local_host:local_port` specification.
+fn format_remote_forward_spec(
+    remote_bind_host: &str,
+    remote_bind_port: u16,
+    local_host: &str,
+    local_port: u16,
+) -> String {
+    let bind = format_forward_host(remote_bind_host);
+    let local = format_forward_host(local_host);
+    if bind.is_empty() {
+        format!("{remote_bind_port}:{local}:{local_port}")
+    } else {
+        format!("{bind}:{remote_bind_port}:{local}:{local_port}")
+    }
+}
+
+/// Append jump-host / Kerberos bastion / cloud `ProxyCommand` routing flags for forwarding.
+fn push_forward_bastion_args(argv: &mut Vec<String>, conn: &Connection, shkc: &str) {
+    let Some(bastion) = &conn.bastion else {
+        return;
+    };
+    if let Some(cloud) = crate::services::transport::cloud::CloudTransport::parse(bastion) {
+        argv.push("-o".into());
+        argv.push(format!(
+            "ProxyCommand={}",
+            cloud.proxy_command(&conn.host, conn.port)
+        ));
+    } else if conn.use_kerberos {
+        // Propagate `-K` onto the jump hop; OpenSSH `-J` does not forward `-K` flags.
+        argv.push("-o".into());
+        argv.push(format!(
+            "ProxyCommand={}",
+            jump_proxy_command(conn, " -K -T", shkc, &HopOptions::default())
+        ));
+    } else {
+        let bu = conn.bastion_user.as_deref().unwrap_or(&conn.user);
+        argv.push("-J".into());
+        argv.push(format!("{bu}@{bastion}"));
     }
 }

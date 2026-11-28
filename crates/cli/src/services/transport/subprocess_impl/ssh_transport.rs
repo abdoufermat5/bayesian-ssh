@@ -15,9 +15,107 @@ use super::interactive::{
 };
 use super::process::{classify_ssh_failure, run_argv_limited, write_cert_files};
 use crate::services::transport::types::{
-    ExecOptions, ExecOutput, LimitedOutput, PtyIo, SftpSession, ShellHandle, SshTransport,
-    TransportError,
+    CappedBuf, ExecOptions, ExecOutput, ForwardHandle, LimitedOutput, PtyIo, SftpSession,
+    ShellHandle, SshTransport, TransportError,
 };
+
+const FORWARD_STDERR_CAP_BYTES: usize = 16 * 1024;
+const FORWARD_STDERR_SUMMARY_MAX_CHARS: usize = 1024;
+
+/// Collapse piped `ssh` stderr into a bounded single-line diagnostic summary.
+pub(super) fn summarize_ssh_stderr(stderr: &str) -> String {
+    let mut out = String::new();
+    for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.is_empty() {
+            out.push_str(" | ");
+        }
+        if out.len() + line.len() > FORWARD_STDERR_SUMMARY_MAX_CHARS {
+            let remain = FORWARD_STDERR_SUMMARY_MAX_CHARS.saturating_sub(out.len());
+            let truncated: String = line.chars().take(remain).collect();
+            out.push_str(&truncated);
+            break;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Spawn an `ssh -N` forwarding child, continuously drain stderr without blocking,
+/// and return a [`ForwardHandle`] that kills+reaps the child on cancel and reports
+/// exit diagnostics when the child terminates unexpectedly.
+fn spawn_forward_child(
+    argv: &[String],
+    agent_socket: Option<&std::path::Path>,
+) -> Result<ForwardHandle, TransportError> {
+    let (cmd_name, args) = argv
+        .split_first()
+        .ok_or_else(|| TransportError::Permanent(anyhow::anyhow!("empty argv")))?;
+
+    let mut child = prepare_ssh_command(cmd_name, agent_socket)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| TransportError::Permanent(anyhow::anyhow!("spawn {cmd_name}: {e}")))?;
+
+    let stderr_pipe = child.stderr.take();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<Result<(), TransportError>>();
+
+    let task = tokio::spawn(async move {
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = CappedBuf::new(Some(FORWARD_STDERR_CAP_BYTES));
+            if let Some(mut reader) = stderr_pipe {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match tokio::io::AsyncReadExt::read(&mut reader, &mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.push(&chunk[..n]),
+                    }
+                }
+            }
+            buf.into_vec()
+        });
+
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel_rx => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stderr_task.abort();
+                Ok(())
+            }
+            wait_res = child.wait() => {
+                let stderr_bytes = stderr_task.await.unwrap_or_default();
+                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+                let summary = summarize_ssh_stderr(&stderr_text);
+                match wait_res {
+                    Ok(status) => {
+                        let code = status.code().unwrap_or(-1);
+                        if summary.is_empty() {
+                            Err(TransportError::Permanent(anyhow::anyhow!(
+                                "ssh tunnel exited with status {code}"
+                            )))
+                        } else {
+                            Err(TransportError::Permanent(anyhow::anyhow!(
+                                "ssh tunnel exited with status {code}: {summary}"
+                            )))
+                        }
+                    }
+                    Err(e) => Err(TransportError::Permanent(anyhow::anyhow!(
+                        "ssh tunnel wait failed: {e}"
+                    ))),
+                }
+            }
+        };
+
+        let _ = exit_tx.send(outcome);
+    });
+
+    Ok(ForwardHandle::with_exit(task, cancel_tx, exit_rx))
+}
 
 #[async_trait]
 impl SshTransport for SubprocessTransport {
@@ -163,7 +261,7 @@ impl SshTransport for SubprocessTransport {
         bind_port: u16,
         remote_host: &str,
         remote_port: u16,
-    ) -> Result<crate::services::transport::types::ForwardHandle, TransportError> {
+    ) -> Result<ForwardHandle, TransportError> {
         let argv = Self::build_forward_argv(
             conn,
             bind_host,
@@ -172,29 +270,26 @@ impl SshTransport for SubprocessTransport {
             remote_port,
             &self.config.transport.strict_host_key_checking,
         );
-        let (cmd_name, args) = argv
-            .split_first()
-            .ok_or_else(|| TransportError::Permanent(anyhow::anyhow!("empty argv")))?;
+        spawn_forward_child(&argv, self.config.auth.agent_socket.as_deref())
+    }
 
-        let mut child = prepare_ssh_command(cmd_name, self.config.auth.agent_socket.as_deref())
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| TransportError::Permanent(anyhow::anyhow!("spawn: {e}")))?;
-
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            tokio::select! {
-                _ = cancel_rx => { let _ = child.kill().await; }
-                _ = child.wait() => {}
-            }
-        });
-
-        Ok(crate::services::transport::types::ForwardHandle::new(
-            task, cancel_tx,
-        ))
+    async fn forward_remote(
+        &self,
+        conn: &Connection,
+        remote_bind_host: &str,
+        remote_bind_port: u16,
+        local_host: &str,
+        local_port: u16,
+    ) -> Result<ForwardHandle, TransportError> {
+        let argv = Self::build_remote_forward_argv(
+            conn,
+            remote_bind_host,
+            remote_bind_port,
+            local_host,
+            local_port,
+            &self.config.transport.strict_host_key_checking,
+        );
+        spawn_forward_child(&argv, self.config.auth.agent_socket.as_deref())
     }
 
     async fn forward_dynamic(
@@ -202,36 +297,14 @@ impl SshTransport for SubprocessTransport {
         conn: &Connection,
         bind_host: &str,
         bind_port: u16,
-    ) -> Result<crate::services::transport::types::ForwardHandle, TransportError> {
+    ) -> Result<ForwardHandle, TransportError> {
         let argv = Self::build_dynamic_argv(
             conn,
             bind_host,
             bind_port,
             &self.config.transport.strict_host_key_checking,
         );
-        let (cmd_name, args) = argv
-            .split_first()
-            .ok_or_else(|| TransportError::Permanent(anyhow::anyhow!("empty argv")))?;
-
-        let mut child = prepare_ssh_command(cmd_name, self.config.auth.agent_socket.as_deref())
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| TransportError::Permanent(anyhow::anyhow!("spawn: {e}")))?;
-
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            tokio::select! {
-                _ = cancel_rx => { let _ = child.kill().await; }
-                _ = child.wait() => {}
-            }
-        });
-
-        Ok(crate::services::transport::types::ForwardHandle::new(
-            task, cancel_tx,
-        ))
+        spawn_forward_child(&argv, self.config.auth.agent_socket.as_deref())
     }
 
     async fn run_interactive(

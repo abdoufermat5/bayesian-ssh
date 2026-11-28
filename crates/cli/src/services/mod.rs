@@ -15,6 +15,7 @@ pub mod ssh;
 pub mod teams;
 pub mod transfer;
 pub mod transport;
+pub mod tunnel;
 pub mod upload;
 pub mod user_cert;
 

@@ -4,6 +4,7 @@
 //! Eligible connections (no kerberos, no bastion) use this path by default.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -26,6 +27,27 @@ use std::time::Duration;
 // Handler — processes server-side callbacks
 // ──────────────────────────────────────────────────────────────────────────────
 
+struct RemoteForwardTarget {
+    local_host: String,
+    local_port: u16,
+    active_conns: Arc<AtomicU32>,
+}
+
+struct ActiveConnGuard(Arc<AtomicU32>);
+
+impl ActiveConnGuard {
+    fn enter(counter: Arc<AtomicU32>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct ClientHandler {
     config: AppConfig,
     hostname: String,
@@ -33,6 +55,10 @@ struct ClientHandler {
     host_key_accepted: bool,
     /// No terminal output: a first-seen host key is logged, not printed.
     quiet: bool,
+    /// Local target for server-initiated `forwarded-tcpip` channels (`-R`).
+    remote_forward: Option<Arc<RemoteForwardTarget>>,
+    /// Fires when the underlying SSH session disconnects.
+    disconnect_tx: Option<tokio::sync::oneshot::Sender<String>>,
 }
 
 impl ClientHandler {
@@ -43,11 +69,32 @@ impl ClientHandler {
             port,
             host_key_accepted: false,
             quiet: false,
+            remote_forward: None,
+            disconnect_tx: None,
         }
     }
 
     fn quiet(mut self, quiet: bool) -> Self {
         self.quiet = quiet;
+        self
+    }
+
+    fn with_remote_forward(
+        mut self,
+        local_host: String,
+        local_port: u16,
+        active_conns: Arc<AtomicU32>,
+    ) -> Self {
+        self.remote_forward = Some(Arc::new(RemoteForwardTarget {
+            local_host,
+            local_port,
+            active_conns,
+        }));
+        self
+    }
+
+    fn with_disconnect_tx(mut self, tx: tokio::sync::oneshot::Sender<String>) -> Self {
+        self.disconnect_tx = Some(tx);
         self
     }
 }
@@ -199,6 +246,67 @@ impl client::Handler for ClientHandler {
             }
         }
     }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        originator_address: &str,
+        originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        let Some(target) = self.remote_forward.as_ref().map(Arc::clone) else {
+            warn!(
+                "Rejecting unexpected forwarded-tcpip channel from \
+                 {originator_address}:{originator_port} to {connected_address}:{connected_port}"
+            );
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+
+        let addr = (target.local_host.as_str(), target.local_port);
+        match tokio::net::TcpStream::connect(addr).await {
+            Ok(stream) => {
+                reply.accept().await;
+                let guard = ActiveConnGuard::enter(Arc::clone(&target.active_conns));
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    proxy_tcp_channel(stream, channel).await;
+                });
+            }
+            Err(e) => {
+                warn!(
+                    "forwarded-tcpip connect to {}:{} failed: {e}",
+                    target.local_host, target.local_port
+                );
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let msg = match &reason {
+            client::DisconnectReason::ReceivedDisconnect(info) => {
+                format!("remote disconnected: {info:?}")
+            }
+            client::DisconnectReason::Error(e) => format!("connection lost: {e}"),
+        };
+        if let Some(tx) = self.disconnect_tx.take() {
+            let _ = tx.send(msg);
+        }
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(e) => Err(e),
+        }
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -224,9 +332,19 @@ impl RusshTransport {
         quiet: bool,
         connect_timeout: Option<Duration>,
     ) -> Result<Handle<ClientHandler>, TransportError> {
-        let russh_config = Arc::new(client::Config::default());
         let handler =
             ClientHandler::new(self.config.clone(), conn.host.clone(), conn.port).quiet(quiet);
+        self.connect_with_handler(conn, handler, connect_timeout)
+            .await
+    }
+
+    async fn connect_with_handler(
+        &self,
+        conn: &Connection,
+        handler: ClientHandler,
+        connect_timeout: Option<Duration>,
+    ) -> Result<Handle<ClientHandler>, TransportError> {
+        let russh_config = Arc::new(client::Config::default());
         let connect = client::connect(russh_config, (conn.host.as_str(), conn.port), handler);
         let res = match connect_timeout {
             Some(t) => tokio::time::timeout(t, connect).await.map_err(|_| {
@@ -716,12 +834,13 @@ impl SshTransport for RusshTransport {
         remote_host: &str,
         remote_port: u16,
     ) -> Result<crate::services::transport::types::ForwardHandle, TransportError> {
-        use std::sync::Arc;
         use tokio::net::TcpListener;
         use tokio::sync::Mutex;
-        use tracing::warn;
 
-        let mut handle = self.connect(conn).await?;
+        let (disconnect_tx, mut disconnect_rx) = tokio::sync::oneshot::channel::<String>();
+        let handler = ClientHandler::new(self.config.clone(), conn.host.clone(), conn.port)
+            .with_disconnect_tx(disconnect_tx);
+        let mut handle = self.connect_with_handler(conn, handler, None).await?;
         self.authenticate(&mut handle, conn).await.and_then(|ok| {
             if ok {
                 Ok(())
@@ -736,18 +855,35 @@ impl SshTransport for RusshTransport {
 
         // Wrap handle in Arc<Mutex> so it can be shared across per-connection tasks.
         let ssh = Arc::new(Mutex::new(handle));
+        let active_conns = Arc::new(AtomicU32::new(0));
+        let active_for_loop = Arc::clone(&active_conns);
         let remote_host = remote_host.to_string();
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<Result<(), TransportError>>();
 
         let task = tokio::spawn(async move {
-            loop {
+            let outcome = loop {
                 tokio::select! {
                     biased;
-                    _ = &mut cancel_rx => break,
+                    _ = &mut cancel_rx => break Ok(()),
+                    reason = &mut disconnect_rx => {
+                        let msg = reason.unwrap_or_else(|_| "SSH session closed".to_string());
+                        break Err(TransportError::Permanent(anyhow!(
+                            "local forward disconnected: {msg}"
+                        )));
+                    }
                     result = listener.accept() => {
-                        let Ok((stream, peer_addr)) = result else { break };
+                        let (stream, peer_addr) = match result {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                break Err(TransportError::Permanent(anyhow!(
+                                    "local forward accept failed: {e}"
+                                )));
+                            }
+                        };
                         let ssh2 = Arc::clone(&ssh);
                         let rhost = remote_host.clone();
+                        let counter = Arc::clone(&active_for_loop);
                         tokio::spawn(async move {
                             let channel = {
                                 let guard = ssh2.lock().await;
@@ -759,22 +895,104 @@ impl SshTransport for RusshTransport {
                                 ).await
                             };
                             match channel {
-                                Ok(chan) => proxy_tcp_channel(stream, chan).await,
+                                Ok(chan) => {
+                                    let _guard = ActiveConnGuard::enter(counter);
+                                    proxy_tcp_channel(stream, chan).await;
+                                }
                                 Err(e) => warn!("direct-tcpip open failed: {e}"),
                             }
                         });
                     }
                 }
-            }
+            };
             let guard = ssh.lock().await;
             let _ = guard
                 .disconnect(russh::Disconnect::ByApplication, "", "en")
                 .await;
+            let _ = exit_tx.send(outcome);
         });
 
-        Ok(crate::services::transport::types::ForwardHandle::new(
-            task, cancel_tx,
-        ))
+        Ok(
+            crate::services::transport::types::ForwardHandle::with_exit(task, cancel_tx, exit_rx)
+                .with_active_conns(active_conns),
+        )
+    }
+
+    async fn forward_remote(
+        &self,
+        conn: &Connection,
+        remote_bind_host: &str,
+        remote_bind_port: u16,
+        local_host: &str,
+        local_port: u16,
+    ) -> Result<crate::services::transport::types::ForwardHandle, TransportError> {
+        let active_conns = Arc::new(AtomicU32::new(0));
+        let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel::<String>();
+        let handler = ClientHandler::new(self.config.clone(), conn.host.clone(), conn.port)
+            .with_remote_forward(
+                local_host.to_string(),
+                local_port,
+                Arc::clone(&active_conns),
+            )
+            .with_disconnect_tx(disconnect_tx);
+
+        let mut handle = self.connect_with_handler(conn, handler, None).await?;
+        self.authenticate(&mut handle, conn).await.and_then(|ok| {
+            if ok {
+                Ok(())
+            } else {
+                Err(TransportError::Permanent(anyhow!("Authentication failed")))
+            }
+        })?;
+
+        let bind_addr = remote_bind_host
+            .trim()
+            .trim_matches(['[', ']'])
+            .to_string();
+        let bound_port = handle
+            .tcpip_forward(bind_addr.clone(), u32::from(remote_bind_port))
+            .await
+            .map_err(|e| match e {
+                russh::Error::RequestDenied => TransportError::Permanent(anyhow!(
+                    "remote port forwarding failed for {bind_addr}:{remote_bind_port} (request denied)"
+                )),
+                other => TransportError::Permanent(anyhow!(
+                    "remote port forwarding failed for {bind_addr}:{remote_bind_port}: {other}"
+                )),
+            })?;
+        let cancel_port = if remote_bind_port == 0 && bound_port > 0 {
+            bound_port
+        } else {
+            u32::from(remote_bind_port)
+        };
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<Result<(), TransportError>>();
+
+        let task = tokio::spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel_rx => {
+                    let _ = handle.cancel_tcpip_forward(bind_addr, cancel_port).await;
+                    let _ = handle
+                        .disconnect(russh::Disconnect::ByApplication, "", "en")
+                        .await;
+                    Ok(())
+                }
+                reason = disconnect_rx => {
+                    let msg = reason.unwrap_or_else(|_| "SSH session closed".to_string());
+                    Err(TransportError::Permanent(anyhow!(
+                        "remote forward disconnected: {msg}"
+                    )))
+                }
+            };
+            let _ = exit_tx.send(outcome);
+        });
+
+        Ok(
+            crate::services::transport::types::ForwardHandle::with_exit(task, cancel_tx, exit_rx)
+                .with_active_conns(active_conns),
+        )
     }
 
     async fn forward_dynamic(
@@ -783,12 +1001,13 @@ impl SshTransport for RusshTransport {
         bind_host: &str,
         bind_port: u16,
     ) -> Result<crate::services::transport::types::ForwardHandle, TransportError> {
-        use std::sync::Arc;
         use tokio::net::TcpListener;
         use tokio::sync::Mutex;
-        use tracing::warn;
 
-        let mut handle = self.connect(conn).await?;
+        let (disconnect_tx, mut disconnect_rx) = tokio::sync::oneshot::channel::<String>();
+        let handler = ClientHandler::new(self.config.clone(), conn.host.clone(), conn.port)
+            .with_disconnect_tx(disconnect_tx);
+        let mut handle = self.connect_with_handler(conn, handler, None).await?;
         self.authenticate(&mut handle, conn).await.and_then(|ok| {
             if ok {
                 Ok(())
@@ -802,16 +1021,33 @@ impl SshTransport for RusshTransport {
             .map_err(|e| TransportError::Permanent(anyhow!("bind {bind_host}:{bind_port}: {e}")))?;
 
         let ssh = Arc::new(Mutex::new(handle));
+        let active_conns = Arc::new(AtomicU32::new(0));
+        let active_for_loop = Arc::clone(&active_conns);
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<Result<(), TransportError>>();
 
         let task = tokio::spawn(async move {
-            loop {
+            let outcome = loop {
                 tokio::select! {
                     biased;
-                    _ = &mut cancel_rx => break,
+                    _ = &mut cancel_rx => break Ok(()),
+                    reason = &mut disconnect_rx => {
+                        let msg = reason.unwrap_or_else(|_| "SSH session closed".to_string());
+                        break Err(TransportError::Permanent(anyhow!(
+                            "dynamic proxy disconnected: {msg}"
+                        )));
+                    }
                     result = listener.accept() => {
-                        let Ok((stream, peer_addr)) = result else { break };
+                        let (stream, peer_addr) = match result {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                break Err(TransportError::Permanent(anyhow!(
+                                    "dynamic proxy accept failed: {e}"
+                                )));
+                            }
+                        };
                         let ssh2 = Arc::clone(&ssh);
+                        let counter = Arc::clone(&active_for_loop);
                         tokio::spawn(async move {
                             use crate::services::transport::socks5;
                             let mut stream = stream;
@@ -829,6 +1065,7 @@ impl SshTransport for RusshTransport {
                                     match channel {
                                         Ok(chan) => {
                                             if socks5::send_reply(&mut stream, socks5::REP_SUCCEEDED).await.is_ok() {
+                                                let _guard = ActiveConnGuard::enter(counter);
                                                 proxy_tcp_channel(stream, chan).await;
                                             }
                                         }
@@ -843,16 +1080,18 @@ impl SshTransport for RusshTransport {
                         });
                     }
                 }
-            }
+            };
             let guard = ssh.lock().await;
             let _ = guard
                 .disconnect(russh::Disconnect::ByApplication, "", "en")
                 .await;
+            let _ = exit_tx.send(outcome);
         });
 
-        Ok(crate::services::transport::types::ForwardHandle::new(
-            task, cancel_tx,
-        ))
+        Ok(
+            crate::services::transport::types::ForwardHandle::with_exit(task, cancel_tx, exit_rx)
+                .with_active_conns(active_conns),
+        )
     }
 
     async fn run_interactive(

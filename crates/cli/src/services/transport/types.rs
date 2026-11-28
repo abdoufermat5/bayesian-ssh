@@ -1,6 +1,8 @@
 use crate::models::Connection;
 use async_trait::async_trait;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
@@ -156,20 +158,89 @@ impl ShellHandle {
     }
 }
 
-/// Handle to an active local-forward tunnel.
+/// Handle to an active port-forward or dynamic SOCKS5 tunnel.
 ///
 /// Dropping the handle does NOT stop the tunnel — call [`ForwardHandle::cancel`] explicitly.
 pub struct ForwardHandle {
-    task: tokio::task::JoinHandle<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
     cancel_tx: Option<oneshot::Sender<()>>,
+    exit_rx: Option<oneshot::Receiver<Result<(), TransportError>>>,
+    active_conns: Option<Arc<AtomicU32>>,
 }
 
 impl ForwardHandle {
     pub fn new(task: tokio::task::JoinHandle<()>, cancel_tx: oneshot::Sender<()>) -> Self {
         Self {
-            task,
+            task: Some(task),
             cancel_tx: Some(cancel_tx),
+            exit_rx: None,
+            active_conns: None,
         }
+    }
+
+    /// Construct a handle that reports its terminal exit status over `exit_rx`.
+    pub fn with_exit(
+        task: tokio::task::JoinHandle<()>,
+        cancel_tx: oneshot::Sender<()>,
+        exit_rx: oneshot::Receiver<Result<(), TransportError>>,
+    ) -> Self {
+        Self {
+            task: Some(task),
+            cancel_tx: Some(cancel_tx),
+            exit_rx: Some(exit_rx),
+            active_conns: None,
+        }
+    }
+
+    /// Attach a live counter of active proxied connections for this tunnel.
+    pub fn with_active_conns(mut self, counter: Arc<AtomicU32>) -> Self {
+        self.active_conns = Some(counter);
+        self
+    }
+
+    /// Current number of active forwarded connections (0 when not tracked).
+    pub fn active_conns(&self) -> u32 {
+        self.active_conns
+            .as_ref()
+            .map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+
+    /// True if the background tunnel task has already terminated.
+    pub fn is_finished(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+    }
+
+    /// Wait until the tunnel task terminates on its own.
+    ///
+    /// Cancel-safe: if dropped while pending (for example inside `tokio::select!`),
+    /// the underlying task and cancel channel remain intact so [`Self::cancel`] can
+    /// still tear down and join the tunnel cleanly.
+    pub async fn wait(&mut self) -> Result<(), TransportError> {
+        if let Some(rx) = self.exit_rx.as_mut() {
+            let res = rx.await;
+            self.exit_rx = None;
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
+            }
+            return match res {
+                Ok(status) => status,
+                Err(_) => Err(TransportError::permanent(anyhow::anyhow!(
+                    "tunnel task exited unexpectedly"
+                ))),
+            };
+        }
+        if let Some(task) = self.task.as_mut() {
+            let res = task.await;
+            self.task = None;
+            if let Err(e) = res {
+                return Err(TransportError::permanent(anyhow::anyhow!(
+                    "tunnel task panicked: {e}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Signal the tunnel to stop and await clean shutdown.
@@ -177,7 +248,9 @@ impl ForwardHandle {
         if let Some(tx) = self.cancel_tx.take() {
             let _ = tx.send(());
         }
-        let _ = self.task.await;
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
     }
 }
 
@@ -318,6 +391,23 @@ pub trait SshTransport: Send + Sync {
         remote_host: &str,
         remote_port: u16,
     ) -> Result<ForwardHandle, TransportError>;
+
+    /// Open a remote TCP port forward (`-R`): connections arriving at
+    /// `remote_bind_host:remote_bind_port` on the remote host are tunnelled
+    /// through SSH to `local_host:local_port`.
+    async fn forward_remote(
+        &self,
+        _conn: &Connection,
+        _remote_bind_host: &str,
+        _remote_bind_port: u16,
+        _local_host: &str,
+        _local_port: u16,
+    ) -> Result<ForwardHandle, TransportError> {
+        Err(TransportError::permanent(anyhow::anyhow!(
+            "{} transport does not support remote port forwarding",
+            self.name()
+        )))
+    }
 
     /// Open a SOCKS5 dynamic proxy: the local listener at `bind_host:bind_port`
     /// acts as a SOCKS5 server; each CONNECT request is forwarded through the
