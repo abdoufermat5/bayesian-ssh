@@ -60,7 +60,7 @@ pub fn ca_dir(config: &AppConfig) -> PathBuf {
     super::ai_dir(config).join("ca")
 }
 
-fn sealed_path(config: &AppConfig) -> PathBuf {
+pub(super) fn sealed_path(config: &AppConfig) -> PathBuf {
     ca_dir(config).join(CA_SEALED_FILE)
 }
 
@@ -108,7 +108,9 @@ pub fn init_ca(config: &AppConfig, passphrase: Option<&str>) -> Result<String> {
     match passphrase.filter(|p| !p.is_empty()) {
         Some(pass) => {
             let sealed = crypto::encrypt_data(pem.as_bytes(), pass)?;
-            write_private_file(&sealed_path(config), &sealed)?;
+            let path = sealed_path(config);
+            write_private_file(&path, &sealed)?;
+            super::cert_cache::invalidate_path(&path);
         }
         None => write_private_file(&plain_path(config), pem.as_bytes())?,
     }
@@ -149,37 +151,31 @@ fn load_ca(config: &AppConfig) -> Result<PrivateKey> {
     load_ca_with(config, std::env::var(CA_PASSPHRASE_ENV).ok())
 }
 
+pub(super) fn load_plain_ca(config: &AppConfig) -> Result<PrivateKey> {
+    let path = plain_path(config);
+    if !path.is_file() {
+        bail!("no local CA yet: run `bssh ai ca init`");
+    }
+    check_private_mode(&path)?;
+    let pem =
+        Zeroizing::new(std::fs::read(&path).with_context(|| format!("read {}", path.display()))?);
+    super::cert_cache::parse_ca_pem(&pem)
+}
+
 /// [`load_ca`] with the [`CA_PASSPHRASE_ENV`] value passed in.
 fn load_ca_with(config: &AppConfig, passphrase: Option<String>) -> Result<PrivateKey> {
     let sealed = sealed_path(config);
-    let key = if sealed.is_file() {
-        let pass = passphrase
-            .filter(|p| !p.is_empty())
-            .map(Zeroizing::new)
-            .ok_or_else(|| {
-                anyhow!("the CA key is sealed: set {CA_PASSPHRASE_ENV} so bssh can open it")
-            })?;
-        let blob = std::fs::read(&sealed).with_context(|| format!("read {}", sealed.display()))?;
-        let pem = Zeroizing::new(
-            crypto::decrypt_data(&blob, &pass)
-                .context("could not open the CA key (wrong passphrase?)")?,
-        );
-        PrivateKey::from_openssh(&*pem).map_err(|e| anyhow!("CA key is corrupt: {e}"))?
-    } else {
-        let path = plain_path(config);
-        if !path.is_file() {
-            bail!("no local CA yet: run `bssh ai ca init`");
-        }
-        check_private_mode(&path)?;
-        let pem = Zeroizing::new(
-            std::fs::read(&path).with_context(|| format!("read {}", path.display()))?,
-        );
-        PrivateKey::from_openssh(&*pem).map_err(|e| anyhow!("CA key is corrupt: {e}"))?
-    };
-    if key.is_encrypted() {
-        bail!("the CA key file is passphrase-encrypted; bssh expects its own sealed format");
+    if !sealed.is_file() {
+        return load_plain_ca(config);
     }
-    Ok(key)
+    let pass = passphrase
+        .filter(|p| !p.is_empty())
+        .map(Zeroizing::new)
+        .ok_or_else(|| {
+            anyhow!("the CA key is sealed: set {CA_PASSPHRASE_ENV} so bssh can open it")
+        })?;
+    let pem = super::cert_cache::load_sealed_pem(&sealed, &pass)?;
+    super::cert_cache::parse_ca_pem(&pem)
 }
 
 /// Issue a certificate for `bssh-agent` with `force-command`, no PTY/forwarding.

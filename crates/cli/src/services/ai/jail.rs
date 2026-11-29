@@ -34,7 +34,7 @@ pub const HELPER_REL_PATH: &str = ".local/bin/bssh-jail";
 pub const EXIT_NO_JAIL: i32 = 126;
 
 /// Read-only paths every program needs to start and run basic diagnostics.
-const SYSTEM_READ_PATHS: &[&str] = &[
+pub(super) const SYSTEM_READ_PATHS: &[&str] = &[
     "/usr",
     "/bin",
     "/sbin",
@@ -137,7 +137,7 @@ fn literal_path(p: &str) -> Option<String> {
     (root == normalized && root != "/").then_some(root)
 }
 
-fn quoted_list(paths: &[String]) -> String {
+pub(super) fn quoted_list(paths: &[String]) -> String {
     paths
         .iter()
         .map(|p| shell_quote(p))
@@ -145,7 +145,7 @@ fn quoted_list(paths: &[String]) -> String {
         .join(" ")
 }
 
-fn user_roots(spec: &JailSpec) -> Vec<String> {
+pub(super) fn user_roots(spec: &JailSpec) -> Vec<String> {
     let mut roots: Vec<String> = spec
         .read_paths
         .iter()
@@ -314,14 +314,13 @@ pub async fn probe_with_agent(
         timeout: Duration::from_secs(50),
         max_output_bytes: 8192,
     };
-    let mut script = String::new();
-    for kind in [JailKind::Landlock, JailKind::Bubblewrap] {
-        script.push_str(&wrap(kind, &[], &tagged_trial(kind))?);
-        script.push_str("; ");
-    }
-    script.push_str(&format!(
-        "if id -u bssh-agent >/dev/null 2>&1; then echo {AGENT_YES}; else echo {AGENT_NO}; fi"
-    ));
+    let landlock = super::jail_caps::wrap_landlock_probe(&tagged_trial(JailKind::Landlock))?;
+    let bw = JailKind::Bubblewrap;
+    let bwrap = wrap(bw, &[], &tagged_trial(bw))?;
+    let script = format!(
+        "{landlock}; {bwrap}; \
+         if id -u bssh-agent >/dev/null 2>&1; then echo {AGENT_YES}; else echo {AGENT_NO}; fi"
+    );
     let res = exec.exec(conn, &script, ExecMode::Plain, limits).await?;
     if res.timed_out {
         anyhow::bail!("enforcement probe timed out");
@@ -331,6 +330,7 @@ pub async fn probe_with_agent(
         anyhow::bail!("enforcement probe output was cut off");
     }
     let jail = if tagged_trial_works(&res.stdout, JailKind::Landlock) {
+        super::jail_caps::record_from_probe_output(conn, &res.stdout);
         JailKind::Landlock
     } else if tagged_trial_works(&res.stdout, JailKind::Bubblewrap) {
         JailKind::Bubblewrap

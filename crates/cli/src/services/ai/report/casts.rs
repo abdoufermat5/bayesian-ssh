@@ -3,7 +3,22 @@
 use crate::config::AppConfig;
 use crate::services::ai::types::ExecResult;
 use crate::services::recording::{Recorder, recordings_dir};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Minimum time between automatic `recordings/` prune scans per directory.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Cap tracked directories so temporary test paths do not accumulate indefinitely.
+const MAX_TRACKED_DIRS: usize = 64;
+
+static LAST_PRUNE: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+
+fn last_prune_map() -> &'static Mutex<HashMap<PathBuf, Instant>> {
+    LAST_PRUNE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// The file-name form of a run or call id.
 pub fn safe_part(s: &str) -> String {
@@ -75,6 +90,40 @@ fn prune_ai_casts(config: &AppConfig) {
     }
 }
 
+/// Throttled wrapper around [`prune_ai_casts`] used by [`record_output`].
+///
+/// Runs immediately on the first call for a given recordings directory, then at
+/// most once per `interval`. Returns `true` when a prune scan ran.
+fn maybe_prune_ai_casts_at(config: &AppConfig, interval: Duration, now: Instant) -> bool {
+    if config.recording.retention_days == 0 {
+        return false;
+    }
+    let dir = recordings_dir(config);
+    {
+        let mut map = last_prune_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = map.get(&dir)
+            && now.saturating_duration_since(*last) < interval
+        {
+            return false;
+        }
+        if map.len() >= MAX_TRACKED_DIRS && !map.contains_key(&dir) {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < interval);
+            if map.len() >= MAX_TRACKED_DIRS
+                && let Some(oldest) = map.iter().min_by_key(|(_, ts)| *ts).map(|(p, _)| p.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(dir, now);
+    }
+    prune_ai_casts(config);
+    true
+}
+
+fn maybe_prune_ai_casts(config: &AppConfig) {
+    let _ = maybe_prune_ai_casts_at(config, PRUNE_INTERVAL, Instant::now());
+}
+
 /// Store the output of one call as an asciicast recording when `ai.record_output` is on.
 pub fn record_output(
     config: &AppConfig,
@@ -86,7 +135,7 @@ pub fn record_output(
     if !config.ai.record_output {
         return Ok(());
     }
-    prune_ai_casts(config);
+    maybe_prune_ai_casts(config);
     let path = cast_path(config, run_id, call_id);
     let title = format!("ai {run_id} {call_id}: {command}");
     let mut rec = Recorder::create(
@@ -121,4 +170,69 @@ pub fn record_output(
     rec.output(&format!("{status}{trunc}\r\n"));
     rec.finish();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_in(dir: &std::path::Path, retention_days: u32) -> AppConfig {
+        let mut cfg = AppConfig {
+            database_path: dir.join("bssh.db"),
+            ..AppConfig::default()
+        };
+        cfg.recording.retention_days = retention_days;
+        cfg
+    }
+
+    #[test]
+    fn maybe_prune_throttles_per_directory_and_runs_after_interval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = config_in(tmp.path(), 7);
+        let dir = recordings_dir(&cfg);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let t0 = Instant::now();
+        // First call for this directory prunes immediately.
+        assert!(maybe_prune_ai_casts_at(&cfg, PRUNE_INTERVAL, t0));
+        // Immediate follow-up within the interval is throttled.
+        assert!(!maybe_prune_ai_casts_at(
+            &cfg,
+            PRUNE_INTERVAL,
+            t0 + Duration::from_secs(10),
+        ));
+        assert!(!maybe_prune_ai_casts_at(
+            &cfg,
+            PRUNE_INTERVAL,
+            t0 + Duration::from_secs(59),
+        ));
+        // Once the interval elapses, pruning runs again.
+        assert!(maybe_prune_ai_casts_at(
+            &cfg,
+            PRUNE_INTERVAL,
+            t0 + PRUNE_INTERVAL,
+        ));
+        // And is throttled again right after.
+        assert!(!maybe_prune_ai_casts_at(
+            &cfg,
+            PRUNE_INTERVAL,
+            t0 + PRUNE_INTERVAL + Duration::from_secs(1),
+        ));
+
+        // A different directory has its own independent throttle slot.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let cfg2 = config_in(tmp2.path(), 7);
+        assert!(maybe_prune_ai_casts_at(&cfg2, PRUNE_INTERVAL, t0));
+    }
+
+    #[test]
+    fn retention_zero_short_circuits_without_scanning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = config_in(tmp.path(), 0);
+        assert!(!maybe_prune_ai_casts_at(
+            &cfg,
+            PRUNE_INTERVAL,
+            Instant::now(),
+        ));
+    }
 }
