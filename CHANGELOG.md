@@ -7,7 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.18.0] - 2026-11-29
+## [2.18.1] - 2026-11-29
+
+### Changed
+- **Faster SSH transports, tunnels and SFTP.** The built-in client disables Nagle, uses an 8 MiB flow-control window and 30 s keepalives; `-L`/`-D` tunnels open channels concurrently (no session-wide lock) with `TCP_NODELAY` and 64 KiB copy buffers; SFTP reads and uploads use full 255 KiB RPCs; download progress is throttled; `known_hosts` is parsed once per change.
+- **Faster CLI startup and queries.** Commands that need no async work run without a Tokio runtime (completions skip config loading), each command opens the database once, `groups`/`source sync`/`tunnel list` fetch only what they show, exact names and aliases skip fuzzy search, imports run in one transaction, and session-recording and per-source lookups use indexes.
+- **Faster AI agent runs.** The sealed CA key and per-host Landlock capabilities are cached, concurrent calls to a cold host share one enforcement probe, `run_many` probes hosts in parallel, and `fetch_artifact` streams one SFTP read (or 2 MiB windows over `ssh`) instead of a round trip per 256 KiB.
+- **More responsive desktop app.** Blocking IPC commands run on the blocking pool, file pickers are async, the detached-terminal replay buffer is a fixed byte ring, the terminal output path does less work per chunk, dialogs and AI run events load on demand, and startup avoids duplicate polls and an unused font.
+
+### Fixed
+- **Desktop app after a database restore.** A pooled connection could keep the replaced database file open, showing old data and losing writes until restart; connections are now checked against the file on disk and closed when idle.
+- **`fetch_artifact` over `ssh`.** Files larger than about 230 KiB were rejected as "output was cut off" because base64 line breaks were not counted.
+
 
 ### Added
 - **Cloud-native SSH transports, inventory & user certificates.** Added cloud transport support (route chips, transport selector, and cloud inventory sources) and OpenSSH user certificate inspection with expiry alerts across CLI and Desktop.
