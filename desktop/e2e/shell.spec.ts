@@ -83,4 +83,22 @@ test.describe("app shell", () => {
     await page.getByRole("button", { name: "About Bayesian SSH" }).click();
     await expect(page.getByRole("dialog", { name: "About Bayesian SSH" })).toBeVisible();
   });
+
+  test("suppresses native webview context menu on chrome while preserving editable inputs", async ({ app, page }) => {
+    await app.gotoApp();
+
+    const chromePrevented = await page.locator(".sidebar").evaluate((el) => {
+      const evt = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+      el.dispatchEvent(evt);
+      return evt.defaultPrevented;
+    });
+    expect(chromePrevented).toBe(true);
+
+    const inputPrevented = await page.locator("input[placeholder*='Filter'], input[type='search'], input[type='text']").first().evaluate((el) => {
+      const evt = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+      el.dispatchEvent(evt);
+      return evt.defaultPrevented;
+    });
+    expect(inputPrevented).toBe(false);
+  });
 });
