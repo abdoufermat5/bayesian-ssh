@@ -27,6 +27,22 @@ use crate::services::transport::types::{
 };
 use handler::ClientHandler;
 
+/// Tuned `russh` client configuration.
+///
+/// - `nodelay`: disables Nagle's algorithm to avoid 40–200ms delayed-ACK stalls
+///   on interactive shells, tunnels, and SFTP RPCs.
+/// - `window_size`: 8 MiB flow-control window for high-BDP links.
+/// - `keepalive_interval` / `keepalive_max`: detect dead peers after ~90s.
+pub(super) fn build_client_config() -> client::Config {
+    client::Config {
+        nodelay: true,
+        window_size: 8 * 1024 * 1024,
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
+        ..client::Config::default()
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // RusshTransport
 // ──────────────────────────────────────────────────────────────────────────────
@@ -62,7 +78,7 @@ impl RusshTransport {
         handler: ClientHandler,
         connect_timeout: Option<Duration>,
     ) -> Result<Handle<ClientHandler>, TransportError> {
-        let russh_config = Arc::new(client::Config::default());
+        let russh_config = Arc::new(build_client_config());
         let connect = client::connect(russh_config, (conn.host.as_str(), conn.port), handler);
         let res = match connect_timeout {
             Some(t) => tokio::time::timeout(t, connect).await.map_err(|_| {
@@ -171,5 +187,19 @@ impl SshTransport for RusshTransport {
         recorder: Option<SharedRecorder>,
     ) -> Result<i32, TransportError> {
         self.run_interactive_impl(conn, recorder).await
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn client_config_enables_nodelay_window_and_keepalive() {
+        let cfg = build_client_config();
+        assert!(cfg.nodelay);
+        assert_eq!(cfg.window_size, 8 * 1024 * 1024);
+        assert_eq!(cfg.keepalive_interval, Some(Duration::from_secs(30)));
+        assert_eq!(cfg.keepalive_max, 3);
     }
 }

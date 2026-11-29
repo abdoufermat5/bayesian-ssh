@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::fs;
@@ -21,8 +22,11 @@ use crate::services::transport::{
     ExecOptions, RusshTransport, SshTransport, TransportError, TransportKind, pick_kind,
 };
 
-const CHUNK_SIZE: usize = 256 * 1024; // 256 KiB
+/// Matches `russh_sftp`'s `MAX_WRITE_LENGTH` (255 KiB) so each upload chunk
+/// fits into a single `SSH_FXP_WRITE` RPC without splitting.
+const CHUNK_SIZE: usize = 261_120;
 const CHANNEL_CAP: usize = 16; // outstanding chunks in flight
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 pub type ProgressFn = Box<dyn Fn(u64, Option<u64>) + Send + Sync + 'static>;
 
@@ -250,6 +254,8 @@ impl TransferService {
 
         let mut file = open_no_follow_create(&temp_path).await?;
         let mut bytes_received: u64 = 0;
+        let mut last_emit: Option<Instant> = None;
+        let mut pending_progress = false;
         while let Some(chunk) = rx.recv().await {
             if let Err(e) = file.write_all(&chunk).await {
                 // Best-effort cleanup so we don't leave a half-written
@@ -259,9 +265,20 @@ impl TransferService {
             }
             bytes_received += chunk.len() as u64;
             if let Some(ref cb) = progress {
-                cb(bytes_received, remote_size);
+                let is_final = remote_size.is_some_and(|t| bytes_received >= t);
+                let ready = is_final || last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL);
+                if ready {
+                    cb(bytes_received, remote_size);
+                    last_emit = Some(Instant::now());
+                    pending_progress = false;
+                } else {
+                    pending_progress = true;
+                }
             }
             debug!("download progress: {bytes_received}");
+        }
+        if pending_progress && let Some(ref cb) = progress {
+            cb(bytes_received, remote_size);
         }
 
         if let Err(e) = file.flush().await {
@@ -734,39 +751,4 @@ async fn open_no_follow_create(path: &Path) -> Result<tokio::fs::File> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{is_plain_file_name, partial_path, reject_traversal};
-    use std::path::Path;
-
-    #[test]
-    fn remote_names_must_be_single_components() {
-        assert!(is_plain_file_name("report.txt"));
-        assert!(is_plain_file_name("..hidden"));
-        assert!(!is_plain_file_name(""));
-        assert!(!is_plain_file_name("."));
-        assert!(!is_plain_file_name(".."));
-        assert!(!is_plain_file_name("../../.bashrc"));
-        assert!(!is_plain_file_name("/etc/cron.d/x"));
-        assert!(!is_plain_file_name("a\\b"));
-    }
-
-    #[test]
-    fn partial_paths_are_unique_siblings() {
-        let a = partial_path(Path::new("/dl/file.bin"));
-        let b = partial_path(Path::new("/dl/file.bin"));
-        assert_ne!(a, b);
-        assert_eq!(a.parent(), Some(Path::new("/dl")));
-        assert!(a.to_string_lossy().ends_with(".bssh-partial"));
-    }
-
-    #[test]
-    fn rejects_traversal_segments() {
-        assert!(reject_traversal("../etc/passwd").is_err());
-        assert!(reject_traversal("/foo/../bar").is_err());
-        assert!(reject_traversal("foo\\..\\bar").is_err());
-        assert!(reject_traversal("/absolute/path").is_ok());
-        assert!(reject_traversal("relative/path").is_ok());
-        assert!(reject_traversal("..hidden").is_ok()); // not a traversal
-        assert!(reject_traversal("a..b").is_ok()); // not a segment
-    }
-}
+mod tests;
