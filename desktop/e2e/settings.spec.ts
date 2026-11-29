@@ -192,7 +192,7 @@ test.describe("settings", () => {
     );
   });
 
-  test("appearance density switches data-density on html and persists", async ({ app, page }) => {
+  test("appearance density switches data-density on html, updates layout metrics, and persists", async ({ app, page }) => {
     await openSettings(app, page);
     await openSection(page, "Appearance");
 
@@ -201,12 +201,22 @@ test.describe("settings", () => {
     await expect(page.getByRole("radio", { name: "Comfortable" })).toHaveAttribute("aria-checked", "true");
     expect(await page.evaluate(() => document.documentElement.dataset.density)).toBe("comfortable");
 
+    const measureShell = () =>
+      page.evaluate(() => ({
+        nav: document.querySelector(".nav-item")!.getBoundingClientRect().height,
+        settingRow: document.querySelector(".setting-row")!.getBoundingClientRect().height,
+      }));
+    const comfortable = await measureShell();
+
     await page.getByRole("radio", { name: "Compact" }).click();
     await expect(page.getByRole("radio", { name: "Compact" })).toHaveAttribute("aria-checked", "true");
     expect(await page.evaluate(() => document.documentElement.dataset.density)).toBe("compact");
     expect((await app.ipcCalls("save_desktop_settings")).at(-1)).toMatchObject({
       settings: { density: "compact" },
     });
+    const compact = await measureShell();
+    expect(compact.nav).toBeLessThan(comfortable.nav);
+    expect(compact.settingRow).toBeLessThan(comfortable.settingRow);
 
     await page.getByRole("radio", { name: "Spacious" }).click();
     await expect(page.getByRole("radio", { name: "Spacious" })).toHaveAttribute("aria-checked", "true");
@@ -214,6 +224,14 @@ test.describe("settings", () => {
     expect((await app.ipcCalls("save_desktop_settings")).at(-1)).toMatchObject({
       settings: { density: "spacious" },
     });
+    const spacious = await measureShell();
+    expect(spacious.nav).toBeGreaterThan(comfortable.nav);
+    expect(spacious.settingRow).toBeGreaterThan(comfortable.settingRow);
+
+    // Table rows across views follow --row-height (48px in spacious).
+    await app.nav("Console");
+    const hostRowHeight = await page.locator("tr[data-host-row] td").first().evaluate((el) => el.getBoundingClientRect().height);
+    expect(hostRowHeight).toBeGreaterThanOrEqual(47);
   });
 
   test("browse picks an ssh config file and import pulls hosts", async ({ app, page }) => {

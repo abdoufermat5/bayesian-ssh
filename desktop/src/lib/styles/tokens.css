@@ -292,18 +292,36 @@ html.theme-light {
 /* DENSITY VARIANTS                                              */
 /* ============================================================ */
 :root,
-html {
+html,
+html[data-density="comfortable"] {
   --row-height: 40px;
+  --nav-item-h: 2rem;
+  --menu-item-h: 2rem;
+  --setting-row-min-h: 3.5rem;
+  --setting-row-py: 0.75rem;
+  --settings-gap: 1.5rem;
+  --view-pad-x: 1.5rem;
+  --view-pad-y: 1rem;
 }
 
 html[data-density="compact"] {
   --row-height: 32px;
-}
-
-html[data-density="comfortable"] {
-  --row-height: 40px;
+  --nav-item-h: 1.75rem;
+  --menu-item-h: 1.75rem;
+  --setting-row-min-h: 2.75rem;
+  --setting-row-py: 0.45rem;
+  --settings-gap: 1rem;
+  --view-pad-x: 1.125rem;
+  --view-pad-y: 0.625rem;
 }
 
 html[data-density="spacious"] {
   --row-height: 48px;
+  --nav-item-h: 2.5rem;
+  --menu-item-h: 2.375rem;
+  --setting-row-min-h: 4.5rem;
+  --setting-row-py: 1.125rem;
+  --settings-gap: 2.125rem;
+  --view-pad-x: 2rem;
+  --view-pad-y: 1.375rem;
 }
