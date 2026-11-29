@@ -69,20 +69,13 @@ pub async fn execute(
 
     // Try parsing as JSON array of Connection models first
     if let Ok(connections) = serde_json::from_str::<Vec<crate::models::Connection>>(&content) {
-        let (mut imported, mut skipped) = (0, 0);
-        for conn in connections {
-            // Same policy as the ssh-config path: never clobber or abort on
-            // an existing name, so re-importing a backup is idempotent.
-            if ssh_service.connection(&conn.name).await?.is_some() {
-                skipped += 1;
-                continue;
-            }
-            let name = conn.name.clone();
-            // A connection exported without a bastion must stay direct; do
-            // not let the configured default bastion leak into it.
-            let direct = no_bastion || conn.bastion.is_none();
-            if let Err(e) = ssh_service
-                .add_connection(NewConnection {
+        let new = connections
+            .into_iter()
+            .map(|conn| {
+                // A connection exported without a bastion must stay direct; do
+                // not let the configured default bastion leak into it.
+                let direct = no_bastion || conn.bastion.is_none();
+                NewConnection {
                     name: conn.name,
                     host: conn.host,
                     user: Some(conn.user),
@@ -94,59 +87,50 @@ pub async fn execute(
                     key: conn.key_path,
                     tags: conn.tags,
                     forward_agent: conn.forward_agent,
-                })
-                .await
-            {
-                eprintln!("Warning: Failed to import connection '{}': {}", name, e);
-            } else {
-                imported += 1;
-            }
+                }
+            })
+            .collect();
+        // One transaction; like the ssh-config path, an existing name is skipped
+        // rather than clobbered, so re-importing a backup is idempotent.
+        let result = ssh_service.add_connections(new)?;
+        for (name, e) in &result.errors {
+            eprintln!("Warning: Failed to import connection '{}': {}", name, e);
         }
         println!(
             "✅ Imported {} connection(s) from JSON backup ({} already existed).",
-            imported, skipped
+            result.inserted, result.skipped
         );
         return Ok(());
     }
 
-    let mut imported_count = 0;
     let hosts = parse_ssh_config(&content);
     let import = SshConfigImport {
-        service: &ssh_service,
         hosts: &hosts,
         policy: BastionImport::from(no_bastion),
     };
-    for host in &hosts {
-        if let Err(e) = import.host(host).await {
-            eprintln!("Warning: Failed to import host '{}': {}", host.alias, e);
-        } else {
-            imported_count += 1;
-        }
+    let new = hosts.iter().map(|host| import.host(host)).collect();
+    let result = ssh_service.add_connections(new)?;
+    for (alias, e) in &result.errors {
+        eprintln!("Warning: Failed to import host '{}': {}", alias, e);
     }
 
     println!(
-        "✅ Successfully imported {} connection(s) from SSH config",
-        imported_count
+        "✅ Successfully imported {} connection(s) from SSH config ({} already existed)",
+        result.inserted, result.skipped
     );
 
     Ok(())
 }
 
-/// One SSH-config import run: the parsed hosts, the bastion policy and the
-/// service new connections are written through.
+/// One SSH-config import run: the parsed hosts and the bastion policy.
 struct SshConfigImport<'a> {
-    service: &'a SshService,
     hosts: &'a [ParsedHost],
     policy: BastionImport,
 }
 
 impl SshConfigImport<'_> {
-    async fn host(&self, host: &ParsedHost) -> Result<()> {
-        // Skip if host already exists
-        if self.service.connection(&host.alias).await?.is_some() {
-            return Ok(());
-        }
-
+    /// The connection for `host`; existing names are skipped by the batch insert.
+    fn host(&self, host: &ParsedHost) -> NewConnection {
         // Use HostName if available, otherwise fall back to Host
         let actual_host = host.hostname.clone().unwrap_or_else(|| host.alias.clone());
 
@@ -169,25 +153,21 @@ impl SshConfigImport<'_> {
             }
         }
 
-        self.service
-            .add_connection(NewConnection {
-                // Host is the connection name, HostName the actual host.
-                name: host.alias.clone(),
-                host: actual_host,
-                user: host.user.clone(),
-                port: host.port,
-                kerberos: None,
-                bastion,
-                // --no-bastion or `ProxyJump none`
-                no_bastion: direct,
-                bastion_user,
-                key: host.identity_file.clone(),
-                tags: vec!["imported".to_string()],
-                // Agent forwarding is a local, per-connection decision.
-                forward_agent: false,
-            })
-            .await?;
-
-        Ok(())
+        NewConnection {
+            // Host is the connection name, HostName the actual host.
+            name: host.alias.clone(),
+            host: actual_host,
+            user: host.user.clone(),
+            port: host.port,
+            kerberos: None,
+            bastion,
+            // --no-bastion or `ProxyJump none`
+            no_bastion: direct,
+            bastion_user,
+            key: host.identity_file.clone(),
+            tags: vec!["imported".to_string()],
+            // Agent forwarding is a local, per-connection decision.
+            forward_agent: false,
+        }
     }
 }

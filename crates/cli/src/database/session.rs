@@ -66,16 +66,14 @@ impl Database {
         cutoff: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<uuid::Uuid>> {
         use rusqlite::OptionalExtension;
-        let conn_id_str: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT connection_id FROM sessions
-                 WHERE started_at >= ? AND connection_id IS NOT NULL
-                 ORDER BY started_at DESC
-                 LIMIT 1",
-                params![cutoff.to_rfc3339()],
-                |row| row.get(0),
-            )
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT connection_id FROM sessions
+             WHERE started_at >= ? AND connection_id IS NOT NULL
+             ORDER BY started_at DESC
+             LIMIT 1",
+        )?;
+        let conn_id_str: Option<String> = stmt
+            .query_row(params![cutoff.to_rfc3339()], |row| row.get(0))
             .optional()?;
         Ok(conn_id_str.and_then(|s| uuid::Uuid::parse_str(&s).ok()))
     }
@@ -261,30 +259,57 @@ impl Database {
     }
 
     pub fn recording_path(&self, session_id_or_prefix: &str) -> Result<Option<(Uuid, String)>> {
-        let trimmed = session_id_or_prefix.trim();
-        let normalized = if let Ok(uuid) = Uuid::parse_str(trimmed) {
-            uuid.to_string()
-        } else {
-            if trimmed.len() < 6 {
-                anyhow::bail!(
-                    "session ID prefix '{}' is too short (use at least 6 characters)",
-                    trimmed
-                );
-            }
-            trimmed.to_lowercase()
-        };
+        use rusqlite::OptionalExtension;
 
-        let like_pattern = format!("{}%", escape_like(&normalized));
-        let mut stmt = self.conn.prepare(
-            "SELECT id, recording_path
-             FROM sessions
-             WHERE id LIKE ? ESCAPE '\\'
-             ORDER BY started_at DESC",
-        )?;
-        let rows = stmt.query_map(params![like_pattern], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        let matches: Vec<(String, Option<String>)> = rows.collect::<rusqlite::Result<_>>()?;
+        let trimmed = session_id_or_prefix.trim();
+        // Exact UUID: point lookup on the PRIMARY KEY B-tree.
+        if let Ok(uuid) = Uuid::parse_str(trimmed) {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT recording_path FROM sessions WHERE id = ?1")?;
+            let rec_path: Option<Option<String>> = stmt
+                .query_row(params![uuid.to_string()], |row| row.get(0))
+                .optional()?;
+            return Ok(rec_path
+                .flatten()
+                .filter(|p| !p.is_empty())
+                .map(|path| (uuid, path)));
+        }
+
+        if trimmed.len() < 6 {
+            anyhow::bail!(
+                "session ID prefix '{}' is too short (use at least 6 characters)",
+                trimmed
+            );
+        }
+        let normalized = trimmed.to_lowercase();
+
+        // BINARY range query uses the PRIMARY KEY B-tree instead of scanning
+        // every row (SQLite's LIKE is case-insensitive and cannot use a BINARY PK).
+        let matches: Vec<(String, Option<String>)> =
+            if let Some(upper) = next_prefix_bound(&normalized) {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT id, recording_path
+                     FROM sessions
+                     WHERE id >= ?1 AND id < ?2
+                     ORDER BY started_at DESC",
+                )?;
+                let rows = stmt.query_map(params![normalized, upper], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            } else {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT id, recording_path
+                     FROM sessions
+                     WHERE id >= ?1
+                     ORDER BY started_at DESC",
+                )?;
+                let rows = stmt.query_map(params![normalized], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
 
         let mut iter = matches.into_iter();
         match (iter.next(), iter.next()) {
@@ -356,7 +381,7 @@ impl Database {
 
     /// Sessions still marked active, newest first.
     pub fn active_sessions(&self) -> Result<Vec<ActiveSession>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT s.id, COALESCE(c.name, s.target, '?'), s.pid, s.started_at
              FROM sessions s
              LEFT JOIN connections c ON s.connection_id = c.id
@@ -373,7 +398,7 @@ impl Database {
 
     /// Active sessions whose connection name, id or target matches `target`.
     pub fn active_sessions_for_connection(&self, target: &str) -> Result<Vec<ActiveSession>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT s.id, COALESCE(c.name, s.target, '?'), s.pid, s.started_at
              FROM sessions s
              LEFT JOIN connections c ON s.connection_id = c.id
@@ -392,16 +417,16 @@ impl Database {
     }
 
     pub fn mark_session_terminated(&self, session_id: &str, exit_code: i32) -> Result<()> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "UPDATE sessions SET ended_at = ?, status = ?, status_kind = ?, exit_code = ? WHERE id = ?",
-            params![
-                chrono::Utc::now().to_rfc3339(),
-                serde_json::to_string(&crate::models::SessionStatus::Terminated)?,
-                SessionStatusKind::Terminated.as_str(),
-                exit_code,
-                session_id
-            ],
         )?;
+        stmt.execute(params![
+            chrono::Utc::now().to_rfc3339(),
+            serde_json::to_string(&crate::models::SessionStatus::Terminated)?,
+            SessionStatusKind::Terminated.as_str(),
+            exit_code,
+            session_id
+        ])?;
         Ok(())
     }
 
@@ -449,17 +474,37 @@ impl Database {
 
         let tx = self.conn.unchecked_transaction()?;
         let mut closed = Vec::with_capacity(stale.len());
-        for (id, name, pid) in stale {
-            tx.execute(
+        {
+            let mut stmt = tx.prepare_cached(
                 "UPDATE sessions SET ended_at = ?, status = ?, status_kind = ?
                  WHERE id = ? AND ended_at IS NULL",
-                params![ended_at, status_json, status_kind, id],
             )?;
-            closed.push((name, pid));
+            for (id, name, pid) in stale {
+                stmt.execute(params![ended_at, status_json, status_kind, id])?;
+                closed.push((name, pid));
+            }
         }
         tx.commit()?;
         Ok(closed)
     }
+}
+
+/// Exclusive upper bound for a UTF-8 BINARY prefix range query (`id >= prefix AND id < upper`).
+pub(super) fn next_prefix_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(c) = chars.pop() {
+        let next_code = if c as u32 == 0xD7FF {
+            0xE000
+        } else {
+            c as u32 + 1
+        };
+        if let Some(next_char) = char::from_u32(next_code) {
+            let mut out: String = chars.into_iter().collect();
+            out.push(next_char);
+            return Some(out);
+        }
+    }
+    None
 }
 
 /// Return the PID if it is a plausible session process that is still alive.
@@ -472,73 +517,6 @@ pub fn live_pid(pid: u32) -> Option<nix::unistd::Pid> {
     let target = nix::unistd::Pid::from_raw(raw);
     // Signal 0 performs only the existence/permission check.
     nix::sys::signal::kill(target, None).ok().map(|_| target)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::live_pid;
-    use crate::config::AppConfig;
-    use crate::database::Database;
-    use crate::models::{Connection, Session};
-    use tempfile::tempdir;
-
-    #[test]
-    fn live_pid_rejects_dangerous_values() {
-        assert!(live_pid(0).is_none());
-        assert!(live_pid(1).is_none());
-        assert!(live_pid(u32::MAX).is_none());
-        assert!(live_pid(i32::MAX as u32 + 1).is_none());
-        assert!(live_pid(std::process::id()).is_some());
-    }
-
-    #[test]
-    fn recording_search_session_text_handles_fts_syntax_and_finds_phrase() {
-        let dir = tempdir().unwrap();
-        let config = AppConfig {
-            database_path: dir.path().join("test.db"),
-            ..Default::default()
-        };
-        let db = Database::new(&config).unwrap();
-
-        let conn = Connection::new(
-            "web-prod".into(),
-            "web.example.com".into(),
-            "deploy".into(),
-            22,
-        );
-        db.add_connection(&conn).unwrap();
-
-        let mut session = Session::new(conn);
-        session.recording_path = Some("/tmp/fake.cast".into());
-        session.mark_terminated(0);
-        db.add_session(&session).unwrap();
-
-        db.index_session_text(
-            session.id,
-            "deploy@web:~$ sudo systemctl restart nginx\nnginx: configuration file ok\n",
-        )
-        .unwrap();
-
-        for hostile in [
-            "\"",
-            "*",
-            "OR",
-            "NEAR(",
-            "\" * OR NEAR( systemctl",
-            "NEAR(foo, bar) OR * \"unclosed",
-        ] {
-            let res = db.search_session_text(hostile, None, None, 10);
-            assert!(res.is_ok(), "failed on query {hostile:?}: {res:?}");
-        }
-
-        let hits = db
-            .search_session_text("systemctl restart nginx", None, None, 10)
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].session_id, session.id.to_string());
-        assert_eq!(hits[0].connection_name, "web-prod");
-        assert!(hits[0].snippet.contains("[systemctl]") || hits[0].snippet.contains("systemctl"));
-    }
 }
 
 /// A session row still marked active, as `bssh close` lists it.

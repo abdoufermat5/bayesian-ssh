@@ -1,7 +1,9 @@
 use super::aggregates::{GlobalTotals, SessionAggregate};
 use super::{FeatureCounts, RankContext, ScoreBreakdown, context_factor};
 use crate::database::Database;
-use crate::database::search::query::PreparedQuery;
+use crate::database::search::query::{
+    PreparedQuery, acronym_contains, contains_ignoring_separators, tag_contains_lower,
+};
 use crate::models::Connection;
 use chrono::{DateTime, Utc};
 
@@ -126,9 +128,10 @@ impl Database {
             return 0.9;
         }
 
-        let words: Vec<&str> = name_lower.split(['-', '_', '.', ' ']).collect();
-        for word in &words {
-            if *word == query_lower {
+        let mut word_count = 0usize;
+        for word in name_lower.split(['-', '_', '.', ' ']) {
+            word_count += 1;
+            if word == query_lower {
                 return 0.85;
             }
             if word.starts_with(query_lower) {
@@ -140,15 +143,7 @@ impl Database {
             return 0.6;
         }
 
-        if name_lower.contains(['-', '_', '.']) {
-            let normalized_name: String = name_lower
-                .chars()
-                .filter(|&c| !matches!(c, '-' | '_' | '.'))
-                .collect();
-            if normalized_name.contains(query.normalized.as_str()) {
-                return 0.5;
-            }
-        } else if name_lower.contains(query.normalized.as_str()) {
+        if contains_ignoring_separators(name_lower, query.normalized.as_str()) {
             return 0.5;
         }
 
@@ -157,16 +152,16 @@ impl Database {
         }
 
         for tag in &connection.tags {
-            if tag.to_lowercase().contains(query_lower) {
+            if tag_contains_lower(tag, query_lower) {
                 return 0.45;
             }
         }
 
-        if query_lower.len() >= 2 && words.len() > 1 {
-            let acronym: String = words.iter().filter_map(|w| w.chars().next()).collect();
-            if acronym.contains(query_lower) {
-                return 0.35;
-            }
+        if query_lower.len() >= 2
+            && word_count > 1
+            && acronym_contains(name_lower, &['-', '_', '.', ' '], query_lower)
+        {
+            return 0.35;
         }
 
         if self.matches_prepared_patterns(query, name_lower) {
@@ -213,7 +208,7 @@ impl Database {
             score += 15.0;
         }
         for tag in &connection.tags {
-            if tag.to_lowercase().contains(query_lower) {
+            if tag_contains_lower(tag, query_lower) {
                 score += 20.0;
                 break;
             }

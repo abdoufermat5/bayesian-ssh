@@ -248,6 +248,24 @@ impl SshService {
     }
 
     pub async fn add_connection(&self, new: NewConnection) -> Result<()> {
+        let conn = self.build_connection(new);
+        self.database.add_connection(&conn)?;
+        info!("Connection '{}' added successfully", conn.name);
+        Ok(())
+    }
+
+    /// Add many connections in one transaction. Names that already exist are
+    /// skipped (re-importing is idempotent); invalid ones are reported, not fatal.
+    pub fn add_connections(
+        &self,
+        new: Vec<NewConnection>,
+    ) -> Result<crate::database::BatchInsertResult> {
+        let conns: Vec<Connection> = new.into_iter().map(|n| self.build_connection(n)).collect();
+        self.database.add_connections_batch(&conns)
+    }
+
+    /// A new connection with the configured defaults (user, port, bastion, Kerberos).
+    fn build_connection(&self, new: NewConnection) -> Connection {
         let NewConnection {
             name,
             host,
@@ -289,7 +307,7 @@ impl SshService {
             use_kerberos: final_kerberos,
             key_path: key,
             ..Connection::new(
-                name.clone(),
+                name,
                 host,
                 user.unwrap_or_else(|| self.config.default_user.clone()),
                 port.unwrap_or(self.config.default_port),
@@ -302,11 +320,7 @@ impl SshService {
         for tag in tags {
             conn.add_tag(tag);
         }
-
-        self.database.add_connection(&conn)?;
-        info!("Connection '{}' added successfully", name);
-
-        Ok(())
+        conn
     }
 
     pub async fn list_connections(

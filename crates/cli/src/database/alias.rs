@@ -10,26 +10,31 @@ impl Database {
     // ──────────────────────────────────────────────────────────────────────────
 
     pub fn add_alias(&self, alias: &str, connection_id: &str) -> Result<()> {
-        self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT OR REPLACE INTO aliases (alias, connection_id, created_at)
              VALUES (?, ?, ?)",
-            params![alias, connection_id, chrono::Utc::now().to_rfc3339()],
         )?;
+        stmt.execute(params![
+            alias,
+            connection_id,
+            chrono::Utc::now().to_rfc3339()
+        ])?;
         info!("Alias '{}' added for connection {}", alias, connection_id);
         Ok(())
     }
 
     pub fn remove_alias(&self, alias: &str) -> Result<bool> {
-        let rows = self
+        let mut stmt = self
             .conn
-            .execute("DELETE FROM aliases WHERE alias = ?", params![alias])?;
+            .prepare_cached("DELETE FROM aliases WHERE alias = ?")?;
+        let rows = stmt.execute(params![alias])?;
         Ok(rows > 0)
     }
 
     pub fn aliases_for_connection(&self, connection_id: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT alias FROM aliases WHERE connection_id = ?")?;
+            .prepare_cached("SELECT alias FROM aliases WHERE connection_id = ?")?;
         let mut rows = stmt.query(params![connection_id])?;
         let mut aliases = Vec::new();
         while let Some(row) = rows.next()? {
@@ -68,7 +73,7 @@ impl Database {
     }
 
     pub fn connection_by_alias(&self, alias: &str) -> Result<Option<Connection>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT c.id, c.name, c.host, c.user, c.port, c.bastion, c.bastion_user,
                     c.use_kerberos, c.key_path, c.created_at, c.last_used,
                     c.source_id, c.external_id, c.stale_since, c.forward_agent, c.pending_change

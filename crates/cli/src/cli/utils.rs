@@ -483,7 +483,8 @@ pub async fn resolve_connection(
     auto_select_single: bool,
     config: &AppConfig,
 ) -> Result<Connection> {
-    if let Some(conn) = ssh_service.connection(target).await? {
+    // An exact name or alias needs no fuzzy search over every connection.
+    if let Some(conn) = ssh_service.database().connection_or_alias(target)? {
         return Ok(conn);
     }
 

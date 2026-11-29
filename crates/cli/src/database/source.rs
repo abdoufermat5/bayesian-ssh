@@ -34,7 +34,7 @@ impl Database {
     }
 
     pub fn source(&self, name_or_id: &str) -> Result<Option<Source>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, name, kind, config, created_at, last_sync_at, last_sync_error
              FROM sources WHERE id = ?1 OR name = ?1",
         )?;
@@ -62,12 +62,12 @@ impl Database {
     }
 
     pub fn list_sources(&self) -> Result<Vec<SourceSummary>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT s.id, s.name, s.kind, s.config, s.created_at, s.last_sync_at, s.last_sync_error,
                     COUNT(c.id),
                     COUNT(c.stale_since)
              FROM sources s
-             LEFT JOIN connections c ON c.source_id = s.id
+             LEFT JOIN connections c ON c.source_id = s.id AND c.source_id IS NOT NULL
              GROUP BY s.id
              ORDER BY s.name ASC",
         )?;
@@ -100,29 +100,30 @@ impl Database {
 
         if delete_hosts {
             let host_ids: Vec<String> = {
-                let mut stmt = tx.prepare("SELECT id FROM connections WHERE source_id = ?1")?;
+                let mut stmt = tx.prepare_cached(
+                    "SELECT id FROM connections WHERE source_id = ?1 AND source_id IS NOT NULL",
+                )?;
                 let rows = stmt.query_map(params![id.to_string()], |row| row.get(0))?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
+            let mut detach_sessions = tx.prepare_cached(
+                "UPDATE sessions SET connection_id = NULL WHERE connection_id = ?1",
+            )?;
+            let mut del_aliases =
+                tx.prepare_cached("DELETE FROM aliases WHERE connection_id = ?1")?;
+            let mut del_tags =
+                tx.prepare_cached("DELETE FROM connection_tags WHERE connection_id = ?1")?;
+            let mut del_conn = tx.prepare_cached("DELETE FROM connections WHERE id = ?1")?;
             for host_id in host_ids {
-                tx.execute(
-                    "UPDATE sessions SET connection_id = NULL WHERE connection_id = ?1",
-                    params![host_id],
-                )?;
-                tx.execute(
-                    "DELETE FROM aliases WHERE connection_id = ?1",
-                    params![host_id],
-                )?;
-                tx.execute(
-                    "DELETE FROM connection_tags WHERE connection_id = ?1",
-                    params![host_id],
-                )?;
-                tx.execute("DELETE FROM connections WHERE id = ?1", params![host_id])?;
+                detach_sessions.execute(params![host_id])?;
+                del_aliases.execute(params![host_id])?;
+                del_tags.execute(params![host_id])?;
+                del_conn.execute(params![host_id])?;
             }
         } else {
             tx.execute(
                 "UPDATE connections SET source_id = NULL, external_id = NULL, stale_since = NULL
-                 WHERE source_id = ?1",
+                 WHERE source_id = ?1 AND source_id IS NOT NULL",
                 params![id.to_string()],
             )?;
         }
@@ -151,10 +152,10 @@ impl Database {
     }
 
     pub fn connections_for_source(&self, id: Uuid) -> Result<Vec<Connection>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path,
                     created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
-             FROM connections WHERE source_id = ?1 ORDER BY name ASC",
+             FROM connections WHERE source_id = ?1 AND source_id IS NOT NULL ORDER BY name ASC",
         )?;
         let rows = stmt.query_map(params![id.to_string()], |row| {
             self.row_to_connection(row).map_err(|error| {
