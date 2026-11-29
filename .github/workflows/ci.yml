@@ -35,6 +35,9 @@ jobs:
     - name: No dependency on private code
       run: ./scripts/check-perimeter.sh
 
+    - name: File length baseline
+      run: ./scripts/check-file-length.sh
+
     - name: Install gitleaks
       run: |
         curl -fsSLo gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"

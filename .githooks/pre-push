@@ -6,6 +6,7 @@ set -euo pipefail
 repo=$(git rev-parse --show-toplevel)
 
 "$repo/scripts/check-perimeter.sh"
+"$repo/scripts/check-file-length.sh"
 
 # Scan only the commits being pushed. Skipped (with a warning) if gitleaks is
 # not installed, since CI scans every push anyway.

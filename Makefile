@@ -1,4 +1,4 @@
-.PHONY: help frontend gui-dev build release test check format lint perimeter hooks e2e install uninstall package flatpak-build snap-build clean
+.PHONY: help frontend gui-dev build release test check format lint perimeter file-length file-length-update hooks e2e install uninstall package flatpak-build snap-build clean
 
 INSTALL_DIR ?= /usr/local/bin
 
@@ -46,7 +46,13 @@ lint: frontend ## Run Clippy linter on the whole workspace
 perimeter: ## Check that nothing depends on private code
 	@./scripts/check-perimeter.sh
 
-hooks: ## Enable the repo's git hooks (perimeter check + gitleaks on push)
+file-length: ## Check source file length limits and ratcheting baseline
+	@./scripts/check-file-length.sh
+
+file-length-update: ## Ratchet scripts/file-length-baseline.txt down after shrinking legacy files
+	@./scripts/check-file-length.sh --update
+
+hooks: ## Enable the repo's git hooks (perimeter, file-length, gitleaks on push)
 	git config core.hooksPath .githooks
 
 # End-to-end tests for the desktop GUI (Playwright + chromium). Starts/reuses
