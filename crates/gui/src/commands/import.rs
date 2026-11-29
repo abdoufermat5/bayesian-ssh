@@ -1,11 +1,9 @@
-use super::CommandError;
-use super::open_db_and_config;
+use super::{CommandError, open_db_and_config, run_blocking};
 use bayesian_ssh::models::{Connection, Source, SourceKind};
 use bayesian_ssh::services::inventory::{InventoryProvider, ssh_config::SshConfigProvider};
 use std::path::PathBuf;
 
-#[tauri::command(async)]
-pub fn import_ssh_config(file: Option<String>) -> Result<usize, CommandError> {
+pub(crate) fn import_ssh_config_blocking(file: Option<String>) -> Result<usize, CommandError> {
     let (db, config) = open_db_and_config()?;
     let ssh_config_path = if let Some(file) = file.filter(|f| !f.trim().is_empty()) {
         PathBuf::from(file)
@@ -54,4 +52,9 @@ pub fn import_ssh_config(file: Option<String>) -> Result<usize, CommandError> {
     }
 
     Ok(imported_count)
+}
+
+#[tauri::command]
+pub async fn import_ssh_config(file: Option<String>) -> Result<usize, CommandError> {
+    run_blocking(move || import_ssh_config_blocking(file)).await
 }

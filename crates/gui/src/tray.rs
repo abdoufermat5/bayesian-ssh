@@ -11,8 +11,25 @@ use tauri::{
 const TRAY_ICON: tauri::image::Image<'static> = include_image!("icons/32x32.png");
 
 use crate::commands::{
-    CommandError, PtyState, close_all_ptys_and_wait, open_db_and_config, stop_all_tunnels,
+    CommandError, PtyState, close_all_ptys_and_wait, open_db_and_config, run_blocking,
+    stop_all_tunnels,
 };
+
+/// Lightweight startup tray menu built with zero database or disk I/O so the
+/// main window paints immediately. The host list is populated asynchronously
+/// right after setup via [`refresh_tray_menu`].
+fn build_static_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let show_i = MenuItemBuilder::new("Open Bayesian SSH")
+        .id("show")
+        .build(app)?;
+    let quit_i = MenuItemBuilder::new("Quit").id("quit").build(app)?;
+
+    MenuBuilder::new(app)
+        .item(&show_i)
+        .separator()
+        .item(&quit_i)
+        .build()
+}
 
 pub fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let show_i = MenuItemBuilder::new("Open Bayesian SSH")
@@ -58,7 +75,7 @@ pub fn build_tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let menu = build_tray_menu(app)?;
+    let menu = build_static_tray_menu(app)?;
 
     // Fixed id so `refresh_tray_menu` can find it via `tray_by_id("default")`;
     // `TrayIconBuilder::new()` would assign a random "<pid>-<n>" id instead.
@@ -72,7 +89,8 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             if id == "show" {
                 show_main_window(app);
             } else if id == "quit" {
-                quit_application(app);
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || quit_application(&app));
             } else if let Some(host_name) = id.strip_prefix("connect:") {
                 show_main_window(app);
                 let _ = app.emit::<String>("connect-host", host_name.to_string());
@@ -89,6 +107,13 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+
+    // Populate the Quick Connect host list on Tokio's blocking pool right after
+    // setup so SQLite open + list_connections never stall window creation.
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = refresh_tray_menu_blocking(&app_handle);
+    });
 
     Ok(())
 }
@@ -123,14 +148,19 @@ pub fn force_quit_application(app: &AppHandle) {
     app.exit(0);
 }
 
-// Reads the database; menu updates are marshalled to the main thread by Tauri.
-#[tauri::command(async)]
-pub fn refresh_tray_menu(app: AppHandle) -> Result<(), CommandError> {
+fn refresh_tray_menu_blocking(app: &AppHandle) -> Result<(), CommandError> {
     if let Some(tray) = app.tray_by_id("default") {
-        let menu = build_tray_menu(&app)?;
+        let menu = build_tray_menu(app)?;
         let _ = tray.set_menu(Some(menu));
     }
     Ok(())
+}
+
+// Reads the database on Tokio's blocking pool; menu updates are marshalled to
+// the main thread by Tauri.
+#[tauri::command]
+pub async fn refresh_tray_menu(app: AppHandle) -> Result<(), CommandError> {
+    run_blocking(move || refresh_tray_menu_blocking(&app)).await
 }
 
 fn spawn_and_reap(mut cmd: Command) -> std::io::Result<()> {
@@ -141,8 +171,10 @@ fn spawn_and_reap(mut cmd: Command) -> std::io::Result<()> {
     Ok(())
 }
 
-#[tauri::command(async)]
-pub fn send_desktop_notification(title: String, body: String) -> Result<(), CommandError> {
+pub(crate) fn send_desktop_notification_blocking(
+    title: String,
+    body: String,
+) -> Result<(), CommandError> {
     // Strip control characters that could break the shell/script wrappers below.
     let title: String = title.chars().filter(|c| !c.is_control()).collect();
     let body: String = body.chars().filter(|c| !c.is_control()).collect();
@@ -189,4 +221,9 @@ pub fn send_desktop_notification(title: String, body: String) -> Result<(), Comm
         let _ = spawn_and_reap(cmd);
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn send_desktop_notification(title: String, body: String) -> Result<(), CommandError> {
+    run_blocking(move || send_desktop_notification_blocking(title, body)).await
 }

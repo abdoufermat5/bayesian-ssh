@@ -63,19 +63,25 @@ impl HubSink for TauriSink {
         crate::tray::show_main_window(&self.0);
         // Only what the policy engine produced goes into the notification:
         // never the agent's reason, which may come from an injection.
-        let _ = crate::tray::send_desktop_notification(
-            "Agent needs approval".to_string(),
-            notification_body(client, request),
-        );
+        let body = notification_body(client, request);
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = crate::tray::send_desktop_notification_blocking(
+                "Agent needs approval".to_string(),
+                body,
+            );
+        });
     }
 
     fn handoff(&self, handoff: &HandoffRequest) {
         let _ = self.0.emit("ai-handoff", handoff);
         // Keep OS notifications free of untrusted agent summary text.
-        let _ = crate::tray::send_desktop_notification(
-            "Agent handoff requested".to_string(),
-            handoff_notification_body(handoff),
-        );
+        let body = handoff_notification_body(handoff);
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = crate::tray::send_desktop_notification_blocking(
+                "Agent handoff requested".to_string(),
+                body,
+            );
+        });
     }
 
     fn handoffs_changed(&self, handoffs: &[HandoffRequest]) {

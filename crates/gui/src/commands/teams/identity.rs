@@ -12,20 +12,20 @@ use super::state::{
     TeamsInitError, TeamsState, block_on, command_error, on_init_thread, on_teams_thread,
     open_store,
 };
-use crate::commands::CommandError;
+use crate::commands::{CommandError, run_blocking};
 use bayesian_ssh::services::teams::client::TeamsError;
-use bayesian_ssh::services::teams::crypto::fingerprint;
+use bayesian_ssh::services::teams::crypto::{DeviceKeys, fingerprint};
 use bayesian_ssh::services::teams::session::{self};
+use std::sync::Arc;
 use tauri::State;
 use zeroize::Zeroizing;
 
 // ── Commands ────────────────────────────────────────────────────────────────
 
-pub(super) fn status(state: &TeamsState) -> anyhow::Result<TeamsStatus> {
+pub(super) fn status_with_keys(keys: Option<Arc<DeviceKeys>>) -> anyhow::Result<TeamsStatus> {
     let (store, _) = open_store()?;
     let db = store.database();
     let identity = session::load_identity(db)?;
-    let keys = state.get();
     let summaries = db.list_sources()?;
     let teams = session::local_teams(db)?
         .into_iter()
@@ -52,9 +52,10 @@ pub(super) fn status(state: &TeamsState) -> anyhow::Result<TeamsStatus> {
     })
 }
 
-#[tauri::command(async)]
-pub fn teams_status(state: State<'_, TeamsState>) -> Result<TeamsStatus, CommandError> {
-    status(&state).map_err(command_error)
+#[tauri::command]
+pub async fn teams_status(state: State<'_, TeamsState>) -> Result<TeamsStatus, CommandError> {
+    let keys = state.get();
+    run_blocking(move || status_with_keys(keys).map_err(command_error)).await
 }
 
 pub(super) fn default_device_name() -> String {
@@ -118,8 +119,8 @@ pub async fn teams_init(
         Ok(session::unlock(&store, &passphrase)?)
     })
     .await?;
-    state.set(Some(keys));
-    status(&state).map_err(TeamsInitError::from)
+    state.set(Some(Arc::clone(&keys)));
+    on_init_thread(move || status_with_keys(Some(keys)).map_err(TeamsInitError::from)).await
 }
 
 /// Mail a new verification code (expiry included), e.g. when the last one
@@ -149,11 +150,11 @@ pub async fn teams_unlock(
         session::unlock(&store, &passphrase)
     })
     .await?;
-    state.set(Some(keys));
-    status(&state).map_err(command_error)
+    state.set(Some(Arc::clone(&keys)));
+    run_blocking(move || status_with_keys(Some(keys)).map_err(command_error)).await
 }
 
-#[tauri::command(async)]
+#[tauri::command]
 pub fn teams_lock(state: State<'_, TeamsState>) {
     state.set(None);
 }

@@ -6,14 +6,15 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
 
-/// Chunked ring buffer for detached PTY replay.
+/// Byte ring buffer for detached PTY replay.
 ///
-/// Pushing a chunk and trimming whole chunks from the front are both O(1),
-/// avoiding O(n) memmoves across the 512 KiB replay window on every trim.
+/// Output is copied into one `VecDeque<u8>`: no allocation per chunk, and no
+/// per-chunk overhead when an interactive session echoes keystroke-sized chunks.
+/// Once it passes `MAX_DETACHED_BUFFER_BYTES + REPLAY_TRIM_SLACK_BYTES` the front
+/// is trimmed back to `MAX_DETACHED_BUFFER_BYTES`, at a UTF-8 char boundary.
 #[derive(Default)]
 pub struct ReplayBuffer {
-    chunks: VecDeque<String>,
-    total_bytes: usize,
+    bytes: VecDeque<u8>,
 }
 
 impl ReplayBuffer {
@@ -22,70 +23,46 @@ impl ReplayBuffer {
     }
 
     pub fn len(&self) -> usize {
-        self.total_bytes
+        self.bytes.len()
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.total_bytes == 0
+        self.bytes.is_empty()
     }
 
-    /// Push a chunk and trim from the front once the buffer exceeds
-    /// `MAX_DETACHED_BUFFER_BYTES + REPLAY_TRIM_SLACK_BYTES`.
+    /// Append `data`, trimming the front when over the limit plus slack.
     /// Returns the number of bytes dropped from the front.
     pub fn push(&mut self, data: &str) -> usize {
-        if data.is_empty() {
+        self.bytes.extend(data.as_bytes());
+        if self.bytes.len() <= MAX_DETACHED_BUFFER_BYTES + REPLAY_TRIM_SLACK_BYTES {
             return 0;
         }
-        self.total_bytes += data.len();
-        self.chunks.push_back(data.to_string());
-
-        let mut dropped = 0usize;
-        if self.total_bytes > MAX_DETACHED_BUFFER_BYTES + REPLAY_TRIM_SLACK_BYTES {
-            while self.total_bytes > MAX_DETACHED_BUFFER_BYTES {
-                if self.chunks.len() > 1 {
-                    let Some(front) = self.chunks.pop_front() else {
-                        break;
-                    };
-                    let front_len = front.len();
-                    self.total_bytes -= front_len;
-                    dropped += front_len;
-                } else if let Some(front) = self.chunks.front_mut() {
-                    // Single chunk exceeds MAX_DETACHED_BUFFER_BYTES: split at
-                    // a valid UTF-8 char boundary so slicing never panics.
-                    let overflow = front.len() - MAX_DETACHED_BUFFER_BYTES;
-                    let mut cut = overflow;
-                    while cut < front.len() && !front.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    front.drain(..cut);
-                    self.total_bytes -= cut;
-                    dropped += cut;
-                    break;
-                } else {
-                    break;
-                }
-            }
+        // Only whole `&str`s go in, so skipping continuation bytes (`10xxxxxx`)
+        // lands on the first byte of a character.
+        let mut cut = self.bytes.len() - MAX_DETACHED_BUFFER_BYTES;
+        while self.bytes.get(cut).is_some_and(|b| b & 0xC0 == 0x80) {
+            cut += 1;
         }
-        dropped
+        self.bytes.drain(..cut);
+        cut
     }
 
     /// Replace all buffered content with a single snapshot string.
     pub fn replace(&mut self, snapshot: String) {
-        self.chunks.clear();
-        self.total_bytes = snapshot.len();
-        if !snapshot.is_empty() {
-            self.chunks.push_back(snapshot);
-        }
+        self.bytes.clear();
+        self.bytes.extend(snapshot.as_bytes());
     }
 
-    /// Concatenate all chunks into a contiguous replay string.
+    /// The buffered output as one contiguous replay string.
     pub fn flatten(&self) -> String {
-        let mut out = String::with_capacity(self.total_bytes);
-        for chunk in &self.chunks {
-            out.push_str(chunk);
-        }
-        out
+        let (front, back) = self.bytes.as_slices();
+        let mut out = Vec::with_capacity(self.bytes.len());
+        out.extend_from_slice(front);
+        out.extend_from_slice(back);
+        // Valid by construction (see `push`); lossy rather than panicking if not.
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     }
 }
 
@@ -208,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_buffer_trims_whole_chunks_in_o1_and_updates_offset() {
+    fn replay_buffer_trims_to_the_limit_and_updates_offset() {
         let buffer = Arc::new(Mutex::new(ReplayBuffer::new()));
         let offset = Arc::new(Mutex::new(100_000usize));
 
@@ -220,9 +197,29 @@ mod tests {
         }
 
         let guard = buffer.lock().unwrap();
-        assert!(guard.len() <= MAX_DETACHED_BUFFER_BYTES);
+        assert_eq!(guard.len(), MAX_DETACHED_BUFFER_BYTES);
         assert_eq!(guard.flatten().len(), guard.len());
-        assert!(*offset.lock().unwrap() < 100_000);
+        let dropped = count * 4096 - MAX_DETACHED_BUFFER_BYTES;
+        assert_eq!(*offset.lock().unwrap(), 100_000 - dropped);
+    }
+
+    #[test]
+    fn keystroke_sized_utf8_chunks_wrap_at_char_boundaries() {
+        let mut buf = ReplayBuffer::new();
+        let mut dropped = 0;
+        let mut pushed = 0;
+        // 1-char chunks of mixed width ('a' 1 byte, 'é' 2, '€' 3, '🦀' 4) many times
+        // around the ring, so trims land inside multi-byte characters.
+        for i in 0..400_000usize {
+            let ch = ["a", "é", "€", "🦀"][i % 4];
+            pushed += ch.len();
+            dropped += buf.push(ch);
+            assert!(buf.len() <= MAX_DETACHED_BUFFER_BYTES + REPLAY_TRIM_SLACK_BYTES);
+        }
+        assert_eq!(pushed - dropped, buf.len());
+        let text = buf.flatten();
+        assert_eq!(text.len(), buf.len(), "flatten must not need lossy repair");
+        assert!(text.ends_with("a\u{e9}\u{20ac}\u{1f980}"));
     }
 
     #[test]

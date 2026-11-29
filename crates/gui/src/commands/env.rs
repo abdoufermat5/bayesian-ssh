@@ -1,13 +1,13 @@
-use super::{CommandError, EnvInfo, bayesian_config_root};
+use super::history::reset_stale_session_sweep;
+use super::{CommandError, EnvInfo, bayesian_config_root, run_blocking};
 use bayesian_ssh::config::AppConfig;
 
-#[tauri::command(async)]
-pub fn get_active_env() -> Result<String, CommandError> {
-    Ok(AppConfig::active_env())
+#[tauri::command]
+pub async fn get_active_env() -> Result<String, CommandError> {
+    run_blocking(|| Ok(AppConfig::active_env())).await
 }
 
-#[tauri::command(async)]
-pub fn set_active_env(name: String) -> Result<(), CommandError> {
+pub(crate) fn set_active_env_blocking(name: String) -> Result<(), CommandError> {
     AppConfig::validate_env_name(&name)?;
     let envs_dir = bayesian_config_root().join("environments");
 
@@ -16,11 +16,17 @@ pub fn set_active_env(name: String) -> Result<(), CommandError> {
         return Err(format!("Environment '{}' does not exist.", name).into());
     }
 
-    AppConfig::set_active_env(&name).map_err(CommandError::from)
+    AppConfig::set_active_env(&name).map_err(CommandError::from)?;
+    reset_stale_session_sweep();
+    Ok(())
 }
 
-#[tauri::command(async)]
-pub fn list_environments() -> Result<Vec<EnvInfo>, CommandError> {
+#[tauri::command]
+pub async fn set_active_env(name: String) -> Result<(), CommandError> {
+    run_blocking(move || set_active_env_blocking(name)).await
+}
+
+pub(crate) fn list_environments_blocking() -> Result<Vec<EnvInfo>, CommandError> {
     let envs_dir = bayesian_config_root().join("environments");
 
     let active_env = AppConfig::active_env();
@@ -52,8 +58,12 @@ pub fn list_environments() -> Result<Vec<EnvInfo>, CommandError> {
     Ok(envs)
 }
 
-#[tauri::command(async)]
-pub fn create_environment(name: String) -> Result<(), CommandError> {
+#[tauri::command]
+pub async fn list_environments() -> Result<Vec<EnvInfo>, CommandError> {
+    run_blocking(list_environments_blocking).await
+}
+
+pub(crate) fn create_environment_blocking(name: String) -> Result<(), CommandError> {
     AppConfig::validate_env_name(&name)?;
     let envs_dir = bayesian_config_root().join("environments");
 
@@ -70,26 +80,34 @@ pub fn create_environment(name: String) -> Result<(), CommandError> {
     Ok(())
 }
 
-#[tauri::command(async)]
-pub fn remove_environment(name: String) -> Result<(), CommandError> {
-    // Must run before `name` is joined onto the environments dir: a name like
-    // "../.." would otherwise make remove_dir_all delete outside of it.
-    AppConfig::validate_env_name(&name)?;
-    let active_env = AppConfig::active_env();
-    if name == active_env {
-        return Err("Cannot remove the currently active environment.".into());
-    }
-    if name == "default" {
-        return Err("Cannot remove the built-in 'default' environment.".into());
-    }
+#[tauri::command]
+pub async fn create_environment(name: String) -> Result<(), CommandError> {
+    run_blocking(move || create_environment_blocking(name)).await
+}
 
-    let envs_dir = bayesian_config_root().join("environments");
+#[tauri::command]
+pub async fn remove_environment(name: String) -> Result<(), CommandError> {
+    run_blocking(move || {
+        // Must run before `name` is joined onto the environments dir: a name like
+        // "../.." would otherwise make remove_dir_all delete outside of it.
+        AppConfig::validate_env_name(&name)?;
+        let active_env = AppConfig::active_env();
+        if name == active_env {
+            return Err("Cannot remove the currently active environment.".into());
+        }
+        if name == "default" {
+            return Err("Cannot remove the built-in 'default' environment.".into());
+        }
 
-    let env_dir = envs_dir.join(&name);
-    if !env_dir.exists() {
-        return Err(format!("Environment '{}' does not exist.", name).into());
-    }
+        let envs_dir = bayesian_config_root().join("environments");
 
-    std::fs::remove_dir_all(&env_dir)?;
-    Ok(())
+        let env_dir = envs_dir.join(&name);
+        if !env_dir.exists() {
+            return Err(format!("Environment '{}' does not exist.", name).into());
+        }
+
+        std::fs::remove_dir_all(&env_dir)?;
+        Ok(())
+    })
+    .await
 }
