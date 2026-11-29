@@ -461,3 +461,37 @@ async fn bad_arguments_are_invalid_requests() {
         );
     }
 }
+
+#[tokio::test]
+async fn yolo_runs_unjailed_unknown_reads_without_asking() {
+    let mut p = policy();
+    p.profile = Profile::Yolo;
+    let k = kit(p, allow_all(), hosts());
+    k.exec.on("pct exec", "ok", 0);
+
+    // Not provably read-only, no jail: other profiles ask, yolo does not.
+    call(
+        &k,
+        "run_readonly",
+        json!({ "host": "web-1", "command": "pct exec 190 -- uptime" }),
+    )
+    .await
+    .unwrap();
+    let v = call(
+        &k,
+        "run_many",
+        json!({ "tag": "web", "command": "pct exec 190 -- uptime" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["count"], 2);
+    assert_eq!(k.broker.count(), 0, "yolo must not ask a human");
+    assert_eq!(
+        k.exec
+            .commands()
+            .iter()
+            .filter(|c| c.as_str() == "pct exec 190 -- uptime")
+            .count(),
+        3
+    );
+}

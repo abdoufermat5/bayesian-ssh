@@ -5,7 +5,7 @@ use crate::services::ai::mcp::context::ToolError;
 use crate::services::ai::mcp::testkit::{FakeEngine, allow_all, kit, policy};
 use crate::services::ai::types::{
     AiEvent, ApprovalOutcome, ApprovalSubject, Decision, Enforcement, ExecMode, HostFacts,
-    JailKind, Profile, ToolCall, ToolName,
+    JailKind, ToolCall, ToolName,
 };
 use serde_json::json;
 
@@ -424,40 +424,6 @@ async fn run_readonly_refuses_writes_without_a_jail_and_redacts() {
     .await
     .unwrap();
     assert!(k.exec.commands().iter().any(|c| c == "rm -rf /tmp/x"));
-}
-
-#[tokio::test]
-async fn yolo_runs_unjailed_unknown_reads_without_asking() {
-    let mut p = policy();
-    p.profile = Profile::Yolo;
-    let k = kit(p, allow_all(), hosts());
-    k.exec.on("pct exec", "ok", 0);
-
-    // Not provably read-only, no jail: other profiles ask, yolo does not.
-    call(
-        &k,
-        "run_readonly",
-        json!({ "host": "web-1", "command": "pct exec 190 -- uptime" }),
-    )
-    .await
-    .unwrap();
-    let v = call(
-        &k,
-        "run_many",
-        json!({ "tag": "web", "command": "pct exec 190 -- uptime" }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(v["count"], 2);
-    assert_eq!(k.broker.count(), 0, "yolo must not ask a human");
-    assert_eq!(
-        k.exec
-            .commands()
-            .iter()
-            .filter(|c| c.as_str() == "pct exec 190 -- uptime")
-            .count(),
-        3
-    );
 }
 
 #[tokio::test]
