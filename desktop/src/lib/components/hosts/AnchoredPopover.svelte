@@ -20,6 +20,9 @@
   // that would clip an absolutely positioned popover.
   let style = $state("visibility: hidden");
   let closed = false;
+  // WebKitGTK does not focus <button> on pointer click, so mousedown inside
+  // the popover fires focusout with relatedTarget === null before click.
+  let pointerInside = false;
 
   function close() {
     if (closed) return;
@@ -41,8 +44,16 @@
   function onPointerDown(e: PointerEvent) {
     if (closed) return;
     const t = e.target as Node | null;
-    if (t && (element?.contains(t) || anchor?.contains(t))) return;
+    if (t && (element?.contains(t) || anchor?.contains(t))) {
+      pointerInside = true;
+      return;
+    }
+    pointerInside = false;
     close();
+  }
+
+  function onPointerUp() {
+    pointerInside = false;
   }
 
   function onKeydown(e: KeyboardEvent) {
@@ -59,7 +70,7 @@
   }
 
   function onFocusOut(e: FocusEvent) {
-    if (closed) return;
+    if (closed || pointerInside) return;
     const next = e.relatedTarget as Node | null;
     if (next && (element?.contains(next) || anchor?.contains(next))) return;
     close();
@@ -72,7 +83,7 @@
   }
 </script>
 
-<svelte:window onpointerdown={onPointerDown} onresize={close} onscrollcapture={onScroll} />
+<svelte:window onpointerdown={onPointerDown} onpointerup={onPointerUp} onpointercancel={onPointerUp} onresize={close} onscrollcapture={onScroll} />
 
 <div
   bind:this={element}

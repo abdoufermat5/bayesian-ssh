@@ -306,11 +306,14 @@
     if (id) void hostsTable?.focusRow(id);
   }
 
-  function runContextAction(action: () => void) {
-    const id = contextMenu?.conn.id;
+  function runContextAction(action: (conn: Connection) => void, restoreFocus = false) {
+    // Capture `conn` before clearing `contextMenu`: Svelte 5 `{@const}` reads
+    // lazily through `contextMenu`, so reading it after nulling would throw.
+    const conn = contextMenu?.conn;
     contextMenu = null;
-    if (id) void hostsTable?.focusRow(id);
-    action();
+    if (!conn) return;
+    if (restoreFocus) void hostsTable?.focusRow(conn.id);
+    action(conn);
   }
 
   const gridHelp = buildGridHelp();
@@ -513,14 +516,14 @@
     {showFiles}
     teamName={teamNameOf(conn)}
     onClose={closeContextMenu}
-    onConnect={() => runContextAction(() => void handleConnectHost(conn))}
-    onFiles={() => runContextAction(() => openFiles(conn))}
-    onCopy={() => runContextAction(() => onCopyCommand(toSshCommand(conn), conn.id))}
-    onEdit={() => runContextAction(() => onEdit(conn))}
-    onDuplicate={() => runContextAction(() => onDuplicate(conn))}
-    onWhyRank={() => runContextAction(() => (whyTarget = { conn, anchor: null }))}
-    onShare={() => runContextAction(() => (shareTarget = conn))}
-    onDelete={() => runContextAction(() => onDelete(conn))}
+    onConnect={() => runContextAction((target) => void handleConnectHost(target))}
+    onFiles={() => runContextAction((target) => openFiles(target))}
+    onCopy={() => runContextAction((target) => onCopyCommand(toSshCommand(target), target.id), true)}
+    onEdit={() => runContextAction((target) => onEdit(target))}
+    onDuplicate={() => runContextAction((target) => onDuplicate(target))}
+    onWhyRank={() => runContextAction((target) => (whyTarget = { conn: target, anchor: null }))}
+    onShare={() => runContextAction((target) => (shareTarget = target))}
+    onDelete={() => runContextAction((target) => onDelete(target))}
   />
 {/if}
 

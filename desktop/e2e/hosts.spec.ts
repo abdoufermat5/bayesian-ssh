@@ -246,6 +246,38 @@ test.describe("hosts row actions", () => {
     await expect(page.locator("tbody tr")).toHaveCount(HOSTS.length - 1);
     await expect(row(page, "prod-api-01")).toHaveCount(0);
   });
+
+  test("right-click context menu runs Edit, Copy, and Browse files", async ({ app, page }) => {
+    await app.gotoApp();
+
+    // Right-click -> Edit opens the edit modal for that host.
+    await row(page, "staging-web").click({ button: "right" });
+    let menu = page.getByRole("menu", { name: "Actions for staging-web" });
+    await expect(menu).toBeVisible();
+    await menu.getByRole("menuitem", { name: /Edit/ }).click();
+    const edit = page.getByRole("dialog").filter({ hasText: "Edit host" });
+    await expect(edit).toBeVisible();
+    await expect(page.locator("#c-name")).toHaveValue("staging-web");
+    await page.keyboard.press("Escape");
+    await expect(edit).toBeHidden();
+
+    // Right-click -> Copy ssh command writes to clipboard.
+    await row(page, "staging-web").click({ button: "right" });
+    menu = page.getByRole("menu", { name: "Actions for staging-web" });
+    await menu.getByRole("menuitem", { name: /Copy ssh command/ }).click();
+    await expect(page.getByRole("status").filter({ hasText: "SSH command copied to clipboard" })).toBeVisible();
+
+    // Right-click -> Browse files switches to Files and lists the host.
+    await row(page, "staging-web").click({ button: "right" });
+    menu = page.getByRole("menu", { name: "Actions for staging-web" });
+    await menu.getByRole("menuitem", { name: /Browse files/ }).click();
+    await expect(page.locator(".workspace h1")).toHaveText("Files");
+    await expect
+      .poll(async () =>
+        ((await app.ipcCalls("list_remote_directory")) as Array<{ connectionName?: string }>).at(-1)?.connectionName,
+      )
+      .toBe("staging-web");
+  });
 });
 
 test.describe("hosts keyboard", () => {
