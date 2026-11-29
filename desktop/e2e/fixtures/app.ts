@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 /**
  * Playwright fixture that boots the SvelteKit SPA with the Tauri IPC mock
- * (`tauri-mock.js`) injected before any app code runs.
+ * (`tauri-mock/*.js`) injected before any app code runs.
  *
  * Use it through `mockOptions` (per test / per describe):
  *
@@ -64,7 +64,19 @@ type ErrorState = { errors: string[]; ignored: RegExp[] };
 const errorStates = new WeakMap<Page, ErrorState>();
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const MOCK_SOURCE = fs.readFileSync(path.join(here, "tauri-mock.js"), "utf8");
+const MOCK_PARTS = [
+  "state.js",
+  "snippets-upload.js",
+  "handlers-connections.js",
+  "handlers-terminal-sftp.js",
+  "handlers-ai-workspaces.js",
+  "runtime.js",
+];
+const MOCK_SOURCE = [
+  "(() => {",
+  ...MOCK_PARTS.map((file) => fs.readFileSync(path.join(here, "tauri-mock", file), "utf8")),
+  "})();",
+].join("\n");
 
 function optionsScript(options: MockOptions): string {
   const globals: Record<string, unknown> = {};
