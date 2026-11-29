@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.18.2] - 2026-11-29
+
+### Fixed
+- **`yolo` profile still asked for approval.** `run_readonly` and `run_many` asked a human for commands the analyzer could not prove read-only (such as `pct`, `qm` or `pvesh`) on hosts without a read-only jail, even though the `yolo` profile had allowed them. They now run without a prompt in `yolo`; hard deny rules, deny paths and `request_access` still apply, and other profiles are unchanged.
+
 ## [2.18.1] - 2026-11-29
 
 ### Changed
