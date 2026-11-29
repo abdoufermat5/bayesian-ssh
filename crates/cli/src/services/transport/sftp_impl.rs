@@ -16,6 +16,10 @@ use tracing::debug;
 
 use super::types::{RemoteEntry, SftpSession, TransportError};
 
+/// Matches `russh_sftp`'s `MAX_READ_LENGTH` (255 KiB) so each sequential read
+/// fills a single `SSH_FXP_READ` RPC instead of fragmenting into 32 KiB chunks.
+const SFTP_READ_BUF_SIZE: usize = 261_120;
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Helper — convert russh_sftp errors to TransportError
 // ──────────────────────────────────────────────────────────────────────────────
@@ -183,12 +187,12 @@ impl SftpSession for RusshSftpSession {
     ) -> Result<u64, TransportError> {
         let resolved = self.resolve_path(path).await?;
         let mut file = self.inner.open(resolved.as_ref()).await.map_err(sftp_err)?;
-        let mut buf = vec![0u8; 32 * 1024];
         let mut total: u64 = 0;
 
         loop {
+            let mut chunk = Vec::with_capacity(SFTP_READ_BUF_SIZE);
             let n = file
-                .read(&mut buf)
+                .read_buf(&mut chunk)
                 .await
                 .map_err(|e| TransportError::Permanent(anyhow!("SFTP read: {e}")))?;
             if n == 0 {
@@ -196,7 +200,7 @@ impl SftpSession for RusshSftpSession {
             }
             total += n as u64;
             debug!("sftp read_all: {n} bytes from {path} (total {total})");
-            sink.send(buf[..n].to_vec()).await.map_err(|_| {
+            sink.send(chunk).await.map_err(|_| {
                 TransportError::Permanent(anyhow!("SFTP read: sink channel closed"))
             })?;
         }
@@ -223,8 +227,9 @@ impl SftpSession for RusshSftpSession {
                 .await
                 .map_err(|e| TransportError::Permanent(anyhow!("SFTP seek: {e}")))?;
         }
-        let mut out = Vec::with_capacity(max_bytes.min(64 * 1024));
-        let mut buf = vec![0u8; 32 * 1024];
+        let buf_len = max_bytes.min(SFTP_READ_BUF_SIZE);
+        let mut out = Vec::with_capacity(buf_len);
+        let mut buf = vec![0u8; buf_len];
         while out.len() < max_bytes {
             let remaining = max_bytes - out.len();
             let to_read = remaining.min(buf.len());

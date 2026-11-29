@@ -261,6 +261,7 @@ impl client::Handler for ClientHandler {
         let addr = (target.local_host.as_str(), target.local_port);
         match tokio::net::TcpStream::connect(addr).await {
             Ok(stream) => {
+                let _ = stream.set_nodelay(true);
                 reply.accept().await;
                 let guard = ActiveConnGuard::enter(Arc::clone(&target.active_conns));
                 tokio::spawn(async move {

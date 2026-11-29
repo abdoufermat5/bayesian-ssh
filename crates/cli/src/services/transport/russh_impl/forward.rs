@@ -19,7 +19,6 @@ impl RusshTransport {
         remote_port: u16,
     ) -> Result<ForwardHandle, TransportError> {
         use tokio::net::TcpListener;
-        use tokio::sync::Mutex;
 
         let (disconnect_tx, mut disconnect_rx) = tokio::sync::oneshot::channel::<String>();
         let handler = ClientHandler::new(self.config.clone(), conn.host.clone(), conn.port)
@@ -37,8 +36,9 @@ impl RusshTransport {
             .await
             .map_err(|e| TransportError::Permanent(anyhow!("bind {bind_host}:{bind_port}: {e}")))?;
 
-        // Wrap handle in Arc<Mutex> so it can be shared across per-connection tasks.
-        let ssh = Arc::new(Mutex::new(handle));
+        // `Handle::channel_open_direct_tcpip` takes `&self`, so share via `Arc`
+        // without a mutex to allow concurrent channel opens across RTTs.
+        let ssh = Arc::new(handle);
         let active_conns = Arc::new(AtomicU32::new(0));
         let active_for_loop = Arc::clone(&active_conns);
         let remote_host = remote_host.to_string();
@@ -65,19 +65,19 @@ impl RusshTransport {
                                 )));
                             }
                         };
+                        let _ = stream.set_nodelay(true);
                         let ssh2 = Arc::clone(&ssh);
                         let rhost = remote_host.clone();
                         let counter = Arc::clone(&active_for_loop);
                         tokio::spawn(async move {
-                            let channel = {
-                                let guard = ssh2.lock().await;
-                                guard.channel_open_direct_tcpip(
+                            let channel = ssh2
+                                .channel_open_direct_tcpip(
                                     rhost,
                                     remote_port as u32,
                                     peer_addr.ip().to_string(),
                                     peer_addr.port() as u32,
-                                ).await
-                            };
+                                )
+                                .await;
                             match channel {
                                 Ok(chan) => {
                                     let _guard = ActiveConnGuard::enter(counter);
@@ -89,8 +89,7 @@ impl RusshTransport {
                     }
                 }
             };
-            let guard = ssh.lock().await;
-            let _ = guard
+            let _ = ssh
                 .disconnect(russh::Disconnect::ByApplication, "", "en")
                 .await;
             let _ = exit_tx.send(outcome);
@@ -177,7 +176,6 @@ impl RusshTransport {
         bind_port: u16,
     ) -> Result<ForwardHandle, TransportError> {
         use tokio::net::TcpListener;
-        use tokio::sync::Mutex;
 
         let (disconnect_tx, mut disconnect_rx) = tokio::sync::oneshot::channel::<String>();
         let handler = ClientHandler::new(self.config.clone(), conn.host.clone(), conn.port)
@@ -195,7 +193,7 @@ impl RusshTransport {
             .await
             .map_err(|e| TransportError::Permanent(anyhow!("bind {bind_host}:{bind_port}: {e}")))?;
 
-        let ssh = Arc::new(Mutex::new(handle));
+        let ssh = Arc::new(handle);
         let active_conns = Arc::new(AtomicU32::new(0));
         let active_for_loop = Arc::clone(&active_conns);
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
@@ -221,6 +219,7 @@ impl RusshTransport {
                                 )));
                             }
                         };
+                        let _ = stream.set_nodelay(true);
                         let ssh2 = Arc::clone(&ssh);
                         let counter = Arc::clone(&active_for_loop);
                         tokio::spawn(async move {
@@ -228,15 +227,14 @@ impl RusshTransport {
                             let mut stream = stream;
                             match socks5::handshake(&mut stream).await {
                                 Ok((target_host, target_port)) => {
-                                    let channel = {
-                                        let guard = ssh2.lock().await;
-                                        guard.channel_open_direct_tcpip(
+                                    let channel = ssh2
+                                        .channel_open_direct_tcpip(
                                             target_host,
                                             target_port as u32,
                                             peer_addr.ip().to_string(),
                                             peer_addr.port() as u32,
-                                        ).await
-                                    };
+                                        )
+                                        .await;
                                     match channel {
                                         Ok(chan) => {
                                             if socks5::send_reply(&mut stream, socks5::REP_SUCCEEDED).await.is_ok() {
@@ -256,8 +254,7 @@ impl RusshTransport {
                     }
                 }
             };
-            let guard = ssh.lock().await;
-            let _ = guard
+            let _ = ssh
                 .disconnect(russh::Disconnect::ByApplication, "", "en")
                 .await;
             let _ = exit_tx.send(outcome);
@@ -267,13 +264,21 @@ impl RusshTransport {
     }
 }
 
+const TUNNEL_COPY_BUF_SIZE: usize = 64 * 1024;
+
 /// Bidirectionally proxy bytes between a local `TcpStream` and an SSH `direct-tcpip` channel.
 pub(super) async fn proxy_tcp_channel(
     stream: tokio::net::TcpStream,
     channel: russh::Channel<russh::client::Msg>,
 ) {
-    use tokio::io::copy_bidirectional;
+    use tokio::io::copy_bidirectional_with_sizes;
     let mut tcp = stream;
     let mut ssh = channel.into_stream();
-    let _ = copy_bidirectional(&mut tcp, &mut ssh).await;
+    let _ = copy_bidirectional_with_sizes(
+        &mut tcp,
+        &mut ssh,
+        TUNNEL_COPY_BUF_SIZE,
+        TUNNEL_COPY_BUF_SIZE,
+    )
+    .await;
 }

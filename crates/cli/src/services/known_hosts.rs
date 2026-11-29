@@ -7,9 +7,12 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use hmac::{Hmac, Mac};
 use sha1::Digest;
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::SystemTime;
 use thiserror::Error;
 
 type HmacSha1 = Hmac<sha1::Sha1>;
@@ -67,15 +70,154 @@ enum HostPattern {
 impl HostPattern {
     /// OpenSSH semantics: entries for non-default ports are stored as
     /// `[host]:port`, and only that canonical form is matched.
-    fn matches(&self, hostname: &str, port: u16) -> bool {
-        let canonical = canonical_hostport(hostname, port);
+    fn matches(&self, canonical_host: &str) -> bool {
         match self {
-            HostPattern::Plain(p) => glob_match(p, &canonical),
+            HostPattern::Plain(p) => glob_match(p, canonical_host),
             HostPattern::Hashed { salt, hash } => {
-                hmac_sha1_matches(salt, hash, canonical.as_bytes())
+                hmac_sha1_matches(salt, hash, canonical_host.as_bytes())
             }
         }
     }
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Process-wide mtime/size cache for parsed known_hosts files
+// ──────────────────────────────────────────────────────────────────────────────
+
+const MAX_CACHED_FILES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                modified,
+                len: meta.len(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                modified,
+                len: meta.len(),
+            })
+        }
+    }
+}
+
+type EntryList = Arc<Vec<KnownEntry>>;
+
+struct CachedKnownHosts {
+    stamp: FileStamp,
+    entries: EntryList,
+}
+
+struct LoadedEntries {
+    entries: EntryList,
+    #[cfg_attr(not(test), expect(dead_code, reason = "inspected by cache unit tests"))]
+    cache_hit: bool,
+}
+
+fn known_hosts_cache() -> &'static RwLock<HashMap<PathBuf, CachedKnownHosts>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedKnownHosts>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn cache_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn invalidate_cache(path: &Path) {
+    let key = cache_key(path);
+    let mut cache = known_hosts_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.remove(&key);
+    if key != path {
+        cache.remove(path);
+    }
+}
+
+fn parse_file(file: fs::File) -> Result<Vec<KnownEntry>, KnownHostsError> {
+    let mut entries = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        if let Some(entry) = parse_entry(&line) {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+/// Load parsed entries for `path`, reusing the cached parse when the file's
+/// `(mtime, len[, dev, ino])` stamp is unchanged.
+fn load_entries_with_hit(path: &Path) -> Result<Option<LoadedEntries>, KnownHostsError> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(KnownHostsError::Io(e)),
+    };
+
+    let key = cache_key(path);
+    if let Some(stamp) = FileStamp::from_metadata(&meta) {
+        let cache = known_hosts_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.get(&key)
+            && cached.stamp == stamp
+        {
+            return Ok(Some(LoadedEntries {
+                entries: Arc::clone(&cached.entries),
+                cache_hit: true,
+            }));
+        }
+    }
+
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(KnownHostsError::Io(e)),
+    };
+    let open_stamp = file
+        .metadata()
+        .ok()
+        .and_then(|m| FileStamp::from_metadata(&m));
+    let entries = Arc::new(parse_file(file)?);
+
+    if let Some(stamp) = open_stamp {
+        let mut cache = known_hosts_cache()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_CACHED_FILES && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedKnownHosts {
+                stamp,
+                entries: Arc::clone(&entries),
+            },
+        );
+    }
+
+    Ok(Some(LoadedEntries {
+        entries,
+        cache_hit: false,
+    }))
 }
 
 fn canonical_hostport(host: &str, port: u16) -> String {
@@ -193,23 +335,20 @@ pub fn check(
 ) -> Result<CheckResult, KnownHostsError> {
     let remote_fp = fingerprint_sha256(key_bytes);
 
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CheckResult::Unknown),
-        Err(e) => return Err(KnownHostsError::Io(e)),
+    let Some(loaded) = load_entries_with_hit(path)? else {
+        return Ok(CheckResult::Unknown);
     };
+    let entries = loaded.entries;
 
-    // Scan the whole file: a host may legitimately have several entries for
+    let canonical = canonical_hostport(hostname, port);
+
+    // Scan all entries: a host may legitimately have several entries for
     // the same key type (rotation, hashed + plain), and a `@revoked` line
     // later in the file must still win over an earlier match.
     let mut known_good = false;
     let mut stored_fp: Option<String> = None;
-    for line in BufReader::new(file).lines() {
-        let line = line?;
-        let Some(entry) = parse_entry(&line) else {
-            continue;
-        };
-        if !entry.patterns.iter().any(|p| p.matches(hostname, port)) {
+    for entry in entries.iter() {
+        if !entry.patterns.iter().any(|p| p.matches(&canonical)) {
             continue;
         }
 
@@ -276,6 +415,8 @@ pub fn append(
     let host_field = canonical_hostport(hostname, port);
     let key_b64 = B64.encode(key_bytes);
     writeln!(file, "{host_field} {key_type} {key_b64}")?;
+    drop(file);
+    invalidate_cache(path);
     Ok(())
 }
 
@@ -287,131 +428,5 @@ pub fn fingerprint_sha256(key_bytes: &[u8]) -> String {
     format!("SHA256:{}", encoded.trim_end_matches('='))
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// Tests
-// ──────────────────────────────────────────────────────────────────────────────
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::NamedTempFile;
-
-    fn dummy_key(seed: u8) -> Vec<u8> {
-        vec![seed; 32]
-    }
-
-    #[test]
-    fn append_and_find_plain_entry() {
-        let f = NamedTempFile::new().unwrap();
-        let key = dummy_key(0xAB);
-        append(f.path(), "example.com", 22, "ssh-ed25519", &key).unwrap();
-        let result = check(f.path(), "example.com", 22, "ssh-ed25519", &key).unwrap();
-        assert_eq!(result, CheckResult::KnownGood);
-    }
-
-    #[test]
-    fn unknown_host_returns_unknown() {
-        let f = NamedTempFile::new().unwrap();
-        let key = dummy_key(0x01);
-        let result = check(f.path(), "nowhere.example", 22, "ssh-ed25519", &key).unwrap();
-        assert_eq!(result, CheckResult::Unknown);
-    }
-
-    #[test]
-    fn mismatch_detected() {
-        let f = NamedTempFile::new().unwrap();
-        let stored = dummy_key(0x01);
-        let remote = dummy_key(0x02);
-        append(f.path(), "host.example", 22, "ssh-ed25519", &stored).unwrap();
-        let result = check(f.path(), "host.example", 22, "ssh-ed25519", &remote).unwrap();
-        assert!(matches!(result, CheckResult::Mismatch { .. }));
-    }
-
-    #[test]
-    fn non_standard_port_canonical_form() {
-        let f = NamedTempFile::new().unwrap();
-        let key = dummy_key(0x42);
-        append(f.path(), "srv.example", 2222, "ssh-ed25519", &key).unwrap();
-        // Standard port should NOT find the entry stored under port 2222
-        let r1 = check(f.path(), "srv.example", 22, "ssh-ed25519", &key).unwrap();
-        assert_eq!(r1, CheckResult::Unknown);
-        // Correct port should match
-        let r2 = check(f.path(), "srv.example", 2222, "ssh-ed25519", &key).unwrap();
-        assert_eq!(r2, CheckResult::KnownGood);
-    }
-
-    #[test]
-    fn glob_star_matches_subdomain() {
-        assert!(glob_match("*.example.com", "foo.example.com"));
-        assert!(!glob_match("*.example.com", "example.com"));
-    }
-
-    #[test]
-    fn fingerprint_format() {
-        let key = dummy_key(0xFF);
-        let fp = fingerprint_sha256(&key);
-        assert!(fp.starts_with("SHA256:"));
-        assert!(!fp.ends_with('='));
-    }
-
-    #[test]
-    fn revoked_key_is_reported_even_after_good_entry() {
-        let f = NamedTempFile::new().unwrap();
-        let key = dummy_key(0x07);
-        append(f.path(), "rev.example", 22, "ssh-ed25519", &key).unwrap();
-        let mut file = fs::OpenOptions::new().append(true).open(f.path()).unwrap();
-        writeln!(file, "@revoked * ssh-ed25519 {}", B64.encode(&key)).unwrap();
-        let r = check(f.path(), "rev.example", 22, "ssh-ed25519", &key).unwrap();
-        assert!(matches!(r, CheckResult::Revoked { .. }));
-    }
-
-    #[test]
-    fn any_matching_entry_wins_over_stale_one() {
-        let f = NamedTempFile::new().unwrap();
-        append(f.path(), "rot.example", 22, "ssh-ed25519", &dummy_key(0x01)).unwrap();
-        append(f.path(), "rot.example", 22, "ssh-ed25519", &dummy_key(0x02)).unwrap();
-        let r = check(f.path(), "rot.example", 22, "ssh-ed25519", &dummy_key(0x02)).unwrap();
-        assert_eq!(r, CheckResult::KnownGood);
-    }
-
-    #[test]
-    fn cert_authority_line_is_not_a_host_key() {
-        let f = NamedTempFile::new().unwrap();
-        let mut file = fs::OpenOptions::new().append(true).open(f.path()).unwrap();
-        writeln!(
-            file,
-            "@cert-authority ca.example ssh-ed25519 {}",
-            B64.encode(dummy_key(9))
-        )
-        .unwrap();
-        let r = check(f.path(), "ca.example", 22, "ssh-ed25519", &dummy_key(1)).unwrap();
-        assert_eq!(r, CheckResult::Unknown);
-    }
-
-    #[test]
-    fn default_port_entry_does_not_match_other_port() {
-        let f = NamedTempFile::new().unwrap();
-        append(f.path(), "multi.example", 22, "ssh-ed25519", &dummy_key(1)).unwrap();
-        let r = check(
-            f.path(),
-            "multi.example",
-            2222,
-            "ssh-ed25519",
-            &dummy_key(2),
-        )
-        .unwrap();
-        assert_eq!(r, CheckResult::Unknown);
-    }
-
-    #[test]
-    fn blob_key_type_reads_wire_name() {
-        let mut blob = Vec::new();
-        blob.extend_from_slice(&7u32.to_be_bytes());
-        blob.extend_from_slice(b"ssh-rsa");
-        blob.extend_from_slice(&[0, 0, 0, 1, 0x23]);
-        assert_eq!(blob_key_type(&blob), Some("ssh-rsa"));
-        assert_eq!(blob_key_type(&[0, 0, 0, 9, b'x']), None);
-        assert_eq!(blob_key_type(&[0xff, 0xff, 0xff, 0xff]), None);
-        assert_eq!(blob_key_type(&[]), None);
-    }
-}
+mod tests;
