@@ -43,7 +43,6 @@
 933 crates/gui/src/commands/ai/api.rs
 815 crates/gui/src/commands/ai/tests.rs
 675 crates/gui/src/commands/connections.rs
-646 crates/gui/src/commands/mod.rs
 900 crates/gui/src/commands/security.rs
 672 crates/gui/src/commands/snippets.rs
 936 crates/gui/src/commands/tunnels.rs
