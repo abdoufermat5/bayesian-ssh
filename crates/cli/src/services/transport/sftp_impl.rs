@@ -7,10 +7,11 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use russh_sftp::client::SftpSession as RawSftp;
 use russh_sftp::protocol::OpenFlags;
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{OnceCell, mpsc};
 use tracing::debug;
 
 use super::types::{RemoteEntry, SftpSession, TransportError};
@@ -23,6 +24,25 @@ fn sftp_err(e: russh_sftp::client::error::Error) -> TransportError {
     TransportError::Permanent(anyhow!("SFTP error: {e}"))
 }
 
+fn expand_tilde_with_home(path: &str, home: &str) -> String {
+    let base = home.trim_end_matches('/');
+    let rest = path
+        .strip_prefix("~/")
+        .or_else(|| (path == "~").then_some(""))
+        .unwrap_or("");
+    if rest.is_empty() {
+        if base.is_empty() {
+            "/".to_string()
+        } else {
+            base.to_string()
+        }
+    } else if base.is_empty() {
+        format!("/{rest}")
+    } else {
+        format!("{base}/{rest}")
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // RusshSftpSession
 // ──────────────────────────────────────────────────────────────────────────────
@@ -31,13 +51,28 @@ fn sftp_err(e: russh_sftp::client::error::Error) -> TransportError {
 /// are open (which hold a clone).
 pub struct RusshSftpSession {
     inner: Arc<RawSftp>,
+    /// Lazily resolved remote `$HOME` via `SSH_FXP_REALPATH(".")` so `~` and
+    /// `~/...` work over the shell-less SFTP protocol.
+    home: OnceCell<String>,
 }
 
 impl RusshSftpSession {
     pub fn new(inner: RawSftp) -> Self {
         Self {
             inner: Arc::new(inner),
+            home: OnceCell::new(),
         }
+    }
+
+    async fn resolve_path<'a>(&self, path: &'a str) -> Result<Cow<'a, str>, TransportError> {
+        if path != "~" && !path.starts_with("~/") {
+            return Ok(Cow::Borrowed(path));
+        }
+        let home = self
+            .home
+            .get_or_try_init(|| async { self.inner.canonicalize(".").await.map_err(sftp_err) })
+            .await?;
+        Ok(Cow::Owned(expand_tilde_with_home(path, home)))
     }
 }
 
@@ -48,7 +83,12 @@ impl RusshSftpSession {
 #[async_trait]
 impl SftpSession for RusshSftpSession {
     async fn list(&self, path: &str) -> Result<Vec<RemoteEntry>, TransportError> {
-        let read_dir = self.inner.read_dir(path).await.map_err(sftp_err)?;
+        let resolved = self.resolve_path(path).await?;
+        let read_dir = self
+            .inner
+            .read_dir(resolved.as_ref())
+            .await
+            .map_err(sftp_err)?;
         let entries = read_dir
             .into_iter()
             .map(|entry| {
@@ -56,7 +96,7 @@ impl SftpSession for RusshSftpSession {
                 let ft = meta.file_type();
                 RemoteEntry {
                     name: entry.file_name(),
-                    path: PathBuf::from(path).join(entry.file_name()),
+                    path: PathBuf::from(resolved.as_ref()).join(entry.file_name()),
                     is_dir: ft.is_dir(),
                     is_symlink: ft.is_symlink(),
                     size: meta.size.unwrap_or(0),
@@ -69,15 +109,20 @@ impl SftpSession for RusshSftpSession {
     }
 
     async fn stat(&self, path: &str) -> Result<RemoteEntry, TransportError> {
-        let meta = self.inner.metadata(path).await.map_err(sftp_err)?;
+        let resolved = self.resolve_path(path).await?;
+        let meta = self
+            .inner
+            .metadata(resolved.as_ref())
+            .await
+            .map_err(sftp_err)?;
         let ft = meta.file_type();
-        let name = PathBuf::from(path)
+        let name = PathBuf::from(resolved.as_ref())
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_owned());
+            .unwrap_or_else(|| resolved.as_ref().to_owned());
         Ok(RemoteEntry {
             name,
-            path: PathBuf::from(path),
+            path: PathBuf::from(resolved.as_ref()),
             is_dir: ft.is_dir(),
             is_symlink: ft.is_symlink(),
             size: meta.size.unwrap_or(0),
@@ -87,30 +132,48 @@ impl SftpSession for RusshSftpSession {
     }
 
     async fn mkdir(&self, path: &str, _mode: u32) -> Result<(), TransportError> {
+        let resolved = self.resolve_path(path).await?;
         // russh_sftp's create_dir does not accept a mode parameter; the server
         // applies its own umask. Pass the desired mode via set_metadata after.
-        self.inner.create_dir(path).await.map_err(sftp_err)?;
+        self.inner
+            .create_dir(resolved.as_ref())
+            .await
+            .map_err(sftp_err)?;
         Ok(())
     }
 
     async fn remove(&self, path: &str) -> Result<(), TransportError> {
+        let resolved = self.resolve_path(path).await?;
         // Try file removal first; fall back to directory removal.
-        match self.inner.remove_file(path).await {
+        match self.inner.remove_file(resolved.as_ref()).await {
             Ok(()) => Ok(()),
-            Err(_) => self.inner.remove_dir(path).await.map_err(sftp_err),
+            Err(_) => self
+                .inner
+                .remove_dir(resolved.as_ref())
+                .await
+                .map_err(sftp_err),
         }
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<(), TransportError> {
-        self.inner.rename(from, to).await.map_err(sftp_err)
+        let from = self.resolve_path(from).await?;
+        let to = self.resolve_path(to).await?;
+        self.inner
+            .rename(from.as_ref(), to.as_ref())
+            .await
+            .map_err(sftp_err)
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> Result<(), TransportError> {
+        let resolved = self.resolve_path(path).await?;
         let attrs = russh_sftp::protocol::FileAttributes {
             permissions: Some(mode),
             ..Default::default()
         };
-        self.inner.set_metadata(path, attrs).await.map_err(sftp_err)
+        self.inner
+            .set_metadata(resolved.as_ref(), attrs)
+            .await
+            .map_err(sftp_err)
     }
 
     async fn read_all(
@@ -118,7 +181,8 @@ impl SftpSession for RusshSftpSession {
         path: &str,
         sink: mpsc::Sender<Vec<u8>>,
     ) -> Result<u64, TransportError> {
-        let mut file = self.inner.open(path).await.map_err(sftp_err)?;
+        let resolved = self.resolve_path(path).await?;
+        let mut file = self.inner.open(resolved.as_ref()).await.map_err(sftp_err)?;
         let mut buf = vec![0u8; 32 * 1024];
         let mut total: u64 = 0;
 
@@ -152,7 +216,8 @@ impl SftpSession for RusshSftpSession {
         if max_bytes == 0 {
             return Ok(Vec::new());
         }
-        let mut file = self.inner.open(path).await.map_err(sftp_err)?;
+        let resolved = self.resolve_path(path).await?;
+        let mut file = self.inner.open(resolved.as_ref()).await.map_err(sftp_err)?;
         if offset > 0 {
             file.seek(std::io::SeekFrom::Start(offset))
                 .await
@@ -200,9 +265,10 @@ impl SftpSession for RusshSftpSession {
             OpenFlags::WRITE | OpenFlags::CREATE
         };
 
+        let resolved = self.resolve_path(path).await?;
         let mut file = self
             .inner
-            .open_with_flags_and_attributes(path, flags, attrs)
+            .open_with_flags_and_attributes(resolved.as_ref(), flags, attrs)
             .await
             .map_err(sftp_err)?;
 
@@ -234,5 +300,26 @@ impl SftpSession for RusshSftpSession {
             .await
             .map_err(|e| TransportError::Permanent(anyhow!("SFTP close: {e}")))?;
         Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_tilde_with_home;
+
+    #[test]
+    fn expands_tilde_against_resolved_sftp_home() {
+        assert_eq!(expand_tilde_with_home("~", "/home/alice"), "/home/alice");
+        assert_eq!(expand_tilde_with_home("~/", "/home/alice"), "/home/alice");
+        assert_eq!(
+            expand_tilde_with_home("~/flemmard.png", "/home/alice"),
+            "/home/alice/flemmard.png"
+        );
+        assert_eq!(
+            expand_tilde_with_home("~/sub/dir", "/home/alice/"),
+            "/home/alice/sub/dir"
+        );
+        assert_eq!(expand_tilde_with_home("~", "/"), "/");
+        assert_eq!(expand_tilde_with_home("~/file.txt", "/"), "/file.txt");
     }
 }
