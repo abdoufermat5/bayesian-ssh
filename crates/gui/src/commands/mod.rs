@@ -38,6 +38,7 @@ pub use connections::*;
 pub use dialogs::*;
 pub use env::*;
 pub use error::CommandError;
+pub(crate) use error::run_blocking;
 pub use history::*;
 pub use import::*;
 pub use pty::*;
@@ -201,9 +202,13 @@ impl Drop for PooledDatabase {
 
 pub fn open_db_and_config() -> Result<(PooledDatabase, AppConfig), CommandError> {
     let config = load_config()?;
+    Ok((open_pooled_db(&config)?, config))
+}
+
+/// Idle pooled connection for `config`'s database, or a freshly opened one.
+pub fn open_pooled_db(config: &AppConfig) -> Result<PooledDatabase, CommandError> {
     let path = config.database_path.clone();
     let window_days = config.prediction.window_days;
-
     if path.exists() {
         let mut pool = DB_POOL
             .lock()
@@ -213,26 +218,20 @@ pub fn open_db_and_config() -> Result<(PooledDatabase, AppConfig), CommandError>
             .rposition(|(p, w, _)| *p == path && *w == window_days)
         {
             let (path, window_days, db) = pool.swap_remove(idx);
-            return Ok((
-                PooledDatabase {
-                    path,
-                    window_days,
-                    db: Some(db),
-                },
-                config,
-            ));
+            let db = Some(db);
+            return Ok(PooledDatabase {
+                path,
+                window_days,
+                db,
+            });
         }
     }
-
-    let db = Database::new(&config)?;
-    Ok((
-        PooledDatabase {
-            path,
-            window_days,
-            db: Some(db),
-        },
-        config,
-    ))
+    let db = Some(Database::new(config)?);
+    Ok(PooledDatabase {
+        path,
+        window_days,
+        db,
+    })
 }
 
 pub const MAX_DETACHED_BUFFER_BYTES: usize = 512 * 1024;

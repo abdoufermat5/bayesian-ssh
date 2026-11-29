@@ -1,9 +1,6 @@
 //! Session teardown: recording finalisation, reaping and the close commands.
 
-use crate::commands::CommandError;
-use crate::commands::{PtySession, PtyState};
-use bayesian_ssh::config::AppConfig;
-use bayesian_ssh::database::Database;
+use crate::commands::{CommandError, PtySession, PtyState, open_db_and_config, run_blocking};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -31,9 +28,7 @@ pub(super) fn finalize_db_session(
         return;
     };
 
-    if let Ok(config) = AppConfig::load(None)
-        && let Ok(db) = Database::new(&config)
-    {
+    if let Ok((db, config)) = open_db_and_config() {
         if let Some(ref text) = recorded_text {
             let _ = db.index_session_text(session_id, text);
         }
@@ -121,16 +116,19 @@ fn close_pty_inner(
 }
 
 // `Child::kill` waits up to ~200 ms for the child to exit after SIGHUP: keep
-// it off the main/UI thread.
-#[tauri::command(async)]
-pub fn close_pty(
+// it off both the main/UI thread and Tokio async workers.
+#[tauri::command]
+pub async fn close_pty(
     app: AppHandle,
-    state: State<'_, PtyState>,
     session_id: String,
     close_window: Option<bool>,
 ) -> Result<(), CommandError> {
-    let _ = close_pty_inner(&app, &state, session_id, close_window);
-    Ok(())
+    run_blocking(move || {
+        let state = app.state::<PtyState>();
+        let _ = close_pty_inner(&app, &state, session_id, close_window);
+        Ok(())
+    })
+    .await
 }
 
 /// Close every active PTY session and wait up to `timeout` for their reaper
@@ -171,17 +169,21 @@ pub fn close_all_ptys_and_wait(app: AppHandle, state: &PtyState, timeout: Durati
     count
 }
 
-#[tauri::command(async)]
-pub fn close_all_ptys(app: AppHandle, state: State<'_, PtyState>) -> Result<usize, CommandError> {
-    let session_ids: Vec<String> = {
-        let sessions = state.lock_sessions();
-        sessions.keys().cloned().collect()
-    };
+#[tauri::command]
+pub async fn close_all_ptys(app: AppHandle) -> Result<usize, CommandError> {
+    run_blocking(move || {
+        let state = app.state::<PtyState>();
+        let session_ids: Vec<String> = {
+            let sessions = state.lock_sessions();
+            sessions.keys().cloned().collect()
+        };
 
-    let count = session_ids.len();
-    for session_id in session_ids {
-        let _ = close_pty_inner(&app, &state, session_id, None);
-    }
+        let count = session_ids.len();
+        for session_id in session_ids {
+            let _ = close_pty_inner(&app, &state, session_id, None);
+        }
 
-    Ok(count)
+        Ok(count)
+    })
+    .await
 }
