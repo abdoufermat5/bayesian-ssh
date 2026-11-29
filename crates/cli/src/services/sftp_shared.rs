@@ -115,9 +115,9 @@ fn build_ls_argv(conn: &Connection, path: &str, shkc: &str) -> (Vec<String>, boo
 /// `--color=never` overrides `LS_COLORS`/defaults on GNU ls. The fallback
 /// covers non-GNU `ls` (BusyBox/BSD), which rejects the GNU-only flags.
 fn build_ls_command(path: &str) -> String {
-    let escaped = path.replace('\'', "'\"'\"'");
+    let quoted = quote_remote_path(path);
     format!(
-        "LC_ALL=C command ls -la --color=never --time-style=long-iso -- '{escaped}' 2>/dev/null || LC_ALL=C command ls -la -- '{escaped}'"
+        "LC_ALL=C command ls -la --color=never --time-style=long-iso -- {quoted} 2>/dev/null || LC_ALL=C command ls -la -- {quoted}"
     )
 }
 
@@ -499,15 +499,14 @@ fn gui_exec_options(timeout: Duration) -> ExecOptions {
     }
 }
 
-/// Single-quote a remote path for POSIX `sh` execution while preserving leading
-/// `~/` home-directory expansion when present.
+/// Single-quote a remote path for POSIX `sh`, preserving leading `~` / `~/`.
 fn quote_remote_path(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        let escaped = rest.replace('\'', "'\"'\"'");
-        format!("~/'{escaped}'")
-    } else {
-        let escaped = path.replace('\'', "'\"'\"'");
-        format!("'{escaped}'")
+    if path == "~" {
+        return "~".to_string();
+    }
+    match path.strip_prefix("~/") {
+        Some(rest) => format!("~/'{}'", rest.replace('\'', "'\"'\"'")),
+        None => format!("'{}'", path.replace('\'', "'\"'\"'")),
     }
 }
 
@@ -932,16 +931,16 @@ mod tests {
 
     #[test]
     fn quote_remote_path_escapes_single_quotes_and_preserves_tilde() {
-        use super::quote_remote_path;
-
-        assert_eq!(quote_remote_path("/tmp/my file.txt"), "'/tmp/my file.txt'");
-        assert_eq!(
-            quote_remote_path("/tmp/it's;rm -rf /"),
-            "'/tmp/it'\"'\"'s;rm -rf /'"
-        );
-        assert_eq!(
-            quote_remote_path("~/my 'notes'.txt"),
-            "~/'my '\"'\"'notes'\"'\"'.txt'"
-        );
+        use super::{build_ls_command, quote_remote_path};
+        for (input, expected) in [
+            ("~", "~"),
+            ("/tmp/my file.txt", "'/tmp/my file.txt'"),
+            ("/tmp/it's;rm -rf /", "'/tmp/it'\"'\"'s;rm -rf /'"),
+            ("~/my 'notes'.txt", "~/'my '\"'\"'notes'\"'\"'.txt'"),
+        ] {
+            assert_eq!(quote_remote_path(input), expected);
+        }
+        assert!(build_ls_command("~").contains(" -- ~ "));
+        assert!(build_ls_command("~/docs").contains(" -- ~/'docs' "));
     }
 }
