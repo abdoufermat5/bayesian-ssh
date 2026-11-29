@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.18.0] - 2026-11-29
+
+### Added
+- **Cloud-native SSH transports, inventory & user certificates.** Added cloud transport support (route chips, transport selector, and cloud inventory sources) and OpenSSH user certificate inspection with expiry alerts across CLI and Desktop.
+- **Managed SSH tunnels.** Added remote port forwarding (`-R`), an in-process tunnel supervisor, `bssh tunnel` subcommands, and a Console **Tunnels** drawer with live tunnel registry.
+- **Reusable snippets & runbooks.** Added a template engine and `bssh snippet` CLI commands, plus a Desktop **Snippets** drawer and run modal supporting terminal insertion and fleet execution.
+- **Saved Console workspace layouts.** Added `bssh workspace` and Desktop workspace persistence to save and restore multi-session layouts and tab groups across environments.
+- **Terminal operator ergonomics.** Added bastion-safe broadcast input, reconnect handling, OSC 7 CWD-synced **Browse files here** jumps to Files (SFTP), OSC 133 command blocks (copy last command/output, save as snippet), and output triggers.
+- **AI terminal handoff, new MCP tools & Antigravity support.** Added interactive terminal handoff takeover flow from AI agents to the Console, 6 new policy-governed MCP tools (handoff, transfer, tunnels, snippets), `allow_tunnels` policy UI, `yolo` autonomous profile with **Stop all** MCP action, and Antigravity (`agy`) MCP client installation with symlink-safe config writes.
+- **Richer Bayesian ranking & shell completions.** Added richer context signals, dynamic shell completions, and a Desktop **Why this rank?** explanation popover.
+- **SQLite v14 schema.** Added schema migration v14 for managed tunnels, snippets, and saved workspaces.
+
+### Changed
+- **Codebase modularization & quality gates.** Split oversized Rust and Svelte/TypeScript modules into focused submodules and added ratcheting file-length enforcement in CI, Makefile, and git hooks.
+- **Performance & idioms.** Boxed large async futures and streamed relay recipient hashes across CLI and `teams-proto`.
+
+### Fixed
+- **SFTP & uploads.** Expanded `~` / `~/` in both shell directory listings and native `russh-sftp` operations (`RusshSftpSession`), and registered OS drag-and-drop paths in `AllowedPaths` so drag-and-drop uploads work.
+- **Desktop menus, density & popovers.** Fixed host list right-click context menu actions (capturing target host before closing), prevented WebKitGTK `AnchoredPopover` focusout races on button clicks, suppressed the native WebView right-click menu outside editable inputs, and wired **Settings → Appearance → Density** tokens across tables, navigation, menus, and settings rows.
+- **Kerberos & AI bridge.** Scoped Kerberos expiry monitoring and notifications to the active environment, matched `AiEvent::Call` with `Decision::Allow` on the AI handoff IPC bridge, and prevented brace-expansion overflow and exponential glob DoS in the AI analyzer.
+- **CLI & GUI stability.** Prevented port truncation, dirty SQLite pool recycling, and mutex-held I/O.
+
 ## [2.17.0] - 2026-11-27
 
 ### Security
