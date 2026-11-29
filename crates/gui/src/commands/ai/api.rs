@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bayesian_ssh::config::AppConfig;
-use bayesian_ssh::database::Database;
 use bayesian_ssh::services::ai::install::{Client, InstallOptions, detected_clients, run_install};
 use bayesian_ssh::services::ai::policy;
 use bayesian_ssh::services::ai::prune::{self, AiStorage, PruneOutcome, PrunePlan, PruneRequest};
@@ -22,7 +21,7 @@ use super::types::{
     AiClientInstallResult, AiClientStatus, AiPolicyDto, AiSettingsView, HandoffRequest, RunSummary,
     StoredEvent,
 };
-use crate::commands::{AllowedPaths, CommandError};
+use crate::commands::{AllowedPaths, CommandError, open_pooled_db, run_blocking};
 
 /// Starts the discovery task and manages the hub as Tauri state.
 pub fn start(app: &AppHandle) {
@@ -225,8 +224,8 @@ fn build_settings_view(config: &AppConfig) -> AiSettingsView {
             warnings.insert(name.clone(), w);
         }
     }
-    let available_sources = Database::new(config)
-        .and_then(|db| db.list_sources())
+    let available_sources = open_pooled_db(config)
+        .and_then(|db| Ok(db.list_sources()?))
         .map(|list| {
             let mut names: Vec<String> = list.into_iter().map(|s| s.source.name).collect();
             names.sort();
@@ -395,150 +394,161 @@ fn resolve_bssh_cli_binary() -> Result<PathBuf, String> {
 }
 
 /// Configurable view of `config.ai`, built-in profile defaults, and detected AI clients.
-#[tauri::command(async)]
-pub fn ai_settings() -> Result<AiSettingsView, CommandError> {
-    let config = AppConfig::load(None)?;
-    Ok(build_settings_view(&config))
+#[tauri::command]
+pub async fn ai_settings() -> Result<AiSettingsView, CommandError> {
+    run_blocking(|| Ok(build_settings_view(&AppConfig::load(None)?))).await
 }
 
 /// Update global AI settings (`approval_timeout_secs`, `record_output`, `trusted_tag_sources`).
-#[tauri::command(async)]
-pub fn ai_save_global_settings(
+#[tauri::command]
+pub async fn ai_save_global_settings(
     approval_timeout_secs: u64,
     record_output: bool,
     trusted_tag_sources: Vec<String>,
 ) -> Result<AiSettingsView, CommandError> {
-    let mut config = AppConfig::load(None)?;
-    let config_file = config.config_file();
-    let existing_tunnels = read_policy_allow_tunnels(&config_file);
-    apply_global_settings(
-        &mut config,
-        approval_timeout_secs,
-        record_output,
-        trusted_tag_sources,
-    )
-    .map_err(CommandError::from)?;
-    config.save()?;
-    persist_policy_allow_tunnels(&config_file, &existing_tunnels)?;
-    Ok(build_settings_view(&config))
+    run_blocking(move || {
+        let mut config = AppConfig::load(None)?;
+        let config_file = config.config_file();
+        let existing_tunnels = read_policy_allow_tunnels(&config_file);
+        apply_global_settings(
+            &mut config,
+            approval_timeout_secs,
+            record_output,
+            trusted_tag_sources,
+        )
+        .map_err(CommandError::from)?;
+        config.save()?;
+        persist_policy_allow_tunnels(&config_file, &existing_tunnels)?;
+        Ok(build_settings_view(&config))
+    })
+    .await
 }
 
 /// Create or update a named AI policy in `config.json`.
-#[tauri::command(async)]
-pub fn ai_save_policy(
+#[tauri::command]
+pub async fn ai_save_policy(
     name: String,
     original_name: Option<String>,
     policy: AiPolicyDto,
 ) -> Result<AiSettingsView, CommandError> {
-    let mut config = AppConfig::load(None)?;
-    let config_file = config.config_file();
-    let mut allow_tunnels_map = read_policy_allow_tunnels(&config_file);
-    let allow_tunnels = policy.allow_tunnels;
-    let validated_name = validate_policy_name(&name).map_err(CommandError::from)?;
-    let orig_trimmed = original_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    apply_policy_save(
-        &mut config,
-        &validated_name,
-        orig_trimmed,
-        policy.into_policy(),
-    )
-    .map_err(CommandError::from)?;
-    if let Some(old) = orig_trimmed
-        && old != validated_name
-    {
-        allow_tunnels_map.remove(old);
-    }
-    allow_tunnels_map.insert(validated_name, allow_tunnels);
-    config.save()?;
-    persist_policy_allow_tunnels(&config_file, &allow_tunnels_map)?;
-    Ok(build_settings_view(&config))
+    run_blocking(move || {
+        let mut config = AppConfig::load(None)?;
+        let config_file = config.config_file();
+        let mut allow_tunnels_map = read_policy_allow_tunnels(&config_file);
+        let allow_tunnels = policy.allow_tunnels;
+        let validated_name = validate_policy_name(&name).map_err(CommandError::from)?;
+        let orig_trimmed = original_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        apply_policy_save(
+            &mut config,
+            &validated_name,
+            orig_trimmed,
+            policy.into_policy(),
+        )
+        .map_err(CommandError::from)?;
+        if let Some(old) = orig_trimmed
+            && old != validated_name
+        {
+            allow_tunnels_map.remove(old);
+        }
+        allow_tunnels_map.insert(validated_name, allow_tunnels);
+        config.save()?;
+        persist_policy_allow_tunnels(&config_file, &allow_tunnels_map)?;
+        Ok(build_settings_view(&config))
+    })
+    .await
 }
 
 /// Delete a named AI policy from `config.json`.
-#[tauri::command(async)]
-pub fn ai_delete_policy(name: String) -> Result<AiSettingsView, CommandError> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err("Policy name is required.".into());
-    }
-    let mut config = AppConfig::load(None)?;
-    let config_file = config.config_file();
-    let mut allow_tunnels_map = read_policy_allow_tunnels(&config_file);
-    if config.ai.policies.remove(trimmed).is_none() {
-        return Err(format!("Policy '{trimmed}' was not found.").into());
-    }
-    allow_tunnels_map.remove(trimmed);
-    config.save()?;
-    persist_policy_allow_tunnels(&config_file, &allow_tunnels_map)?;
-    Ok(build_settings_view(&config))
+#[tauri::command]
+pub async fn ai_delete_policy(name: String) -> Result<AiSettingsView, CommandError> {
+    run_blocking(move || {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Policy name is required.".into());
+        }
+        let mut config = AppConfig::load(None)?;
+        let config_file = config.config_file();
+        let mut allow_tunnels_map = read_policy_allow_tunnels(&config_file);
+        if config.ai.policies.remove(trimmed).is_none() {
+            return Err(format!("Policy '{trimmed}' was not found.").into());
+        }
+        allow_tunnels_map.remove(trimmed);
+        config.save()?;
+        persist_policy_allow_tunnels(&config_file, &allow_tunnels_map)?;
+        Ok(build_settings_view(&config))
+    })
+    .await
 }
 
 /// Install or uninstall the `bssh` MCP server entry in a supported AI client.
-#[tauri::command(async)]
-pub fn ai_install_client(
+#[tauri::command]
+pub async fn ai_install_client(
     client: String,
     policy_name: String,
     guard: bool,
     uninstall: bool,
 ) -> Result<AiClientInstallResult, CommandError> {
-    let client = Client::parse(&client)?;
-    let config = AppConfig::load(None)?;
-    let home =
-        dirs::home_dir().ok_or_else(|| CommandError::from("Cannot find your home directory."))?;
-    let ai_dir = bayesian_ssh::services::ai::ai_dir(&config);
+    run_blocking(move || {
+        let client = Client::parse(&client)?;
+        let config = AppConfig::load(None)?;
+        let home = dirs::home_dir()
+            .ok_or_else(|| CommandError::from("Cannot find your home directory."))?;
+        let ai_dir = bayesian_ssh::services::ai::ai_dir(&config);
 
-    let policy_trimmed = policy_name.trim();
-    let effective_policy = if policy_trimmed.is_empty() {
-        "default"
-    } else {
-        policy_trimmed
-    };
+        let policy_trimmed = policy_name.trim();
+        let effective_policy = if policy_trimmed.is_empty() {
+            "default"
+        } else {
+            policy_trimmed
+        };
 
-    let (profile, bssh_bin) = if uninstall {
-        (Profile::Observe, Path::new("bssh").to_path_buf())
-    } else {
-        let resolved = policy::resolve(&config, effective_policy)
-            .map_err(|e| CommandError::from(format!("Policy '{effective_policy}': {e}")))?;
-        let bin = resolve_bssh_cli_binary().map_err(CommandError::from)?;
-        (resolved.profile, bin)
-    };
+        let (profile, bssh_bin) = if uninstall {
+            (Profile::Observe, Path::new("bssh").to_path_buf())
+        } else {
+            let resolved = policy::resolve(&config, effective_policy)
+                .map_err(|e| CommandError::from(format!("Policy '{effective_policy}': {e}")))?;
+            let bin = resolve_bssh_cli_binary().map_err(CommandError::from)?;
+            (resolved.profile, bin)
+        };
 
-    let mut known_hosts = Vec::new();
-    if guard
-        && !uninstall
-        && let Ok(db) = Database::new(&config)
-        && let Ok(conns) = db.list_connections(None, false)
-    {
-        for c in conns {
-            known_hosts.push(c.name);
-            known_hosts.push(c.host);
+        let mut known_hosts = Vec::new();
+        if guard
+            && !uninstall
+            && let Ok(db) = open_pooled_db(&config)
+            && let Ok(conns) = db.list_connections(None, false)
+        {
+            for c in conns {
+                known_hosts.push(c.name);
+                known_hosts.push(c.host);
+            }
+            known_hosts.sort();
+            known_hosts.dedup();
         }
-        known_hosts.sort();
-        known_hosts.dedup();
-    }
 
-    let report = run_install(&InstallOptions {
-        client,
-        policy: effective_policy,
-        profile,
-        environment: &config.environment,
-        approval_timeout_secs: config.ai.approval_timeout_secs,
-        guard,
-        dry_run: false,
-        uninstall,
-        home: &home,
-        bssh_bin: &bssh_bin,
-        ai_dir: &ai_dir,
-        known_hosts: &known_hosts,
-    })?;
+        let report = run_install(&InstallOptions {
+            client,
+            policy: effective_policy,
+            profile,
+            environment: &config.environment,
+            approval_timeout_secs: config.ai.approval_timeout_secs,
+            guard,
+            dry_run: false,
+            uninstall,
+            home: &home,
+            bssh_bin: &bssh_bin,
+            ai_dir: &ai_dir,
+            known_hosts: &known_hosts,
+        })?;
 
-    Ok(AiClientInstallResult {
-        report,
-        settings: build_settings_view(&config),
+        Ok(AiClientInstallResult {
+            report,
+            settings: build_settings_view(&config),
+        })
     })
+    .await
 }
 
 /// One row of the reports list: the CLI's run summary plus what the list
@@ -638,7 +648,7 @@ fn summarize_run_entries(run_id: String, entries: Vec<audit::AuditEntry>) -> Rep
 #[tauri::command]
 pub async fn ai_reports(limit: Option<usize>) -> Result<Vec<ReportRow>, CommandError> {
     let limit = limit.unwrap_or(200).clamp(1, 500);
-    tokio::task::spawn_blocking(move || -> Result<Vec<ReportRow>, CommandError> {
+    run_blocking(move || {
         let config = AppConfig::load(None)?;
         let entries = audit::read_entries(&config)?;
 
@@ -667,14 +677,12 @@ pub async fn ai_reports(limit: Option<usize>) -> Result<Vec<ReportRow>, CommandE
             .collect())
     })
     .await
-    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))?
 }
 
 /// The report of one run, from the audit log and its change records.
-#[tauri::command(async)]
-pub fn ai_report(run_id: String) -> Result<report::RunReport, CommandError> {
-    let config = AppConfig::load(None)?;
-    Ok(report::run_report(&config, &run_id)?)
+#[tauri::command]
+pub async fn ai_report(run_id: String) -> Result<report::RunReport, CommandError> {
+    run_blocking(move || Ok(report::run_report(&AppConfig::load(None)?, &run_id)?)).await
 }
 
 /// Save a run's report through a save dialog. `None` when the user cancels.
@@ -686,12 +694,7 @@ pub async fn ai_report_export(
     format: String,
 ) -> Result<Option<String>, CommandError> {
     let format: ReportFormat = format.parse()?;
-    let r = tokio::task::spawn_blocking(move || -> Result<report::RunReport, CommandError> {
-        let config = AppConfig::load(None)?;
-        Ok(report::run_report(&config, &run_id)?)
-    })
-    .await
-    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))??;
+    let r = run_blocking(move || Ok(report::run_report(&AppConfig::load(None)?, &run_id)?)).await?;
 
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title("Save run report")
@@ -711,13 +714,12 @@ pub async fn ai_report_export(
     let path = handle.path().to_path_buf();
 
     let write_path = path.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), CommandError> {
+    run_blocking(move || {
         let bytes = report_doc::render(&r, format, chrono::Local::now())?;
         std::fs::write(&write_path, bytes)
             .map_err(|e| CommandError::from(format!("{}: {e}", write_path.display())))
     })
-    .await
-    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))??;
+    .await?;
 
     // Only now may the webview ask to open or reveal it.
     saved.allow(&path)?;
@@ -727,22 +729,24 @@ pub async fn ai_report_export(
 /// Render a run's report as HTML into a private temp file under the app cache
 /// dir and open it in the system browser (where it can be printed or saved as
 /// PDF). Returns the file's path.
-#[tauri::command(async)]
-pub fn ai_report_view_html(
+#[tauri::command]
+pub async fn ai_report_view_html(
     app: AppHandle,
     saved: State<'_, ReportFiles>,
     run_id: String,
 ) -> Result<String, CommandError> {
-    let config = AppConfig::load(None)?;
-    let r = report::run_report(&config, &run_id)?;
-    let bytes = report_doc::render(&r, ReportFormat::Html, chrono::Local::now())?;
     let base = app
         .path()
         .app_cache_dir()
         .map_err(|e| format!("no cache directory: {e}"))?;
-    let dir = files::temp_dir(&base)?;
-    let path = dir.join(format!("{}.html", files::safe_stem(&r.run_id)));
-    files::write_private(&path, &bytes)?;
+    let path = run_blocking(move || {
+        let r = report::run_report(&AppConfig::load(None)?, &run_id)?;
+        let bytes = report_doc::render(&r, ReportFormat::Html, chrono::Local::now())?;
+        let path = files::temp_dir(&base)?.join(format!("{}.html", files::safe_stem(&r.run_id)));
+        files::write_private(&path, &bytes)?;
+        Ok(path)
+    })
+    .await?;
     saved.allow(&path)?;
     app.opener()
         .open_path(path.to_string_lossy().into_owned(), None::<String>)
@@ -752,46 +756,48 @@ pub fn ai_report_view_html(
 
 /// Open a report file this app saved in this session with the system default
 /// app. Any other path is refused.
-#[tauri::command(async)]
-pub fn ai_open_path(
+#[tauri::command]
+pub async fn ai_open_path(
     app: AppHandle,
     saved: State<'_, ReportFiles>,
     path: String,
 ) -> Result<(), CommandError> {
     let path = saved.check(&path)?;
-    app.opener()
-        .open_path(path.to_string_lossy().into_owned(), None::<String>)
-        .map_err(|e| format!("could not open the file: {e}"))?;
-    Ok(())
+    run_blocking(move || {
+        app.opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<String>)
+            .map_err(|e| format!("could not open the file: {e}").into())
+    })
+    .await
 }
 
 /// Show a report file this app saved in this session in the file manager.
 /// Any other path is refused.
-#[tauri::command(async)]
-pub fn ai_reveal_path(
+#[tauri::command]
+pub async fn ai_reveal_path(
     app: AppHandle,
     saved: State<'_, ReportFiles>,
     path: String,
 ) -> Result<(), CommandError> {
     let path = saved.check(&path)?;
-    app.opener()
-        .reveal_item_in_dir(&path)
-        .map_err(|e| format!("could not show the file: {e}"))?;
-    Ok(())
+    run_blocking(move || {
+        app.opener()
+            .reveal_item_in_dir(&path)
+            .map_err(|e| format!("could not show the file: {e}").into())
+    })
+    .await
 }
 
 /// Size of the AI data on disk (log, recordings, backups, runs DB, archives).
-#[tauri::command(async)]
-pub fn ai_storage() -> Result<AiStorage, CommandError> {
-    let config = AppConfig::load(None)?;
-    Ok(prune::storage(&config)?)
+#[tauri::command]
+pub async fn ai_storage() -> Result<AiStorage, CommandError> {
+    run_blocking(|| Ok(prune::storage(&AppConfig::load(None)?)?)).await
 }
 
 /// Dry run of a prune: what `ai_prune` would remove. Reads only.
-#[tauri::command(async)]
-pub fn ai_prune_plan(req: PruneRequest) -> Result<PrunePlan, CommandError> {
-    let config = AppConfig::load(None)?;
-    Ok(prune::plan(&config, &req)?)
+#[tauri::command]
+pub async fn ai_prune_plan(req: PruneRequest) -> Result<PrunePlan, CommandError> {
+    run_blocking(move || Ok(prune::plan(&AppConfig::load(None)?, &req)?)).await
 }
 
 /// Delete, archive or wipe AI audit data. Re-plans under the audit lock.
@@ -805,12 +811,7 @@ pub async fn ai_prune(
         let verified = allowed.check_dir(dir)?;
         req.archive_dir = Some(verified);
     }
-    let outcome = tokio::task::spawn_blocking(move || -> Result<PruneOutcome, CommandError> {
-        let config = AppConfig::load(None)?;
-        Ok(prune::execute(&config, &req)?)
-    })
-    .await
-    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))??;
+    let outcome = run_blocking(move || Ok(prune::execute(&AppConfig::load(None)?, &req)?)).await?;
     // Let the dialog's "Show in folder" reveal the archive it just wrote.
     if let Some(dir) = &outcome.archive_dir {
         let _ = saved.allow(&dir.join("manifest.json"));
@@ -819,20 +820,19 @@ pub async fn ai_prune(
 }
 
 /// Pick the folder an archive is written to. `None` when the user cancels.
-/// Sync like the other file dialogs (`commands::dialogs`): they run on the main thread.
 #[tauri::command]
-pub fn ai_pick_archive_dir(
+pub async fn ai_pick_archive_dir(
     window: tauri::WebviewWindow,
     allowed: State<'_, AllowedPaths>,
 ) -> Result<Option<String>, CommandError> {
-    let mut dialog = rfd::FileDialog::new()
+    let mut dialog = rfd::AsyncFileDialog::new()
         .set_title("Archive folder")
         .set_parent(&window);
     if let Some(dir) = dirs::document_dir().or_else(dirs::home_dir) {
         dialog = dialog.set_directory(dir);
     }
     let _ = window.minimize();
-    let folder = dialog.pick_folder();
+    let folder = dialog.pick_folder().await.map(|h| h.path().to_path_buf());
     let _ = window.unminimize();
     let _ = window.set_focus();
     if let Some(ref p) = folder {

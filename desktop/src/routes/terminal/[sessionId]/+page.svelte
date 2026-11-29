@@ -56,7 +56,7 @@
       // Continue docking even if seal fails.
     }
 
-    const snapshot = handle.getSnapshot();
+    const snapshot = await handle.getSnapshot();
     handle.releaseUi();
     handle = null;
     try {

@@ -1,20 +1,27 @@
-use super::CommandError;
+use super::{CommandError, run_blocking};
 use serde::Serialize;
 use tauri::AppHandle;
 
 use crate::tray;
 
-// Closing sessions kills their children (blocking): keep it off the main thread.
-#[tauri::command(async)]
-pub fn quit_app(app: AppHandle) -> Result<(), CommandError> {
-    tray::quit_application(&app);
-    Ok(())
+// Closing sessions kills their children (blocking): keep it off both the main
+// thread and Tokio async workers.
+#[tauri::command]
+pub async fn quit_app(app: AppHandle) -> Result<(), CommandError> {
+    run_blocking(move || {
+        tray::quit_application(&app);
+        Ok(())
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn force_quit_app(app: AppHandle) -> Result<(), CommandError> {
-    tray::force_quit_application(&app);
-    Ok(())
+#[tauri::command]
+pub async fn force_quit_app(app: AppHandle) -> Result<(), CommandError> {
+    run_blocking(move || {
+        tray::force_quit_application(&app);
+        Ok(())
+    })
+    .await
 }
 
 #[derive(Serialize)]
@@ -28,32 +35,35 @@ pub struct EnvStatus {
 
 /// Returns the current SSH agent / Kerberos environment status so the frontend
 /// can display a dismissible warning when these are missing.
-#[tauri::command(async)]
-pub fn get_env_status() -> EnvStatus {
-    let ssh_auth_sock = crate::agent_socket::current();
-    let krb5_ccname = std::env::var("KRB5CCNAME").ok();
+#[tauri::command]
+pub async fn get_env_status() -> Result<EnvStatus, CommandError> {
+    run_blocking(|| {
+        let ssh_auth_sock = crate::agent_socket::current();
+        let krb5_ccname = std::env::var("KRB5CCNAME").ok();
 
-    let ssh_agent_available = ssh_auth_sock
-        .as_deref()
-        .is_some_and(|s| std::path::Path::new(s).exists());
+        let ssh_agent_available = ssh_auth_sock
+            .as_deref()
+            .is_some_and(|s| std::path::Path::new(s).exists());
 
-    let kerberos_available = krb5_ccname.is_some();
+        let kerberos_available = krb5_ccname.is_some();
 
-    let mut warnings = Vec::new();
-    if !ssh_agent_available {
-        warnings.push(
-            "No SSH agent socket found. Key-based authentication may fail. \
-             Try running `eval $(ssh-agent)` and `ssh-add` in a terminal, or ensure \
-             your SSH agent is started at login."
-                .to_string(),
-        );
-    }
+        let mut warnings = Vec::new();
+        if !ssh_agent_available {
+            warnings.push(
+                "No SSH agent socket found. Key-based authentication may fail. \
+                 Try running `eval $(ssh-agent)` and `ssh-add` in a terminal, or ensure \
+                 your SSH agent is started at login."
+                    .to_string(),
+            );
+        }
 
-    EnvStatus {
-        ssh_agent_available,
-        ssh_auth_sock,
-        kerberos_available,
-        krb5_ccname,
-        warnings,
-    }
+        Ok(EnvStatus {
+            ssh_agent_available,
+            ssh_auth_sock,
+            kerberos_available,
+            krb5_ccname,
+            warnings,
+        })
+    })
+    .await
 }

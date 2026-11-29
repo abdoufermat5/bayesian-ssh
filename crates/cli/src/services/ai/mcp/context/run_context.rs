@@ -59,6 +59,14 @@ pub(super) struct PendingInfo {
     pub(super) since: String,
 }
 
+pub(super) type ProbeOutcome = (Enforcement, Option<String>);
+
+#[derive(Default)]
+pub(super) struct FactsCache {
+    pub(super) cached: HashMap<String, Enforcement>,
+    pub(super) in_flight: HashMap<String, watch::Receiver<Option<ProbeOutcome>>>,
+}
+
 /// Result of a guarded exec: redacted output and what was removed.
 pub struct Executed {
     pub result: ExecResult,
@@ -94,7 +102,7 @@ pub struct RunContext {
     pub(super) end_emitted: AtomicBool,
     pub(super) calls: Mutex<VecDeque<Instant>>,
     pub(super) denials: Mutex<VecDeque<Instant>>,
-    pub(super) facts: tokio::sync::Mutex<HashMap<String, Enforcement>>,
+    pub(super) facts: Mutex<FactsCache>,
     /// Inventory source names by source id, resolved once for tag trust.
     pub(super) source_names: Mutex<HashMap<uuid::Uuid, Option<String>>>,
     pub(super) access: Mutex<Vec<AccessGrant>>,
@@ -166,7 +174,7 @@ impl RunContext {
             end_emitted: AtomicBool::new(false),
             calls: Mutex::new(VecDeque::new()),
             denials: Mutex::new(VecDeque::new()),
-            facts: tokio::sync::Mutex::new(HashMap::new()),
+            facts: Mutex::new(FactsCache::default()),
             source_names: Mutex::new(HashMap::new()),
             access: Mutex::new(Vec::new()),
             pending: Mutex::new(HashMap::new()),

@@ -49,6 +49,18 @@ impl Serialize for CommandError {
     }
 }
 
+/// Run blocking work (SQLite, filesystem I/O, subprocesses, clipboard IPC) on
+/// Tokio's dedicated blocking thread pool instead of an async worker thread.
+pub(crate) async fn run_blocking<F, T>(f: F) -> Result<T, CommandError>
+where
+    F: FnOnce() -> Result<T, CommandError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| CommandError::from(format!("Background task failed: {e}")))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

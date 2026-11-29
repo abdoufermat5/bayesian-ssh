@@ -8,17 +8,10 @@
   import Sidebar from "$lib/components/Sidebar.svelte";
   import ConnectionsView from "$lib/components/ConnectionsView.svelte";
   import AttentionBanner from "$lib/components/AttentionBanner.svelte";
-  import ApprovalDialog from "$lib/components/modals/ApprovalDialog.svelte";
   import AppLoader from "$lib/components/AppLoader.svelte";
   import Toast from "$lib/components/Toast.svelte";
-  import { startAi, stopAiListeners } from "$lib/stores/ai.svelte";
-  import {
-    isTunnelsDrawerOpen,
-    openTunnelsDrawer,
-    startTunnels,
-    stopTunnelListeners,
-    toggleTunnelsDrawer,
-  } from "$lib/stores/tunnels.svelte";
+  import { approvalDialogOpen, startAi, stopAiListeners } from "$lib/stores/ai.svelte";
+  import { isTunnelsDrawerOpen, openTunnelsDrawer, startTunnels, stopTunnelListeners, toggleTunnelsDrawer } from "$lib/stores/tunnels.svelte";
 
   import { notify } from "$lib/stores/notifications.svelte";
   import {
@@ -89,6 +82,7 @@
     snippetsDrawer: () => import("$lib/components/SnippetsDrawer.svelte"),
     snippetRunModal: () => import("$lib/components/modals/SnippetRunModal.svelte"),
     whyRankPopover: () => import("$lib/components/hosts/WhyRankPopover.svelte"),
+    approvalDialog: () => import("$lib/components/modals/ApprovalDialog.svelte"),
   } as const;
 
   type LazyKey = keyof typeof lazyLoaders;
@@ -202,6 +196,7 @@
     if (snippetsState.drawerOpen) ensureLoaded("snippetsDrawer");
     if (activeRunSnippet) ensureLoaded("snippetRunModal");
     if (whyRankTarget) ensureLoaded("whyRankPopover");
+    if (approvalDialogOpen()) ensureLoaded("approvalDialog");
   });
 
   /** Switch into Console if needed and open the tunnels drawer (optionally filtered to a host). */
@@ -669,7 +664,11 @@
     />
   {/if}
 
-  <ApprovalDialog />
+  <!-- Loaded on the first request, then kept mounted so its form and close transition survive. -->
+  {#if loaded.approvalDialog}
+    {@const ApprovalDialog = loaded.approvalDialog}
+    <ApprovalDialog />
+  {/if}
 
   <Toast />
 </div>

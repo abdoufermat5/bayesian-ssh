@@ -8,17 +8,18 @@ use anyhow::{Result, bail};
 
 /// Execute the alias command
 pub async fn execute(action: AliasAction, config: AppConfig) -> Result<()> {
-    let db = Database::new(&config)?;
+    // One database connection for the lookups, the target resolution and the write.
+    let ssh_service = SshService::new(config.clone())?;
 
     match action {
         AliasAction::Add { alias, target } => {
-            add_alias(&db, &alias, &target, &config).await?;
+            add_alias(&ssh_service, &alias, &target, &config).await?;
         }
         AliasAction::Remove { alias } => {
-            remove_alias(&db, &alias)?;
+            remove_alias(ssh_service.database(), &alias)?;
         }
         AliasAction::List { target } => {
-            list_aliases(&db, target.as_deref(), &config).await?;
+            list_aliases(&ssh_service, target.as_deref(), &config).await?;
         }
     }
 
@@ -32,7 +33,13 @@ pub enum AliasAction {
     List { target: Option<String> },
 }
 
-async fn add_alias(db: &Database, alias: &str, target: &str, config: &AppConfig) -> Result<()> {
+async fn add_alias(
+    ssh_service: &SshService,
+    alias: &str,
+    target: &str,
+    config: &AppConfig,
+) -> Result<()> {
+    let db = ssh_service.database();
     // Check if alias already exists
     if let Some(existing) = db.connection_by_alias(alias)? {
         bail!(
@@ -51,8 +58,7 @@ async fn add_alias(db: &Database, alias: &str, target: &str, config: &AppConfig)
     }
 
     // Find the target connection
-    let ssh_service = SshService::new(config.clone())?;
-    let connection = resolve_connection(&ssh_service, target, "alias", true, config).await?;
+    let connection = resolve_connection(ssh_service, target, "alias", true, config).await?;
 
     // Add the alias
     db.add_alias(alias, &connection.id.to_string())?;
@@ -71,12 +77,16 @@ fn remove_alias(db: &Database, alias: &str) -> Result<()> {
     Ok(())
 }
 
-async fn list_aliases(db: &Database, target: Option<&str>, config: &AppConfig) -> Result<()> {
+async fn list_aliases(
+    ssh_service: &SshService,
+    target: Option<&str>,
+    config: &AppConfig,
+) -> Result<()> {
+    let db = ssh_service.database();
     if let Some(target_name) = target {
         // List aliases for a specific connection
-        let ssh_service = SshService::new(config.clone())?;
         let connection =
-            resolve_connection(&ssh_service, target_name, "show aliases for", true, config).await?;
+            resolve_connection(ssh_service, target_name, "show aliases for", true, config).await?;
 
         let aliases = db.aliases_for_connection(&connection.id.to_string())?;
 

@@ -16,7 +16,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11";
 
 import { attachOrphanCompositionEndGuard } from "$lib/utils/terminal-composition-guard";
 import { isTerminalPaletteKey, TERMINAL_SHORTCUTS, type Combo } from "$lib/shortcuts";
-import { enableSnapshot, snapshotTerminal } from "$lib/utils/terminal-snapshot";
+import { snapshotTerminal } from "$lib/utils/terminal-snapshot";
 import { attachXtermSignals, type TerminalSignalHandlers } from "$lib/utils/terminal-signals";
 import { attachTerminalContextMenu, type TerminalMenuActions } from "$lib/utils/terminal-context-menu";
 import { copyTextWithFallback, readClipboardText } from "$lib/utils/clipboard";
@@ -53,13 +53,23 @@ export function syncPtySize(sessionId: string, term: Terminal): void {
   invoke("resize_pty", { sessionId, cols: term.cols, rows: term.rows }).catch(() => {});
 }
 
-/**
- * Forward real grid changes to the PTY. `FitAddon.fit()` only resizes when
- * the proposed cols/rows differ, so the remote side gets a SIGWINCH (and a
- * full-screen redraw) only when the grid actually changed.
- */
-export function attachXtermPtyResize(sessionId: string, term: Terminal): void {
-  term.onResize(() => syncPtySize(sessionId, term));
+const PTY_RESIZE_DEBOUNCE_MS = 75;
+
+/** Forward grid changes to the PTY with trailing debounce so split drags don't flood SIGWINCH. */
+export function attachXtermPtyResize(sessionId: string, term: Terminal): () => void {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const sub = term.onResize(() => {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      syncPtySize(sessionId, term);
+    }, PTY_RESIZE_DEBOUNCE_MS);
+  });
+  return () => {
+    sub.dispose();
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
 }
 
 const fontWait = new Map<string, Promise<void>>();
@@ -112,7 +122,7 @@ class WriteOnlyClipboardProvider implements IClipboardProvider {
 export interface LoadedAddons {
   ensureSearchAddon: () => Promise<SearchAddon | undefined>;
   webLinksAddon: WebLinksAddon;
-  clipboardAddon: ClipboardAddon;
+  clipboardAddon?: ClipboardAddon;
   unicode11Addon: Unicode11Addon;
   webglAddon?: WebglAddon;
 }
@@ -132,50 +142,43 @@ export function safeWrite(term: Terminal | undefined, data: string, callback?: (
   }
 }
 
-/** Instantiates and loads web-links, clipboard, and unicode11 addons synchronously;
- *  image and search addons are lazy-loaded so cold terminal open stays fast. */
-export function attachXtermAddons(term: Terminal): LoadedAddons {
-  // Only allow http/https links to reach the system browser. Terminal output
-  // is untrusted input — `file:`, `smb:` or other schemes must never launch.
+/** Load core addons; readOnly skips interactive clipboard/image addons. */
+export function attachXtermAddons(term: Terminal, options?: { readOnly?: boolean }): LoadedAddons {
   const webLinksAddon = new WebLinksAddon((event, uri) => {
     let parsed: URL;
-    try {
-      parsed = new URL(uri);
-    } catch {
-      return;
-    }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return;
-    }
+    try { parsed = new URL(uri); } catch { return; }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
     event.preventDefault();
-    openUrl(uri).catch(() => {
-      window.open(uri, "_blank", "noopener,noreferrer");
-    });
+    openUrl(uri).catch(() => { window.open(uri, "_blank", "noopener,noreferrer"); });
   });
 
-  const clipboardAddon = new ClipboardAddon(undefined, new WriteOnlyClipboardProvider());
   const unicode11Addon = new Unicode11Addon();
-
   term.loadAddon(webLinksAddon);
-  term.loadAddon(clipboardAddon);
   term.loadAddon(unicode11Addon);
+  let clipboardAddon: ClipboardAddon | undefined;
+  if (!options?.readOnly) {
+    clipboardAddon = new ClipboardAddon(undefined, new WriteOnlyClipboardProvider());
+    term.loadAddon(clipboardAddon);
+  }
+  try { term.unicode.activeVersion = "11"; } catch {}
 
-  try {
-    term.unicode.activeVersion = "11";
-  } catch {
-    // Non-fatal if Unicode version 11 provider is already active.
+  // Defer ImageAddon until idle so opening a terminal never fetches the 54 KB chunk on the critical path.
+  if (!options?.readOnly) {
+    const loadImageAddon = () => {
+      if ((term as Terminal & { isDisposed?: boolean }).isDisposed) return;
+      void import("@xterm/addon-image")
+        .then(({ ImageAddon }) => {
+          if ((term as Terminal & { isDisposed?: boolean }).isDisposed) return;
+          term.loadAddon(new ImageAddon({ storageLimit: 16 }));
+        })
+        .catch(() => {});
+    };
+    const ric = (globalThis as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
+      .requestIdleCallback;
+    if (typeof ric === "function") ric(loadImageAddon, { timeout: 2000 });
+    else setTimeout(loadImageAddon, 1500);
   }
 
-  // Lazy-load ImageAddon in the background (only needed for inline sixel/iTerm2 images).
-  void import("@xterm/addon-image")
-    .then(({ ImageAddon }) => {
-      if ((term as Terminal & { isDisposed?: boolean }).isDisposed) return;
-      // Cap decoded image memory per terminal (default is 128 MB).
-      term.loadAddon(new ImageAddon({ storageLimit: 16 }));
-    })
-    .catch(() => {});
-
-  // Lazy-load SearchAddon on first search open.
   let searchAddonPromise: Promise<SearchAddon | undefined> | null = null;
   const ensureSearchAddon = (): Promise<SearchAddon | undefined> => {
     if (!searchAddonPromise) {
@@ -545,16 +548,15 @@ export interface XtermSessionHandle {
   term: Terminal;
   fitAddon: FitAddon;
   ensureSearchAddon: () => Promise<SearchAddon | undefined>;
+  scheduleFit: () => void;
   setVisible: (visible: boolean) => void;
   write: (data: string, bytes: number) => void;
   dispose: () => void;
 }
 
-/**
- * Shared factory for xterm sessions (main tabs and popout windows).
- * Wires addons, snapshotting, signals, context menu, paste guard, middle-click paste,
- * Linux input fix, shortcuts, keyboard handling, zoom, resize and IO.
- */
+const MAX_WEBGL_RETRIES = 3;
+
+/** Shared factory for xterm sessions (main tabs and popout windows). */
 export function createXtermSession(
   container: HTMLElement,
   sessionId: string,
@@ -565,7 +567,6 @@ export function createXtermSession(
   term.loadAddon(fitAddon);
 
   const { ensureSearchAddon } = attachXtermAddons(term);
-  enableSnapshot(term);
 
   term.open(container);
 
@@ -573,45 +574,39 @@ export function createXtermSession(
   let isVisibleNow = false;
   let webglAddon: WebglAddon | undefined;
   let webglLoading = false;
-  let webglFailed = false;
+  let webglFailures = 0;
 
   const setVisible = (visible: boolean) => {
     if (disposed) return;
     isVisibleNow = visible;
     if (visible) {
-      if (!webglAddon && !webglFailed && !webglLoading) {
+      if (!webglAddon && webglFailures < MAX_WEBGL_RETRIES && !webglLoading) {
         webglLoading = true;
         void import("@xterm/addon-webgl")
           .then(({ WebglAddon }) => {
             webglLoading = false;
-            if (disposed || !isVisibleNow || webglAddon || webglFailed) return;
+            if (disposed || !isVisibleNow || webglAddon || webglFailures >= MAX_WEBGL_RETRIES) return;
             try {
               const addon = new WebglAddon();
               addon.onContextLoss(() => {
                 addon.dispose();
-                if (webglAddon === addon) {
-                  webglAddon = undefined;
-                }
-                webglFailed = true;
+                if (webglAddon === addon) webglAddon = undefined;
+                webglFailures += 1;
               });
               term.loadAddon(addon);
               webglAddon = addon;
             } catch {
-              webglFailed = true;
+              webglFailures += 1;
             }
           })
           .catch(() => {
             webglLoading = false;
-            webglFailed = true;
+            webglFailures += 1;
           });
       }
-    } else {
-      if (webglAddon) {
-        try {
-          webglAddon.dispose();
-        } catch {}
-        webglAddon = undefined;
-      }
+    } else if (webglAddon) {
+      try { webglAddon.dispose(); } catch {}
+      webglAddon = undefined;
     }
   };
 
@@ -649,7 +644,7 @@ export function createXtermSession(
   }
 
   attachXtermKeyHandler(term, options?.onOpenSearch, options?.onShortcut, options?.onNavigateBlock);
-  attachXtermPtyResize(sessionId, term);
+  const cleanupPtyResize = attachXtermPtyResize(sessionId, term);
   attachXtermIo(sessionId, term, options?.onInput);
 
   let fitRaf: number | null = null;
@@ -663,12 +658,8 @@ export function createXtermSession(
         container.offsetParent === null ||
         container.clientWidth === 0 ||
         container.clientHeight === 0
-      ) {
-        return;
-      }
-      try {
-        fitAddon.fit();
-      } catch {}
+      ) return;
+      try { fitAddon.fit(); } catch {}
     });
   };
 
@@ -724,23 +715,15 @@ export function createXtermSession(
       fitRaf = null;
     }
 
+    cleanupPtyResize();
     cleanupLinuxFix();
     cleanupContextMenu();
     cleanupPasteGuard();
     cleanupMiddleClick();
     cleanupSignals?.();
 
-    try {
-      term.dispose();
-    } catch {}
+    try { term.dispose(); } catch {}
   };
 
-  return {
-    term,
-    fitAddon,
-    ensureSearchAddon,
-    setVisible,
-    write,
-    dispose,
-  };
+  return { term, fitAddon, ensureSearchAddon, scheduleFit, setVisible, write, dispose };
 }

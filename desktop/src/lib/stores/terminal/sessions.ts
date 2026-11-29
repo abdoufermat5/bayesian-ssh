@@ -243,7 +243,7 @@ export async function detachTab(tabId: string): Promise<void> {
   if (!tab) return;
 
   const rt = runtimes.get(tabId);
-  const snapshot = rt?.term ? (termStore.xtermMod?.snapshotTerminal(rt.term) ?? null) : null;
+  const snapshot = rt?.term ? ((await termStore.xtermMod?.snapshotTerminal(rt.term)) ?? null) : null;
   await sealSessionUi(tabId);
   try {
     await invoke("detach_pty", { sessionId: tabId, snapshot });
@@ -274,7 +274,7 @@ export async function popOutTab(tabId: string): Promise<void> {
   if (!tab) return;
 
   const rt = runtimes.get(tabId);
-  const snapshot = rt?.term ? (termStore.xtermMod?.snapshotTerminal(rt.term) ?? null) : null;
+  const snapshot = rt?.term ? ((await termStore.xtermMod?.snapshotTerminal(rt.term)) ?? null) : null;
   await sealSessionUi(tabId);
   try {
     await invoke("open_terminal_window", { sessionId: tabId, title: tab.name, snapshot });

@@ -50,11 +50,95 @@ pub enum SearchField {
 }
 
 impl SearchField {
-    fn column(self) -> &'static str {
+    fn search_sql(self) -> &'static str {
         match self {
-            SearchField::Name => "name",
-            SearchField::Host => "host",
+            SearchField::Name => {
+                "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path,
+                        created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+                 FROM connections
+                 WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE
+                 ORDER BY last_used DESC NULLS LAST, name ASC
+                 LIMIT ?"
+            }
+            SearchField::Host => {
+                "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path,
+                        created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+                 FROM connections
+                 WHERE host LIKE ? ESCAPE '\\' COLLATE NOCASE
+                 ORDER BY last_used DESC NULLS LAST, name ASC
+                 LIMIT ?"
+            }
         }
+    }
+}
+
+fn char_iter_contains<I: Iterator<Item = char> + Clone>(mut hay: I, needle: &str) -> bool {
+    let mut n_chars = needle.chars();
+    let Some(first) = n_chars.next() else {
+        return true;
+    };
+    while let Some(c) = hay.next() {
+        if c == first {
+            let mut h_rest = hay.clone();
+            if n_chars.clone().all(|nc| h_rest.next() == Some(nc)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_not_sep(c: &char) -> bool {
+    !matches!(c, '-' | '_' | '.')
+}
+
+fn first_char(s: &str) -> Option<char> {
+    s.chars().next()
+}
+
+/// Check if `haystack` with `-`, `_`, `.` stripped contains `needle`, with zero heap allocations.
+pub(super) fn contains_ignoring_separators(haystack: &str, needle: &str) -> bool {
+    if !haystack.contains(['-', '_', '.']) {
+        return haystack.contains(needle);
+    }
+    char_iter_contains(
+        haystack.chars().filter(is_not_sep as fn(&char) -> bool),
+        needle,
+    )
+}
+
+/// Check if the acronym formed by the first char of each `seps`-delimited word
+/// (when there are at least 2 parts) contains `needle`, with zero heap allocations.
+pub(super) fn acronym_contains(name_lower: &str, seps: &[char], needle: &str) -> bool {
+    let mut parts = name_lower.split(seps);
+    if parts.next().is_none() || parts.next().is_none() {
+        return false;
+    }
+    char_iter_contains(
+        name_lower
+            .split(seps)
+            .filter_map(first_char as fn(&str) -> Option<char>),
+        needle,
+    )
+}
+
+/// Case-insensitive substring check against a tag, avoiding allocation when already lowercase ASCII.
+pub(super) fn tag_contains_lower(tag: &str, query_lower: &str) -> bool {
+    if tag.is_ascii() && !tag.bytes().any(|b| b.is_ascii_uppercase()) {
+        tag.contains(query_lower)
+    } else {
+        tag.to_lowercase().contains(query_lower)
+    }
+}
+
+/// Borrow `s` directly when already lowercase ASCII, otherwise lowercase into `buf`.
+pub(super) fn as_lowercase<'a>(s: &'a str, buf: &'a mut String) -> &'a str {
+    if s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        s
+    } else {
+        buf.clear();
+        buf.extend(s.chars().flat_map(char::to_lowercase));
+        buf.as_str()
     }
 }
 
@@ -161,21 +245,12 @@ impl Database {
         field: SearchField,
         limit: usize,
     ) -> Result<Vec<Connection>> {
-        let column = field.column();
-        let sql = format!(
-            "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
-             FROM connections
-             WHERE {column} LIKE ? ESCAPE '\\' COLLATE NOCASE
-             ORDER BY last_used DESC NULLS LAST, name ASC
-             LIMIT ?"
-        );
-
         // Escape user-supplied LIKE wildcards so `%` and `_` in a
         // connection name are treated literally.
         let escaped = escape_like(query);
         let like_pattern = format!("%{}%", escaped);
 
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(field.search_sql())?;
         let mut rows = stmt.query(params![like_pattern, limit as i64])?;
 
         let mut connections = Vec::new();
@@ -186,24 +261,36 @@ impl Database {
     }
 
     fn enhanced_fuzzy_search(&self, query: &str, limit: usize) -> Result<Vec<Connection>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let prepared = PreparedQuery::new(query);
-        let sql = "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
-                   FROM connections
-                   ORDER BY last_used DESC NULLS LAST, name ASC";
-        let mut stmt = self.conn.prepare(sql)?;
-        let mut rows = stmt.query([])?;
-        let mut connections = Vec::new();
-        while let Some(row) = rows.next()? {
-            let connection = self.row_to_connection(row)?;
-            let name_lower = connection.name.to_lowercase();
-            if self.matches_prepared_patterns(&prepared, &name_lower) {
-                connections.push(connection);
-                if connections.len() >= limit {
-                    break;
+        // Scan only lightweight (id, name) columns and hydrate full Connection
+        // rows solely for matching candidates.
+        let mut matched_ids = Vec::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, name
+                 FROM connections
+                 ORDER BY last_used DESC NULLS LAST, name ASC",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut lower_buf = String::new();
+            while let Some(row) = rows.next()? {
+                let name = row.get_ref(1)?.as_str()?;
+                let name_lower = as_lowercase(name, &mut lower_buf);
+                if self.matches_prepared_patterns(&prepared, name_lower) {
+                    matched_ids.push(row.get::<_, String>(0)?);
+                    if matched_ids.len() >= limit {
+                        break;
+                    }
                 }
             }
         }
-        Ok(connections)
+        if matched_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.connections_by_ids(&matched_ids)
     }
 
     /// Exact-match search against the normalized `connection_tags` table.
@@ -217,7 +304,7 @@ impl Database {
                    WHERE ct.tag = ?
                    ORDER BY c.last_used DESC NULLS LAST, c.name ASC
                    LIMIT ?";
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare_cached(sql)?;
         let mut rows = stmt.query(params![query, limit as i64])?;
         let mut connections = Vec::new();
         while let Some(row) = rows.next()? {
@@ -240,36 +327,13 @@ impl Database {
             return true;
         }
 
-        if name_lower.contains(['-', '_', '.']) {
-            let normalized_name: String = name_lower
-                .chars()
-                .filter(|&c| !matches!(c, '-' | '_' | '.'))
-                .collect();
-            if normalized_name.contains(query.normalized.as_str()) {
-                return true;
-            }
-        } else if name_lower.contains(query.normalized.as_str()) {
+        if contains_ignoring_separators(name_lower, query.normalized.as_str()) {
             return true;
         }
 
         if query.lower.len() >= 2 {
-            let mut parts = name_lower.split(['-', '_', ' ']);
-            if let (Some(w0), Some(w1)) = (parts.next(), parts.next()) {
-                let mut acronym = String::new();
-                if let Some(c) = w0.chars().next() {
-                    acronym.push(c);
-                }
-                if let Some(c) = w1.chars().next() {
-                    acronym.push(c);
-                }
-                for w in parts {
-                    if let Some(c) = w.chars().next() {
-                        acronym.push(c);
-                    }
-                }
-                if acronym.contains(query.lower.as_str()) {
-                    return true;
-                }
+            if acronym_contains(name_lower, &['-', '_', ' '], query.lower.as_str()) {
+                return true;
             }
 
             let mut name_alnum = name_lower.chars().filter(|c| c.is_alphanumeric());

@@ -1,42 +1,42 @@
-use super::CommandError;
 use super::agent::start_agent_blocking;
-use super::env::create_environment;
-use super::env::set_active_env;
-use super::import::import_ssh_config;
+use super::env::{create_environment_blocking, set_active_env_blocking};
+use super::import::import_ssh_config_blocking;
 use super::{
-    DesktopSettings, OnboardingPayload, WorkspaceConfigUpdate, WorkspaceInfo, bayesian_config_root,
-    sync_search_mode_to_config,
+    CommandError, DesktopSettings, OnboardingPayload, WorkspaceConfigUpdate, WorkspaceInfo,
+    bayesian_config_root, run_blocking, sync_search_mode_to_config,
 };
 use bayesian_ssh::config::AppConfig;
 use std::path::PathBuf;
 
-#[tauri::command(async)]
-pub fn get_workspace_info() -> Result<WorkspaceInfo, CommandError> {
-    let config = AppConfig::load(None)?;
-    let config_root = bayesian_config_root();
-    let env_dir = config_root.join("environments").join(&config.environment);
+#[tauri::command]
+pub async fn get_workspace_info() -> Result<WorkspaceInfo, CommandError> {
+    run_blocking(|| {
+        let config = AppConfig::load(None)?;
+        let config_root = bayesian_config_root();
+        let env_dir = config_root.join("environments").join(&config.environment);
 
-    Ok(WorkspaceInfo {
-        active_env: config.environment.clone(),
-        config_root: config_root.to_string_lossy().to_string(),
-        env_dir: env_dir.to_string_lossy().to_string(),
-        config_path: env_dir.join("config.json").to_string_lossy().to_string(),
-        database_path: config.database_path.to_string_lossy().to_string(),
-        ssh_config_path: config
-            .ssh_config_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string()),
-        default_user: config.default_user.clone(),
-        default_port: config.default_port,
-        search_mode: config.search_mode.clone(),
-        log_level: config.log_level.clone(),
-        auto_save_history: config.auto_save_history,
-        max_history_size: config.max_history_size,
+        Ok(WorkspaceInfo {
+            active_env: config.environment.clone(),
+            config_root: config_root.to_string_lossy().to_string(),
+            env_dir: env_dir.to_string_lossy().to_string(),
+            config_path: env_dir.join("config.json").to_string_lossy().to_string(),
+            database_path: config.database_path.to_string_lossy().to_string(),
+            ssh_config_path: config
+                .ssh_config_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
+            default_user: config.default_user.clone(),
+            default_port: config.default_port,
+            search_mode: config.search_mode.clone(),
+            log_level: config.log_level.clone(),
+            auto_save_history: config.auto_save_history,
+            max_history_size: config.max_history_size,
+        })
     })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn save_workspace_config(update: WorkspaceConfigUpdate) -> Result<(), CommandError> {
+fn save_workspace_config_blocking(update: WorkspaceConfigUpdate) -> Result<(), CommandError> {
     let mut config = AppConfig::load(None)?;
 
     if let Some(user) = update.default_user {
@@ -70,75 +70,85 @@ pub fn save_workspace_config(update: WorkspaceConfigUpdate) -> Result<(), Comman
     config.save().map_err(CommandError::from)
 }
 
-#[tauri::command(async)]
-pub fn needs_onboarding() -> Result<bool, CommandError> {
-    let settings_file = bayesian_config_root().join("desktop_settings.json");
-
-    if !settings_file.exists() {
-        return Ok(true);
-    }
-
-    let content = std::fs::read_to_string(&settings_file)?;
-    let settings: DesktopSettings = serde_json::from_str(&content)?;
-    Ok(!settings.onboarding_complete)
+#[tauri::command]
+pub async fn save_workspace_config(update: WorkspaceConfigUpdate) -> Result<(), CommandError> {
+    run_blocking(move || save_workspace_config_blocking(update)).await
 }
 
-#[tauri::command(async)]
-pub fn complete_onboarding(payload: OnboardingPayload) -> Result<usize, CommandError> {
-    let profile = payload.profile_name.trim().to_string();
-    if profile.is_empty() {
-        return Err("Profile name is required.".into());
-    }
+#[tauri::command]
+pub async fn needs_onboarding() -> Result<bool, CommandError> {
+    run_blocking(|| {
+        let settings_file = bayesian_config_root().join("desktop_settings.json");
 
-    if payload.create_profile && profile != "default" {
-        create_environment(profile.clone())?;
-    }
+        if !settings_file.exists() {
+            return Ok(true);
+        }
 
-    set_active_env(profile)?;
-
-    let default_user = payload.default_user.clone();
-    let default_port = payload.default_port;
-
-    save_workspace_config(WorkspaceConfigUpdate {
-        default_user: Some(default_user.clone()),
-        default_port: Some(default_port),
-        ssh_config_path: payload.ssh_config_path.clone(),
-        search_mode: Some(sync_search_mode_to_config(payload.fuzzy_search)),
-        log_level: None,
-        auto_save_history: None,
-        max_history_size: None,
-    })?;
-
-    let mut settings = if bayesian_config_root()
-        .join("desktop_settings.json")
-        .exists()
-    {
-        load_desktop_settings()?
-    } else {
-        DesktopSettings::default()
-    };
-
-    settings.theme = payload.theme;
-    settings.auto_start_agent = payload.auto_start_agent;
-    settings.default_user = default_user;
-    settings.default_port = default_port;
-    settings.fuzzy_search = payload.fuzzy_search;
-    settings.onboarding_complete = true;
-    save_desktop_settings(settings)?;
-
-    if payload.auto_start_agent {
-        let _ = start_agent_blocking();
-    }
-
-    if payload.import_ssh_config {
-        import_ssh_config(payload.ssh_config_path)
-    } else {
-        Ok(0)
-    }
+        let content = std::fs::read_to_string(&settings_file)?;
+        let settings: DesktopSettings = serde_json::from_str(&content)?;
+        Ok(!settings.onboarding_complete)
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn load_desktop_settings() -> Result<DesktopSettings, CommandError> {
+#[tauri::command]
+pub async fn complete_onboarding(payload: OnboardingPayload) -> Result<usize, CommandError> {
+    run_blocking(move || {
+        let profile = payload.profile_name.trim().to_string();
+        if profile.is_empty() {
+            return Err("Profile name is required.".into());
+        }
+
+        if payload.create_profile && profile != "default" {
+            create_environment_blocking(profile.clone())?;
+        }
+
+        set_active_env_blocking(profile)?;
+
+        let default_user = payload.default_user.clone();
+        let default_port = payload.default_port;
+
+        save_workspace_config_blocking(WorkspaceConfigUpdate {
+            default_user: Some(default_user.clone()),
+            default_port: Some(default_port),
+            ssh_config_path: payload.ssh_config_path.clone(),
+            search_mode: Some(sync_search_mode_to_config(payload.fuzzy_search)),
+            log_level: None,
+            auto_save_history: None,
+            max_history_size: None,
+        })?;
+
+        let mut settings = if bayesian_config_root()
+            .join("desktop_settings.json")
+            .exists()
+        {
+            load_desktop_settings_blocking()?
+        } else {
+            DesktopSettings::default()
+        };
+
+        settings.theme = payload.theme;
+        settings.auto_start_agent = payload.auto_start_agent;
+        settings.default_user = default_user;
+        settings.default_port = default_port;
+        settings.fuzzy_search = payload.fuzzy_search;
+        settings.onboarding_complete = true;
+        save_desktop_settings_blocking(settings)?;
+
+        if payload.auto_start_agent {
+            let _ = start_agent_blocking();
+        }
+
+        if payload.import_ssh_config {
+            import_ssh_config_blocking(payload.ssh_config_path)
+        } else {
+            Ok(0)
+        }
+    })
+    .await
+}
+
+fn load_desktop_settings_blocking() -> Result<DesktopSettings, CommandError> {
     let settings_file = bayesian_config_root().join("desktop_settings.json");
 
     let mut settings = if settings_file.exists() {
@@ -175,8 +185,12 @@ pub fn load_desktop_settings() -> Result<DesktopSettings, CommandError> {
     Ok(settings)
 }
 
-#[tauri::command(async)]
-pub fn save_desktop_settings(settings: DesktopSettings) -> Result<(), CommandError> {
+#[tauri::command]
+pub async fn load_desktop_settings() -> Result<DesktopSettings, CommandError> {
+    run_blocking(load_desktop_settings_blocking).await
+}
+
+fn save_desktop_settings_blocking(settings: DesktopSettings) -> Result<(), CommandError> {
     let config_dir = bayesian_config_root();
 
     std::fs::create_dir_all(&config_dir)?;
@@ -212,4 +226,9 @@ pub fn save_desktop_settings(settings: DesktopSettings) -> Result<(), CommandErr
     }
 
     Ok(())
+}
+
+#[tauri::command]
+pub async fn save_desktop_settings(settings: DesktopSettings) -> Result<(), CommandError> {
+    run_blocking(move || save_desktop_settings_blocking(settings)).await
 }

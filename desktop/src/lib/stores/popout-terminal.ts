@@ -19,7 +19,7 @@ import { requestAttentionIfUnfocused, setWindowProgress } from "$lib/utils/termi
 
 export interface PopoutTerminalHandle {
   connectionName: string;
-  getSnapshot: () => string | null;
+  getSnapshot: () => Promise<string | null>;
   releaseUi: () => void;
   shutdown: (options?: { closeWindow?: boolean }) => Promise<void>;
 }
@@ -242,7 +242,7 @@ export async function initPopoutTerminal(
   return {
     connectionName: info.connection_name,
     getSnapshot: () => {
-      return session ? snapshotTerminal(session.term) : null;
+      return session ? snapshotTerminal(session.term) : Promise.resolve(null);
     },
     releaseUi,
     shutdown,

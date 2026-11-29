@@ -8,13 +8,13 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 use bayesian_ssh::config::AppConfig;
-use bayesian_ssh::database::Database;
 
 pub mod agent;
 pub mod ai;
 pub mod allowed_paths;
 pub mod app;
 pub mod connections;
+mod db_pool;
 pub mod dialogs;
 pub mod env;
 pub mod error;
@@ -35,9 +35,11 @@ pub use agent::*;
 pub use allowed_paths::AllowedPaths;
 pub use app::*;
 pub use connections::*;
+pub use db_pool::{open_db_and_config, open_pooled_db};
 pub use dialogs::*;
 pub use env::*;
 pub use error::CommandError;
+pub(crate) use error::run_blocking;
 pub use history::*;
 pub use import::*;
 pub use pty::*;
@@ -154,85 +156,6 @@ fn fill_agent_socket(config: &mut AppConfig, socket: Option<String>) {
     if config.auth.agent_socket.is_none() {
         config.auth.agent_socket = socket.map(PathBuf::from);
     }
-}
-
-const DB_POOL_MAX_IDLE: usize = 4;
-
-static DB_POOL: Mutex<Vec<(PathBuf, u32, Database)>> = Mutex::new(Vec::new());
-
-/// RAII handle to a pooled SQLite [`Database`] connection.
-///
-/// Derefs transparently to [`Database`] and returns the connection to the idle
-/// pool on drop so SQLite retains its page cache and prepared statements across
-/// IPC calls.
-pub struct PooledDatabase {
-    path: PathBuf,
-    window_days: u32,
-    db: Option<Database>,
-}
-
-impl std::ops::Deref for PooledDatabase {
-    type Target = Database;
-
-    fn deref(&self) -> &Self::Target {
-        self.db
-            .as_ref()
-            .expect("PooledDatabase holds Database until Drop")
-    }
-}
-
-impl Drop for PooledDatabase {
-    fn drop(&mut self) {
-        let Some(db) = self.db.take() else {
-            return;
-        };
-        if std::thread::panicking() {
-            return;
-        }
-        let Ok(mut pool) = DB_POOL.lock() else {
-            return;
-        };
-        if pool.len() >= DB_POOL_MAX_IDLE {
-            pool.remove(0);
-        }
-        pool.push((std::mem::take(&mut self.path), self.window_days, db));
-    }
-}
-
-pub fn open_db_and_config() -> Result<(PooledDatabase, AppConfig), CommandError> {
-    let config = load_config()?;
-    let path = config.database_path.clone();
-    let window_days = config.prediction.window_days;
-
-    if path.exists() {
-        let mut pool = DB_POOL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(idx) = pool
-            .iter()
-            .rposition(|(p, w, _)| *p == path && *w == window_days)
-        {
-            let (path, window_days, db) = pool.swap_remove(idx);
-            return Ok((
-                PooledDatabase {
-                    path,
-                    window_days,
-                    db: Some(db),
-                },
-                config,
-            ));
-        }
-    }
-
-    let db = Database::new(&config)?;
-    Ok((
-        PooledDatabase {
-            path,
-            window_days,
-            db: Some(db),
-        },
-        config,
-    ))
 }
 
 pub const MAX_DETACHED_BUFFER_BYTES: usize = 512 * 1024;

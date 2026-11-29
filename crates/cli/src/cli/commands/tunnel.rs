@@ -134,12 +134,12 @@ async fn add_tunnel(args: AddTunnelArgs, config: AppConfig) -> Result<()> {
         args.dynamic.as_deref(),
     )?;
 
-    let db = Database::new(&config)?;
+    let ssh_service = SshService::new(config.clone())?;
+    let db = ssh_service.database();
     if db.tunnel(name)?.is_some() {
         bail!("A tunnel named '{name}' already exists.");
     }
 
-    let ssh_service = SshService::new(config.clone())?;
     let connection =
         resolve_connection(&ssh_service, &args.host, "create tunnel for", true, &config).await?;
 
@@ -191,20 +191,25 @@ async fn add_tunnel(args: AddTunnelArgs, config: AppConfig) -> Result<()> {
 }
 
 async fn list_tunnels(host: Option<String>, json: bool, config: AppConfig) -> Result<()> {
-    let db = Database::new(&config)?;
-    let connections: HashMap<Uuid, Connection> = db
-        .list_connections(None, false)?
-        .into_iter()
-        .map(|c| (c.id, c))
-        .collect();
-
+    let ssh_service = SshService::new(config.clone())?;
+    let db = ssh_service.database();
     let (tunnels, filter_label) = if let Some(host_query) = host {
-        let conn = resolve_host_filter(&db, &host_query, &config).await?;
+        let conn = resolve_host_filter(&ssh_service, &host_query, &config).await?;
         let rows = db.tunnels_for_connection(&conn.id)?;
         (rows, Some(conn.name))
     } else {
         (db.list_tunnels()?, None)
     };
+    // Names of the listed tunnels' hosts only: no full scan with tags and aliases.
+    let ids: Vec<String> = tunnels
+        .iter()
+        .map(|t| t.connection_id.to_string())
+        .collect();
+    let connections: HashMap<Uuid, Connection> = db
+        .connections_by_ids(&ids)?
+        .into_iter()
+        .map(|c| (c.id, c))
+        .collect();
 
     if json {
         let items = build_json_items(&tunnels, &connections);
@@ -219,18 +224,12 @@ async fn list_tunnels(host: Option<String>, json: bool, config: AppConfig) -> Re
 }
 
 async fn resolve_host_filter(
-    db: &Database,
+    ssh_service: &SshService,
     host_query: &str,
     config: &AppConfig,
 ) -> Result<Connection> {
-    if let Some(conn) = db.connection(host_query)? {
-        return Ok(conn);
-    }
-    if let Some(conn) = db.connection_by_alias(host_query)? {
-        return Ok(conn);
-    }
-    let ssh_service = SshService::new(config.clone())?;
-    resolve_connection(&ssh_service, host_query, "filter tunnels for", true, config).await
+    // Exact name, then alias, then fuzzy pick (see `resolve_connection`).
+    resolve_connection(ssh_service, host_query, "filter tunnels for", true, config).await
 }
 
 fn build_json_items(
@@ -356,15 +355,15 @@ struct ActiveTunnel {
 }
 
 async fn up_tunnels(names: Vec<String>, host: Option<String>, config: AppConfig) -> Result<()> {
-    let db = Database::new(&config)?;
     let ssh_service = SshService::new(config.clone())?;
+    let db = ssh_service.database();
 
     let host_conn = match host {
-        Some(ref host_query) => Some(resolve_host_filter(&db, host_query, &config).await?),
+        Some(ref host_query) => Some(resolve_host_filter(&ssh_service, host_query, &config).await?),
         None => None,
     };
 
-    let tunnels = select_tunnels_for_up(&db, &names, host_conn.as_ref())?;
+    let tunnels = select_tunnels_for_up(db, &names, host_conn.as_ref())?;
 
     // Resolve connections and verify no unconfirmed team sync route changes before launching.
     let mut resolved: Vec<(Tunnel, Connection)> = Vec::with_capacity(tunnels.len());

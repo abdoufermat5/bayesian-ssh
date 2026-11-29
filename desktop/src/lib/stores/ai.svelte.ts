@@ -40,6 +40,8 @@ let consoleHandoffOpener: HandoffConsoleOpener | null = null;
 let unlisten: UnlistenFn[] = [];
 let starting: Promise<void> | null = null;
 let listenerGeneration = 0;
+const loadedEventRuns = new Set<string>();
+const loadingEventRuns = new Set<string>();
 
 // ---- which part of the AI view is showing, so the sidebar and shortcuts can reach it
 
@@ -82,7 +84,13 @@ export function getAiRun(runId: string | null): AiRun | null {
   return runId ? (runs.find((r) => r.run_id === runId) ?? null) : null;
 }
 
+export function ensureAiEvents(runId: string): void {
+  if (!runId || loadedEventRuns.has(runId) || loadingEventRuns.has(runId)) return;
+  void loadEvents(runId);
+}
+
 export function getAiEvents(runId: string): AiStoredEvent[] {
+  ensureAiEvents(runId);
   return events[runId] ?? [];
 }
 
@@ -151,10 +159,14 @@ function mergeEvents(runId: string, incoming: AiStoredEvent[]) {
 }
 
 async function loadEvents(runId: string) {
+  loadingEventRuns.add(runId);
   try {
     mergeEvents(runId, await invoke<AiStoredEvent[]>("ai_run_events", { runId }));
+    loadedEventRuns.add(runId);
   } catch (err) {
     console.error("Failed to load AI run events", err);
+  } finally {
+    loadingEventRuns.delete(runId);
   }
 }
 
@@ -209,10 +221,10 @@ function setRuns(next: AiRun[]) {
   if (prunedEntries.length !== known.size) {
     events = Object.fromEntries(prunedEntries);
   }
-  runs = next;
-  for (const run of next) {
-    if (!known.has(run.run_id)) void loadEvents(run.run_id);
+  for (const id of [...loadedEventRuns]) {
+    if (!nextIds.has(id)) loadedEventRuns.delete(id);
   }
+  runs = next;
   // Auto-clear handoffs belonging to runs that have explicitly ended or disconnected.
   const closedRunIds = new Set(
     next.filter((r) => !r.connected || r.ended !== null).map((r) => r.run_id),
@@ -284,6 +296,8 @@ export function stopAiListeners() {
   for (const off of unlisten) off();
   unlisten = [];
   starting = null;
+  loadedEventRuns.clear();
+  loadingEventRuns.clear();
   resolveAttentionPrefix("ai:handoff:");
   handoffs = [];
 }

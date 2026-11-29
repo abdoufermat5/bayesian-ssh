@@ -2,7 +2,7 @@ use super::{InventoryProvider, config_str, run_command};
 use crate::models::{DiscoveredHost, Source};
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub struct AnsibleProvider;
 
@@ -34,27 +34,73 @@ fn parse_inventory(root: &Value) -> Vec<DiscoveredHost> {
         .and_then(|meta| meta.get("hostvars"))
         .and_then(|vars| vars.as_object());
 
-    let groups: Map<String, Value> = root
+    let groups: HashMap<&str, &Map<String, Value>> = root
         .as_object()
         .map(|object| {
             object
                 .iter()
-                .filter(|(name, value)| name.as_str() != "_meta" && value.is_object())
-                .map(|(name, value)| (name.clone(), value.clone()))
+                .filter_map(|(name, value)| {
+                    if name == "_meta" {
+                        return None;
+                    }
+                    value.as_object().map(|obj| (name.as_str(), obj))
+                })
                 .collect()
         })
         .unwrap_or_default();
 
-    let mut names: Vec<String> = hostvars
-        .map(|vars| vars.keys().cloned().collect())
-        .unwrap_or_default();
-    for group in groups.values() {
-        if let Some(hosts) = group.get("hosts").and_then(|hosts| hosts.as_array()) {
-            for host in hosts.iter().filter_map(|host| host.as_str()) {
-                if !names.iter().any(|name| name == host) {
-                    names.push(host.to_string());
+    // Collect distinct host names in deterministic order with O(1) dedup.
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut names: Vec<&str> = Vec::new();
+    if let Some(vars) = hostvars {
+        for key in vars.keys() {
+            if seen.insert(key.as_str()) {
+                names.push(key.as_str());
+            }
+        }
+    }
+    // Iterate root's map in original order so host discovery order stays stable.
+    if let Some(object) = root.as_object() {
+        for (group_name, value) in object {
+            if group_name == "_meta" {
+                continue;
+            }
+            if let Some(hosts) = value.get("hosts").and_then(|hosts| hosts.as_array()) {
+                for host in hosts.iter().filter_map(|host| host.as_str()) {
+                    if seen.insert(host) {
+                        names.push(host);
+                    }
                 }
             }
+        }
+    }
+
+    // Build reverse child -> parent adjacency map once, then precompute
+    // each host's full inherited group set in O(G * E + N * D).
+    let mut parents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (&group_name, group_obj) in &groups {
+        if let Some(children) = group_obj.get("children").and_then(|c| c.as_array()) {
+            for child in children.iter().filter_map(|c| c.as_str()) {
+                parents.entry(child).or_default().push(group_name);
+            }
+        }
+    }
+
+    let mut host_groups: HashMap<&str, HashSet<&str>> = HashMap::with_capacity(names.len());
+    for (&group_name, group_obj) in &groups {
+        let Some(hosts) = group_obj.get("hosts").and_then(|h| h.as_array()) else {
+            continue;
+        };
+        if hosts.is_empty() {
+            continue;
+        }
+        let ancestors = collect_ancestors(group_name, &parents);
+        if ancestors.is_empty() {
+            continue;
+        }
+        for host in hosts.iter().filter_map(|h| h.as_str()) {
+            let entry = host_groups.entry(host).or_default();
+            entry.extend(ancestors.iter().copied());
         }
     }
 
@@ -63,14 +109,14 @@ fn parse_inventory(root: &Value) -> Vec<DiscoveredHost> {
         .into_iter()
         .map(|name| {
             let vars = hostvars
-                .and_then(|vars| vars.get(&name))
+                .and_then(|vars| vars.get(name))
                 .and_then(|vars| vars.as_object())
                 .unwrap_or(&empty);
 
             let host = vars
                 .get("ansible_host")
                 .and_then(|host| host.as_str())
-                .unwrap_or(&name)
+                .unwrap_or(name)
                 .to_string();
             let port = vars
                 .get("ansible_port")
@@ -81,18 +127,16 @@ fn parse_inventory(root: &Value) -> Vec<DiscoveredHost> {
                 })
                 .filter(|&port| port != 0);
 
-            let mut tags: Vec<String> = groups
-                .keys()
-                .filter(|group| group.as_str() != "all" && group.as_str() != "ungrouped")
-                .filter(|group| group_contains(&groups, group, &name, &mut HashSet::new()))
-                .cloned()
-                .collect();
+            let mut tags: Vec<String> = host_groups
+                .remove(name)
+                .map(|set| set.into_iter().map(str::to_string).collect())
+                .unwrap_or_default();
             tags.sort();
             tags.push("ansible".to_string());
 
             DiscoveredHost {
-                external_id: name.clone(),
-                name,
+                external_id: name.to_string(),
+                name: name.to_string(),
                 host,
                 user: vars
                     .get("ansible_user")
@@ -110,37 +154,28 @@ fn parse_inventory(root: &Value) -> Vec<DiscoveredHost> {
         .collect()
 }
 
-/// Whether `host` belongs to `group`, directly or through `children`.
-fn group_contains(
-    groups: &Map<String, Value>,
-    group: &str,
-    host: &str,
-    visited: &mut HashSet<String>,
-) -> bool {
-    if !visited.insert(group.to_string()) {
-        return false;
+/// Collect `group` and all of its ancestor groups (cycle-safe), excluding the
+/// synthetic `all` and `ungrouped` groups.
+fn collect_ancestors<'a>(group: &'a str, parents: &HashMap<&'a str, Vec<&'a str>>) -> Vec<&'a str> {
+    let mut visited: HashSet<&'a str> = HashSet::new();
+    let mut stack = vec![group];
+    let mut out = Vec::new();
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if cur != "all" && cur != "ungrouped" {
+            out.push(cur);
+        }
+        if let Some(pars) = parents.get(cur) {
+            for &parent in pars {
+                if !visited.contains(parent) {
+                    stack.push(parent);
+                }
+            }
+        }
     }
-    let Some(value) = groups.get(group) else {
-        return false;
-    };
-    if value
-        .get("hosts")
-        .and_then(|hosts| hosts.as_array())
-        .map(|hosts| hosts.iter().any(|entry| entry.as_str() == Some(host)))
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    value
-        .get("children")
-        .and_then(|children| children.as_array())
-        .map(|children| {
-            children
-                .iter()
-                .filter_map(|child| child.as_str())
-                .any(|child| group_contains(groups, child, host, visited))
-        })
-        .unwrap_or(false)
+    out
 }
 
 #[cfg(test)]
@@ -204,5 +239,41 @@ mod tests {
                 host.name
             );
         }
+    }
+
+    #[test]
+    fn handles_cyclic_and_diamond_group_graphs_without_duplicates() {
+        let value = json!({
+            "_meta": { "hostvars": { "app1": {} } },
+            "region_eu": { "children": ["prod", "cycle_a"] },
+            "prod": { "children": ["web", "api"] },
+            "web": { "hosts": ["app1", "app2"] },
+            "api": { "hosts": ["app1"] },
+            "cycle_a": { "children": ["cycle_b"] },
+            "cycle_b": { "children": ["cycle_a", "web"] }
+        });
+
+        let hosts = parse_inventory(&value);
+        assert_eq!(hosts.len(), 2);
+
+        let app1 = hosts.iter().find(|h| h.name == "app1").unwrap();
+        assert_eq!(
+            app1.tags,
+            [
+                "api",
+                "cycle_a",
+                "cycle_b",
+                "prod",
+                "region_eu",
+                "web",
+                "ansible"
+            ]
+        );
+
+        let app2 = hosts.iter().find(|h| h.name == "app2").unwrap();
+        assert_eq!(
+            app2.tags,
+            ["cycle_a", "cycle_b", "prod", "region_eu", "web", "ansible"]
+        );
     }
 }

@@ -313,18 +313,27 @@ export function parseWorkspaceLayout(layoutJson: string): WorkspaceLayoutV1 | nu
   }
 }
 
+const layoutSummaryCache = new Map<string, WorkspaceLayoutSummary>();
+const MAX_LAYOUT_SUMMARY_CACHE = 200;
+
 export function summarizeWorkspaceLayout(layoutJson: string): WorkspaceLayoutSummary {
+  const cached = layoutSummaryCache.get(layoutJson);
+  if (cached) return cached;
   const layout = parseWorkspaceLayout(layoutJson);
-  if (!layout) {
-    return { tabs: 0, hosts: 0, groups: 0, splits: 0 };
+  const summary: WorkspaceLayoutSummary = layout
+    ? {
+        tabs: layout.tabs.length,
+        hosts: new Set(layout.tabs.map((t) => t.connection_id)).size,
+        groups: layout.groups.length,
+        splits: layout.splits.length,
+      }
+    : { tabs: 0, hosts: 0, groups: 0, splits: 0 };
+  if (layoutSummaryCache.size >= MAX_LAYOUT_SUMMARY_CACHE) {
+    const oldest = layoutSummaryCache.keys().next().value;
+    if (oldest !== undefined) layoutSummaryCache.delete(oldest);
   }
-  const uniqueHosts = new Set(layout.tabs.map((t) => t.connection_id));
-  return {
-    tabs: layout.tabs.length,
-    hosts: uniqueHosts.size,
-    groups: layout.groups.length,
-    splits: layout.splits.length,
-  };
+  layoutSummaryCache.set(layoutJson, summary);
+  return summary;
 }
 
 export function formatWorkspaceSummary(summary: WorkspaceLayoutSummary): string {

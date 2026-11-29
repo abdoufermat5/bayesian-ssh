@@ -1,6 +1,6 @@
 //! System clipboard and PRIMARY selection commands.
 
-use crate::commands::CommandError;
+use crate::commands::{CommandError, run_blocking};
 use std::sync::Mutex;
 
 /// The system clipboard, opened once and kept for the app's lifetime. On X11
@@ -24,15 +24,18 @@ pub(super) fn with_clipboard<T>(
 /// The terminal uses this instead of `navigator.clipboard`, which WebKit (the
 /// macOS and Linux webviews) only allows behind a paste prompt or not at all.
 /// `None` when the clipboard is empty, holds no text, or is unavailable.
-#[tauri::command(async)]
-pub fn read_clipboard_text() -> Option<String> {
-    with_clipboard(|clipboard| clipboard.get_text()).ok()
+#[tauri::command]
+pub async fn read_clipboard_text() -> Option<String> {
+    tokio::task::spawn_blocking(|| with_clipboard(|clipboard| clipboard.get_text()).ok())
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Put text on the system clipboard (see [`read_clipboard_text`]).
-#[tauri::command(async)]
-pub fn write_clipboard_text(text: String) -> Result<(), CommandError> {
-    with_clipboard(|clipboard| clipboard.set_text(text))
+#[tauri::command]
+pub async fn write_clipboard_text(text: String) -> Result<(), CommandError> {
+    run_blocking(move || with_clipboard(|clipboard| clipboard.set_text(text))).await
 }
 
 /// Read the PRIMARY selection on Linux, where middle-click paste uses it.
@@ -61,7 +64,10 @@ pub(super) fn primary_selection() -> Option<String> {
 /// Runs off the main thread because a selection owner that does not answer can
 /// make the clipboard backend block for a while. `None` when no owner answers
 /// or the backend is unavailable (headless session, no display server).
-#[tauri::command(async)]
-pub fn read_primary_selection() -> Option<String> {
-    primary_selection()
+#[tauri::command]
+pub async fn read_primary_selection() -> Option<String> {
+    tokio::task::spawn_blocking(primary_selection)
+        .await
+        .ok()
+        .flatten()
 }

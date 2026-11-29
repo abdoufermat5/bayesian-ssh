@@ -412,12 +412,8 @@ fn sync_sources(db: &Database, config: &AppConfig, request: SyncRequest) -> Resu
         };
 
         let existing = db.connections_for_source(source.id)?;
-        let taken_names: HashSet<String> = db
-            .list_connections(None, false)?
-            .into_iter()
-            .filter(|connection| connection.source_id != Some(source.id))
-            .map(|connection| connection.name)
-            .collect();
+        // Names only, from SQL: no full load of every connection with tags and aliases.
+        let taken_names: HashSet<String> = db.connection_names_not_in_source(source.id)?;
 
         let plan = sync::plan(&discovered, &existing, &taken_names, &source);
         print_plan(&plan);

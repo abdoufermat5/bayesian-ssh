@@ -42,7 +42,7 @@ impl Database {
     /// set of connection IDs in a single `GROUP BY` query.
     pub(super) fn session_aggregates(
         &self,
-        connections: &[(Connection, String, String)],
+        connections: &[Connection],
         ctx: Option<&RankContext>,
         cutoff: &str,
     ) -> HashMap<Uuid, SessionAggregate> {
@@ -50,10 +50,7 @@ impl Database {
         if connections.is_empty() {
             return out;
         }
-        let ids: Vec<String> = connections
-            .iter()
-            .map(|(c, _, _)| c.id.to_string())
-            .collect();
+        let ids: Vec<String> = connections.iter().map(|c| c.id.to_string()).collect();
         let git_root: Option<&str> = ctx.and_then(|c| c.git_root.as_deref());
         let cwd_fallback: Option<&str> = if git_root.is_none() {
             ctx.and_then(|c| c.cwd.as_deref())
@@ -166,42 +163,46 @@ impl Database {
         let prev_id: Option<String> = ctx.prev_connection_id.map(|id| id.to_string());
         let network_ctx: Option<&str> = ctx.network_context.as_deref();
 
-        self.conn
-            .query_row(
-                "SELECT COUNT(*) AS n,
-                        COALESCE(SUM(CASE WHEN git_root = ? OR (? IS NOT NULL AND cwd = ?) THEN 1 ELSE 0 END), 0) AS n_repo,
-                        COALESCE(SUM(CASE WHEN git_branch = ? THEN 1 ELSE 0 END), 0) AS n_branch,
-                        COALESCE(SUM(CASE WHEN local_hour IN (?, ?, ?) THEN 1 ELSE 0 END), 0) AS n_hour,
-                        COALESCE(SUM(CASE WHEN local_weekday = ? THEN 1 ELSE 0 END), 0) AS n_weekday,
-                        COALESCE(SUM(CASE WHEN prev_connection_id = ? THEN 1 ELSE 0 END), 0) AS n_prev,
-                        COALESCE(SUM(CASE WHEN network_context = ? THEN 1 ELSE 0 END), 0) AS n_network
-                 FROM sessions
-                 WHERE started_at >= ? AND connection_id IS NOT NULL",
-                rusqlite::params![
-                    git_root,
-                    cwd_fallback,
-                    cwd_fallback,
-                    git_branch,
-                    h0,
-                    h1,
-                    h2,
-                    weekday,
-                    prev_id,
-                    network_ctx,
-                    cutoff
-                ],
-                |row| {
-                    Ok(GlobalTotals {
-                        n: row.get(0).unwrap_or(0),
-                        n_repo: row.get(1).unwrap_or(0),
-                        n_branch: row.get(2).unwrap_or(0),
-                        n_hour: row.get(3).unwrap_or(0),
-                        n_weekday: row.get(4).unwrap_or(0),
-                        n_prev: row.get(5).unwrap_or(0),
-                        n_network: row.get(6).unwrap_or(0),
-                    })
-                },
-            )
-            .unwrap_or_default()
+        let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT COUNT(*) AS n,
+                    COALESCE(SUM(CASE WHEN git_root = ? OR (? IS NOT NULL AND cwd = ?) THEN 1 ELSE 0 END), 0) AS n_repo,
+                    COALESCE(SUM(CASE WHEN git_branch = ? THEN 1 ELSE 0 END), 0) AS n_branch,
+                    COALESCE(SUM(CASE WHEN local_hour IN (?, ?, ?) THEN 1 ELSE 0 END), 0) AS n_hour,
+                    COALESCE(SUM(CASE WHEN local_weekday = ? THEN 1 ELSE 0 END), 0) AS n_weekday,
+                    COALESCE(SUM(CASE WHEN prev_connection_id = ? THEN 1 ELSE 0 END), 0) AS n_prev,
+                    COALESCE(SUM(CASE WHEN network_context = ? THEN 1 ELSE 0 END), 0) AS n_network
+             FROM sessions
+             WHERE started_at >= ? AND connection_id IS NOT NULL",
+        ) else {
+            return GlobalTotals::default();
+        };
+
+        stmt.query_row(
+            rusqlite::params![
+                git_root,
+                cwd_fallback,
+                cwd_fallback,
+                git_branch,
+                h0,
+                h1,
+                h2,
+                weekday,
+                prev_id,
+                network_ctx,
+                cutoff
+            ],
+            |row| {
+                Ok(GlobalTotals {
+                    n: row.get(0).unwrap_or(0),
+                    n_repo: row.get(1).unwrap_or(0),
+                    n_branch: row.get(2).unwrap_or(0),
+                    n_hour: row.get(3).unwrap_or(0),
+                    n_weekday: row.get(4).unwrap_or(0),
+                    n_prev: row.get(5).unwrap_or(0),
+                    n_network: row.get(6).unwrap_or(0),
+                })
+            },
+        )
+        .unwrap_or_default()
     }
 }

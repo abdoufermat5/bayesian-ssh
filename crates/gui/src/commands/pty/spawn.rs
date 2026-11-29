@@ -3,8 +3,10 @@
 use super::lifecycle::reap_session;
 use super::output::{OutputSink, PtyChunk};
 use super::replay::{ReplayBuffer, append_to_output_buffer};
-use crate::commands::CommandError;
-use crate::commands::{MAIN_WINDOW_LABEL, PopoutOwner, PtySession, PtyState, open_db_and_config};
+use crate::commands::{
+    CommandError, MAIN_WINDOW_LABEL, PopoutOwner, PtySession, PtyState, open_db_and_config,
+    run_blocking,
+};
 use bayesian_ssh::models::Session;
 use portable_pty::MasterPty;
 use serde::Serialize;
@@ -13,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
 /// Maximum queued `write_pty` chunks per session before backpressure errors.
@@ -40,15 +42,25 @@ struct PtyExitStatus<'a> {
     exit_code: i32,
 }
 
-// Opens the database and forks ssh: keep it off the main/UI thread.
-#[tauri::command(async)]
-pub fn spawn_pty(
+// Opens the database and forks ssh: keep it off both the main/UI thread and
+// Tokio async worker threads.
+#[tauri::command]
+pub async fn spawn_pty(
     app: AppHandle,
-    state: State<'_, PtyState>,
     session_id: String,
     connection_name: String,
     output: Channel<PtyChunk>,
 ) -> Result<(), CommandError> {
+    run_blocking(move || spawn_pty_blocking(app, session_id, connection_name, output)).await
+}
+
+fn spawn_pty_blocking(
+    app: AppHandle,
+    session_id: String,
+    connection_name: String,
+    output: Channel<PtyChunk>,
+) -> Result<(), CommandError> {
+    let state = app.state::<PtyState>();
     validate_session_id(&session_id)?;
     if state.lock_sessions().contains_key(&session_id) {
         // Overwriting the entry would drop the old PtySession without killing

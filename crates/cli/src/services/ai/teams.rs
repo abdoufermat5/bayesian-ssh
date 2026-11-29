@@ -19,13 +19,13 @@ use crate::services::teams::TeamsStore;
 use crate::services::teams::agent::AgentRuntime;
 use crate::services::teams::codec::VaultCodec;
 use crate::services::teams::relay::{Peer, RelayEndpoint, RelayRequestPayload, Verdict};
-use crate::services::teams::session::{self, kind_from_str, kind_str, team_of_connection};
+use crate::services::teams::session::{kind_from_str, kind_str};
 use crate::services::teams::store::AuditAppend;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use bssh_teams_proto::api::{AuditActor, AuditKind, MemberKind};
+use bssh_teams_proto::api::{AuditActor, AuditKind};
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use std::collections::HashSet;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -151,11 +151,11 @@ pub fn set_agent_context(ctx: Option<AgentContext>) {
     }
 }
 
-fn agent_context() -> Option<AgentContext> {
+pub(super) fn agent_context() -> Option<AgentContext> {
     AGENT_CONTEXT.read().ok().and_then(|g| g.clone())
 }
 
-const PENDING_SCHEMA: &str = "
+pub(super) const PENDING_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS ai_audit_pending (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     team_id TEXT NOT NULL,
@@ -185,7 +185,7 @@ pub fn kind_of(event: &AiEvent) -> AuditKind {
     }
 }
 
-fn run_id_of(event: &AiEvent) -> &str {
+pub(super) fn run_id_of(event: &AiEvent) -> &str {
     match event {
         AiEvent::RunStarted { run_id, .. }
         | AiEvent::Approval { run_id, .. }
@@ -205,86 +205,7 @@ fn run_id_of(event: &AiEvent) -> &str {
 /// It only queues: signing and encrypting need the team key, which is
 /// available at the next `bssh teams sync` (or the gateway's own sync).
 pub fn forward_event(config: &AppConfig, event: &AiEvent) -> Result<()> {
-    if let Some(ctx) = agent_context() {
-        let db = Database::new(&ctx.agent_config)?;
-        let actor = AuditActor {
-            kind: MemberKind::Agent,
-            name: ctx.agent_name.clone(),
-            on_behalf_of: None,
-        };
-        return queue_event(&db, ctx.team_id, actor, None, event);
-    }
-    let db = Database::new(config)?;
-    let Some(identity) = session::load_identity(&db)? else {
-        return Ok(());
-    };
-    db.conn.execute_batch(PENDING_SCHEMA)?;
-    let run = run_id_of(event).to_string();
-
-    // The team: the host's, else the run's, else the only team there is.
-    let mut entry_id = None;
-    let mut team = None;
-    if let AiEvent::Call { call, .. } = event {
-        let conn = match call.host.as_deref() {
-            Some(h) => db.connection(h)?,
-            None => None,
-        };
-        if let Some(conn) = conn
-            && let Some((t, e)) = team_of_connection(&db, &conn)?
-        {
-            team = Some(t);
-            entry_id = Some(e);
-        }
-    }
-    if team.is_none() {
-        let known: Option<Option<String>> = db
-            .conn
-            .query_row(
-                "SELECT team_id FROM ai_audit_runs WHERE run_id = ?1",
-                [&run],
-                |r| r.get(0),
-            )
-            .optional()?;
-        team = known.flatten().and_then(|t| Uuid::parse_str(&t).ok());
-    }
-    if team.is_none() {
-        let teams = session::local_teams(&db)?;
-        if let [(only, _)] = teams.as_slice() {
-            team = Some(*only);
-        }
-    }
-    // Remember run -> team and the client name for later events of the run.
-    let client = if let AiEvent::RunStarted { client, .. } = event {
-        Some(client.clone())
-    } else {
-        None
-    };
-    db.conn.execute(
-        "INSERT INTO ai_audit_runs (run_id, team_id, client) VALUES (?1, ?2, ?3)
-         ON CONFLICT(run_id) DO UPDATE SET
-           team_id = COALESCE(excluded.team_id, ai_audit_runs.team_id),
-           client = COALESCE(excluded.client, ai_audit_runs.client)",
-        params![run, team.map(|t| t.to_string()), client],
-    )?;
-    let Some(team) = team else {
-        tracing::debug!("AI event not forwarded: no team to file it under");
-        return Ok(());
-    };
-    let name: Option<String> = db
-        .conn
-        .query_row(
-            "SELECT client FROM ai_audit_runs WHERE run_id = ?1",
-            [&run],
-            |r| r.get(0),
-        )
-        .optional()?
-        .flatten();
-    let actor = AuditActor {
-        kind: MemberKind::Agent,
-        name: name.unwrap_or_else(|| "agent".into()),
-        on_behalf_of: Some(identity.email),
-    };
-    queue_event(&db, team, actor, entry_id, event)
+    super::teams_cache::forward_event(config, event)
 }
 
 /// Queue `event` for the next sync of `team_id`.
@@ -406,6 +327,7 @@ mod tests {
     use crate::services::teams::relay::ApprovalAnswer;
     use crate::services::teams::relay::fake::{approval, cast};
     use crate::services::teams::store::TeamLocal;
+    use bssh_teams_proto::api::MemberKind;
     use std::collections::HashMap;
     use std::sync::Arc;
 

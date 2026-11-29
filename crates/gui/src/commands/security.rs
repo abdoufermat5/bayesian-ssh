@@ -1,4 +1,4 @@
-use super::{AllowedPaths, CommandError, open_db_and_config};
+use super::{AllowedPaths, CommandError, open_db_and_config, run_blocking};
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::database::Database;
 use bayesian_ssh::models::Connection;
@@ -264,12 +264,11 @@ pub fn get_app_version() -> String {
 pub async fn list_ssh_keys(
     allowed: State<'_, AllowedPaths>,
 ) -> Result<Vec<SshKeyEntryDto>, CommandError> {
-    let entries = tokio::task::spawn_blocking(|| {
+    let entries = run_blocking(|| {
         let keys = security::scan_ssh_keys()?;
-        Ok::<_, String>(keys.into_iter().map(enrich_ssh_key).collect::<Vec<_>>())
+        Ok(keys.into_iter().map(enrich_ssh_key).collect::<Vec<_>>())
     })
-    .await
-    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))??;
+    .await?;
     for entry in &entries {
         let pub_path = Path::new(&entry.key.public_key_path);
         if pub_path.exists() {
@@ -281,7 +280,7 @@ pub async fn list_ssh_keys(
 
 #[tauri::command]
 pub async fn check_env_cert_expiry() -> Result<Vec<EnvCertExpiryNotice>, CommandError> {
-    tokio::task::spawn_blocking(|| {
+    run_blocking(|| {
         let (db, _config) = open_db_and_config()?;
         let connections = db.list_connections(None, false)?;
         Ok(collect_env_cert_expiry_notices(
@@ -290,7 +289,6 @@ pub async fn check_env_cert_expiry() -> Result<Vec<EnvCertExpiryNotice>, Command
         ))
     })
     .await
-    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))?
 }
 
 // ssh-keygen can block (RSA generation, touch prompts for *-sk keys): keep it
@@ -306,7 +304,7 @@ pub async fn generate_ssh_key(
         return Err(format!("Unsupported key type: {kt}").into());
     }
 
-    tokio::task::spawn_blocking(move || {
+    run_blocking(move || {
         let ssh_dir = dirs::home_dir()
             .ok_or_else(|| CommandError::from("Could not resolve home directory"))?
             .join(".ssh");
@@ -356,7 +354,6 @@ pub async fn generate_ssh_key(
             .ok_or_else(|| CommandError::from("Key generated but details could not be loaded"))
     })
     .await
-    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))?
 }
 
 fn is_in_ssh_dir_pub(path: &Path) -> bool {
@@ -380,9 +377,8 @@ pub async fn copy_ssh_key_to_target(
     target: String,
     key_path: Option<String>,
 ) -> Result<String, CommandError> {
-    let (conn, pub_key_path) = tokio::task::spawn_blocking(move || -> Result<_, CommandError> {
-        let config = AppConfig::load(None)?;
-        let database = Database::new(&config)?;
+    let (conn, pub_key_path) = run_blocking(move || {
+        let (database, _config) = open_db_and_config()?;
 
         let conn = database
             .connection_or_alias(&target)?
@@ -422,8 +418,7 @@ pub async fn copy_ssh_key_to_target(
 
         Ok((conn, pub_key_path))
     })
-    .await
-    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))??;
+    .await?;
 
     // Allow public keys inside ~/.ssh/ or explicitly picked via native dialogs.
     let verified_path = if is_in_ssh_dir_pub(&pub_key_path) {
@@ -434,7 +429,7 @@ pub async fn copy_ssh_key_to_target(
         allowed.check_read_file(&pub_key_path)?
     };
 
-    tokio::task::spawn_blocking(move || {
+    run_blocking(move || {
         let pub_key_content = fs::read_to_string(&verified_path)?.trim().to_string();
         validate_ssh_public_key(&pub_key_content)?;
 
@@ -475,16 +470,16 @@ pub async fn copy_ssh_key_to_target(
         }
     })
     .await
-    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))?
 }
 
-#[tauri::command(async)]
-pub fn run_security_audit() -> Result<security::AuditReportDto, CommandError> {
-    let config = AppConfig::load(None)?;
-    let database = Database::new(&config)?;
-    let connections = database.list_connections(None, false)?;
-
-    Ok(security::build_audit_report(&config, &connections))
+#[tauri::command]
+pub async fn run_security_audit() -> Result<security::AuditReportDto, CommandError> {
+    run_blocking(|| {
+        let (database, config) = open_db_and_config()?;
+        let connections = database.list_connections(None, false)?;
+        Ok(security::build_audit_report(&config, &connections))
+    })
+    .await
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -518,10 +513,10 @@ pub async fn export_connections_payload(
         None => None,
     };
 
-    tokio::task::spawn_blocking(move || {
+    run_blocking(move || {
         let global_config = AppConfig::load(None)?;
         let active_env = AppConfig::active_env();
-        let env_list = crate::commands::env::list_environments().unwrap_or_default();
+        let env_list = crate::commands::env::list_environments_blocking().unwrap_or_default();
 
         let mut backup_environments = Vec::new();
         let mut total_connections_count = 0;
@@ -576,101 +571,103 @@ pub async fn export_connections_payload(
         }
     })
     .await
-    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))?
 }
 
-#[tauri::command(async)]
-pub fn import_connections_payload(
+#[tauri::command]
+pub async fn import_connections_payload(
     file_path: String,
     passphrase: Option<String>,
     no_bastion: bool,
 ) -> Result<usize, CommandError> {
-    let path = std::path::PathBuf::from(&file_path);
+    run_blocking(move || {
+        let path = std::path::PathBuf::from(&file_path);
 
-    if !path.exists() {
-        return Err(format!("File does not exist: {}", file_path).into());
-    }
+        if !path.exists() {
+            return Err(format!("File does not exist: {}", file_path).into());
+        }
 
-    let raw_bytes = std::fs::read(&path)?;
+        let raw_bytes = std::fs::read(&path)?;
 
-    // Only payloads carrying the encryption header are decrypted; a passphrase
-    // typed for a plain JSON backup must not turn a valid import into an error.
-    let content_bytes = if raw_bytes.starts_with(b"BSSH") {
-        let pass = passphrase.ok_or_else(|| "Encrypted file requires passphrase".to_string())?;
-        bayesian_ssh::services::crypto::decrypt_data(&raw_bytes, &pass)?
-    } else {
-        raw_bytes
-    };
+        // Only payloads carrying the encryption header are decrypted; a passphrase
+        // typed for a plain JSON backup must not turn a valid import into an error.
+        let content_bytes = if raw_bytes.starts_with(b"BSSH") {
+            let pass =
+                passphrase.ok_or_else(|| "Encrypted file requires passphrase".to_string())?;
+            bayesian_ssh::services::crypto::decrypt_data(&raw_bytes, &pass)?
+        } else {
+            raw_bytes
+        };
 
-    let content_str = String::from_utf8_lossy(&content_bytes);
+        let content_str = String::from_utf8_lossy(&content_bytes);
 
-    // Case 1: Try parsing FullBackupPayload (v2 full backup format)
-    if let Ok(payload) = serde_json::from_str::<FullBackupPayload>(&content_str) {
-        let mut total_imported = 0;
+        // Case 1: Try parsing FullBackupPayload (v2 full backup format)
+        if let Ok(payload) = serde_json::from_str::<FullBackupPayload>(&content_str) {
+            let mut total_imported = 0;
 
-        for env_data in payload.environments {
-            // `AppConfig::environment` is serde-skipped (so it deserializes as
-            // "default") and `database_path` is an absolute path from the
-            // exporting machine. Rebind both to the named environment so each
-            // one lands in its own directory and a crafted backup cannot point
-            // the database (or the config write) outside the config tree.
-            if AppConfig::validate_env_name(&env_data.name).is_err() {
-                continue;
-            }
-            let mut env_cfg = env_data.config;
-            env_cfg.database_path = AppConfig::default_for_env(&env_data.name).database_path;
-            env_cfg.environment = env_data.name;
-            let _ = env_cfg.save();
+            for env_data in payload.environments {
+                // `AppConfig::environment` is serde-skipped (so it deserializes as
+                // "default") and `database_path` is an absolute path from the
+                // exporting machine. Rebind both to the named environment so each
+                // one lands in its own directory and a crafted backup cannot point
+                // the database (or the config write) outside the config tree.
+                if AppConfig::validate_env_name(&env_data.name).is_err() {
+                    continue;
+                }
+                let mut env_cfg = env_data.config;
+                env_cfg.database_path = AppConfig::default_for_env(&env_data.name).database_path;
+                env_cfg.environment = env_data.name;
+                let _ = env_cfg.save();
 
-            if let Ok(db) = Database::new(&env_cfg) {
-                for mut conn in env_data.connections {
-                    if no_bastion {
-                        conn.bastion = None;
-                        conn.bastion_user = None;
-                    }
-                    if !is_importable(&conn) {
-                        continue;
-                    }
-                    if db.add_connection(&conn).is_ok() {
-                        total_imported += 1;
-                        for alias in &conn.aliases {
-                            let _ = db.add_alias(alias, &conn.id.to_string());
+                if let Ok(db) = Database::new(&env_cfg) {
+                    for mut conn in env_data.connections {
+                        if no_bastion {
+                            conn.bastion = None;
+                            conn.bastion_user = None;
+                        }
+                        if !is_importable(&conn) {
+                            continue;
+                        }
+                        if db.add_connection(&conn).is_ok() {
+                            total_imported += 1;
+                            for alias in &conn.aliases {
+                                let _ = db.add_alias(alias, &conn.id.to_string());
+                            }
                         }
                     }
                 }
             }
+
+            let _ = AppConfig::set_active_env(&payload.active_environment);
+
+            return Ok(total_imported);
         }
 
-        let _ = AppConfig::set_active_env(&payload.active_environment);
+        // Case 2: Try parsing Vec<Connection> (v1 legacy format)
+        if let Ok(connections) = serde_json::from_str::<Vec<Connection>>(&content_str) {
+            let (db, _active_config) = open_db_and_config()?;
+            let mut count = 0;
 
-        return Ok(total_imported);
-    }
-
-    // Case 2: Try parsing Vec<Connection> (v1 legacy format)
-    if let Ok(connections) = serde_json::from_str::<Vec<Connection>>(&content_str) {
-        let active_config = AppConfig::load(None)?;
-        let db = Database::new(&active_config)?;
-        let mut count = 0;
-
-        for mut conn in connections {
-            if no_bastion {
-                conn.bastion = None;
-                conn.bastion_user = None;
-            }
-            if !is_importable(&conn) {
-                continue;
-            }
-            if db.add_connection(&conn).is_ok() {
-                count += 1;
-                for alias in &conn.aliases {
-                    let _ = db.add_alias(alias, &conn.id.to_string());
+            for mut conn in connections {
+                if no_bastion {
+                    conn.bastion = None;
+                    conn.bastion_user = None;
+                }
+                if !is_importable(&conn) {
+                    continue;
+                }
+                if db.add_connection(&conn).is_ok() {
+                    count += 1;
+                    for alias in &conn.aliases {
+                        let _ = db.add_alias(alias, &conn.id.to_string());
+                    }
                 }
             }
+            return Ok(count);
         }
-        return Ok(count);
-    }
 
-    Err("Import file is not a valid Bayesian SSH backup payload".into())
+        Err("Import file is not a valid Bayesian SSH backup payload".into())
+    })
+    .await
 }
 
 /// Apply the same field validation as the add/edit dialogs to connections
@@ -680,10 +677,13 @@ fn is_importable(conn: &Connection) -> bool {
     conn.validate().is_ok()
 }
 
-#[tauri::command(async)]
-pub fn fix_security_permissions() -> Result<usize, CommandError> {
-    let config = AppConfig::load(None)?;
-    bayesian_ssh::cli::commands::audit::fix_permissions(&config).map_err(CommandError::from)
+#[tauri::command]
+pub async fn fix_security_permissions() -> Result<usize, CommandError> {
+    run_blocking(|| {
+        let config = AppConfig::load(None)?;
+        bayesian_ssh::cli::commands::audit::fix_permissions(&config).map_err(CommandError::from)
+    })
+    .await
 }
 
 #[cfg(test)]

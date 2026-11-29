@@ -19,7 +19,8 @@ pub async fn execute(
     let style = Style::terminal();
     let ssh_service = SshService::new(config.clone())?;
     let connections = ssh_service.list_connections(tag.as_deref(), recent).await?;
-    let source_names: std::collections::HashMap<_, _> = crate::database::Database::new(&config)?
+    let source_names: std::collections::HashMap<_, _> = ssh_service
+        .database()
         .list_sources()?
         .into_iter()
         .map(|summary| (summary.source.id, summary.source.name))

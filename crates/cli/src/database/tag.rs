@@ -9,16 +9,17 @@ impl Database {
     /// Runs in a transaction so the connection's tag list is always coherent.
     pub fn set_connection_tags(&self, connection_id: &str, tags: &[String]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM connection_tags WHERE connection_id = ?",
-            params![connection_id],
-        )?;
-        for tag in tags {
-            if let Some(normalized) = Connection::normalize_tag(tag) {
-                tx.execute(
-                    "INSERT OR IGNORE INTO connection_tags (connection_id, tag) VALUES (?, ?)",
-                    params![connection_id, normalized],
-                )?;
+        {
+            let mut del =
+                tx.prepare_cached("DELETE FROM connection_tags WHERE connection_id = ?")?;
+            del.execute(params![connection_id])?;
+            let mut ins = tx.prepare_cached(
+                "INSERT OR IGNORE INTO connection_tags (connection_id, tag) VALUES (?, ?)",
+            )?;
+            for tag in tags {
+                if let Some(normalized) = Connection::normalize_tag(tag) {
+                    ins.execute(params![connection_id, normalized])?;
+                }
             }
         }
         tx.commit()?;
@@ -29,10 +30,10 @@ impl Database {
         let Some(normalized) = Connection::normalize_tag(tag) else {
             return Ok(());
         };
-        let rows = self.conn.execute(
+        let mut stmt = self.conn.prepare_cached(
             "INSERT OR IGNORE INTO connection_tags (connection_id, tag) VALUES (?, ?)",
-            params![connection_id, normalized],
         )?;
+        let rows = stmt.execute(params![connection_id, normalized])?;
         if rows > 0 {
             info!("Tag '{}' added to connection {}", normalized, connection_id);
         }
@@ -45,10 +46,10 @@ impl Database {
         let Some(normalized) = Connection::normalize_tag(tag) else {
             return Ok(false);
         };
-        let rows = self.conn.execute(
-            "DELETE FROM connection_tags WHERE connection_id = ? AND tag = ?",
-            params![connection_id, normalized],
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("DELETE FROM connection_tags WHERE connection_id = ? AND tag = ?")?;
+        let rows = stmt.execute(params![connection_id, normalized])?;
         Ok(rows > 0)
     }
 
@@ -56,9 +57,9 @@ impl Database {
     /// to populate the in-memory `tags` field; for batch loads, prefer
     /// [`Database::tags_for_connections`].
     pub(crate) fn tags_for_connection(&self, connection_id: &str) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT tag FROM connection_tags WHERE connection_id = ? ORDER BY tag")?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT tag FROM connection_tags WHERE connection_id = ? ORDER BY tag",
+        )?;
         let mut rows = stmt.query(params![connection_id])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
@@ -102,7 +103,7 @@ impl Database {
     pub fn list_tags(&self) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT DISTINCT tag FROM connection_tags ORDER BY tag")?;
+            .prepare_cached("SELECT DISTINCT tag FROM connection_tags ORDER BY tag")?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {

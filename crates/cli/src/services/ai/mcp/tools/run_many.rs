@@ -30,10 +30,26 @@ pub(super) async fn run_many(ctx: &Arc<RunContext>, a: RunManyArgs) -> ToolResul
     let analysis = ctx.deps.analyzer.analyze(&a.command);
     // One decision for the whole call, over the hosts that will actually be touched. The
     // safest host decides what is safe for all of them, and a human is asked once.
-    let mut facts_per_host = Vec::with_capacity(hosts.len());
-    for conn in &hosts {
-        facts_per_host.push(ctx.facts(conn).await);
+    // Probe uncached hosts concurrently (bounded by MAX_PARALLEL_HOSTS), preserving host order.
+    let sem = Arc::new(Semaphore::new(MAX_PARALLEL_HOSTS));
+    let mut probe_set = tokio::task::JoinSet::new();
+    for (idx, conn) in hosts.iter().cloned().enumerate() {
+        let ctx = ctx.clone();
+        let sem = sem.clone();
+        probe_set.spawn(async move {
+            let _permit = sem.acquire().await;
+            (idx, ctx.facts(&conn).await)
+        });
     }
+    let mut indexed_facts = Vec::with_capacity(hosts.len());
+    while let Some(joined) = probe_set.join_next().await {
+        match joined {
+            Ok(item) => indexed_facts.push(item),
+            Err(e) => return Err(failed(format!("run_many probe task: {e}"))),
+        }
+    }
+    indexed_facts.sort_by_key(|(idx, _)| *idx);
+    let facts_per_host: Vec<HostFacts> = indexed_facts.into_iter().map(|(_, f)| f).collect();
     let facts = aggregate_facts(&facts_per_host);
     let names: Vec<&str> = hosts.iter().map(|c| c.name.as_str()).collect();
     let call = ctx.new_call(
@@ -51,7 +67,6 @@ pub(super) async fn run_many(ctx: &Arc<RunContext>, a: RunManyArgs) -> ToolResul
     ctx.authorize_or_ask(&call, Some(&analysis), &facts, force)
         .await?;
 
-    let sem = Arc::new(Semaphore::new(MAX_PARALLEL_HOSTS));
     let progress = current_progress_token();
     let mut set = tokio::task::JoinSet::new();
     for conn in hosts {

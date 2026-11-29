@@ -2,7 +2,37 @@ use crate::database::Database;
 use crate::models::Connection;
 use anyhow::{Result, anyhow};
 use rusqlite::{OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
 use tracing::info;
+
+/// Summary returned by [`Database::add_connections_batch`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BatchInsertResult {
+    pub inserted: usize,
+    pub skipped: usize,
+    pub errors: Vec<(String, String)>,
+}
+
+const UPSERT_CONNECTION_SQL: &str = "INSERT INTO connections
+ (id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, tags,
+  source_id, external_id, stale_since, forward_agent, pending_change)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT(id) DO UPDATE SET
+    name = excluded.name,
+    host = excluded.host,
+    user = excluded.user,
+    port = excluded.port,
+    bastion = excluded.bastion,
+    bastion_user = excluded.bastion_user,
+    use_kerberos = excluded.use_kerberos,
+    key_path = excluded.key_path,
+    last_used = excluded.last_used,
+    tags = excluded.tags,
+    source_id = excluded.source_id,
+    external_id = excluded.external_id,
+    stale_since = excluded.stale_since,
+    forward_agent = excluded.forward_agent,
+    pending_change = excluded.pending_change";
 
 impl Database {
     // ──────────────────────────────────────────────────────────────────────────
@@ -16,16 +46,18 @@ impl Database {
     pub fn add_connection(&self, connection: &Connection) -> Result<()> {
         connection.validate()?;
         let tx = self.conn.unchecked_transaction()?;
+        let conn_id = connection.id.to_string();
 
         // Detect name conflicts: if a *different* row already owns the
         // name, fail with a typed error rather than silently clobbering.
-        let name_clash: Option<String> = tx
-            .query_row(
-                "SELECT id FROM connections WHERE name = ? AND id != ?",
-                params![connection.name, connection.id.to_string()],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
+        let name_clash: Option<String> = {
+            let mut stmt =
+                tx.prepare_cached("SELECT id FROM connections WHERE name = ? AND id != ?")?;
+            stmt.query_row(params![connection.name, conn_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+        };
         if let Some(other_id) = name_clash {
             return Err(anyhow!(
                 "Duplicate connection name '{}' (existing id: {})",
@@ -34,29 +66,10 @@ impl Database {
             ));
         }
 
-        tx.execute(
-            "INSERT INTO connections
-             (id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, tags,
-              source_id, external_id, stale_since, forward_agent, pending_change)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                host = excluded.host,
-                user = excluded.user,
-                port = excluded.port,
-                bastion = excluded.bastion,
-                bastion_user = excluded.bastion_user,
-                use_kerberos = excluded.use_kerberos,
-                key_path = excluded.key_path,
-                last_used = excluded.last_used,
-                tags = excluded.tags,
-                source_id = excluded.source_id,
-                external_id = excluded.external_id,
-                stale_since = excluded.stale_since,
-                forward_agent = excluded.forward_agent,
-                pending_change = excluded.pending_change",
-            params![
-                connection.id.to_string(),
+        {
+            let mut upsert = tx.prepare_cached(UPSERT_CONNECTION_SQL)?;
+            upsert.execute(params![
+                conn_id,
                 connection.name,
                 connection.host,
                 connection.user,
@@ -77,20 +90,19 @@ impl Database {
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()?,
-            ],
-        )?;
+            ])?;
 
-        // Replace tag set atomically within the same transaction.
-        tx.execute(
-            "DELETE FROM connection_tags WHERE connection_id = ?",
-            params![connection.id.to_string()],
-        )?;
-        for tag in &connection.tags {
-            if let Some(normalized) = Connection::normalize_tag(tag) {
-                tx.execute(
-                    "INSERT OR IGNORE INTO connection_tags (connection_id, tag) VALUES (?, ?)",
-                    params![connection.id.to_string(), normalized],
-                )?;
+            // Replace tag set atomically within the same transaction.
+            let mut del_tags =
+                tx.prepare_cached("DELETE FROM connection_tags WHERE connection_id = ?")?;
+            del_tags.execute(params![conn_id])?;
+            let mut ins_tag = tx.prepare_cached(
+                "INSERT OR IGNORE INTO connection_tags (connection_id, tag) VALUES (?, ?)",
+            )?;
+            for tag in &connection.tags {
+                if let Some(normalized) = Connection::normalize_tag(tag) {
+                    ins_tag.execute(params![conn_id, normalized])?;
+                }
             }
         }
 
@@ -99,8 +111,131 @@ impl Database {
         Ok(())
     }
 
+    /// Insert a batch of connections inside a single SQLite transaction.
+    ///
+    /// Existing names (either already in the database or earlier in `connections`)
+    /// are skipped rather than overwriting. Connections that fail validation are
+    /// recorded in [`BatchInsertResult::errors`] without aborting the rest.
+    pub fn add_connections_batch(&self, connections: &[Connection]) -> Result<BatchInsertResult> {
+        let mut result = BatchInsertResult::default();
+        if connections.is_empty() {
+            return Ok(result);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut existing_names: HashSet<String> = {
+            let mut stmt = tx.prepare_cached("SELECT name FROM connections")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+
+        {
+            let mut upsert = tx.prepare_cached(UPSERT_CONNECTION_SQL)?;
+            let mut del_tags =
+                tx.prepare_cached("DELETE FROM connection_tags WHERE connection_id = ?")?;
+            let mut ins_tag = tx.prepare_cached(
+                "INSERT OR IGNORE INTO connection_tags (connection_id, tag) VALUES (?, ?)",
+            )?;
+
+            for connection in connections {
+                if existing_names.contains(&connection.name) {
+                    result.skipped += 1;
+                    continue;
+                }
+                if let Err(e) = connection.validate() {
+                    result.errors.push((connection.name.clone(), e.to_string()));
+                    continue;
+                }
+
+                let conn_id = connection.id.to_string();
+                let tags_json = serde_json::to_string(&connection.tags)?;
+                let pending_json = connection
+                    .pending_change
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
+
+                upsert.execute(params![
+                    conn_id,
+                    connection.name,
+                    connection.host,
+                    connection.user,
+                    connection.port,
+                    connection.bastion,
+                    connection.bastion_user,
+                    connection.use_kerberos,
+                    connection.key_path,
+                    connection.created_at.to_rfc3339(),
+                    connection.last_used.map(|d| d.to_rfc3339()),
+                    tags_json,
+                    connection.source_id.map(|id| id.to_string()),
+                    connection.external_id,
+                    connection.stale_since.map(|d| d.to_rfc3339()),
+                    connection.forward_agent,
+                    pending_json,
+                ])?;
+                del_tags.execute(params![conn_id])?;
+                for tag in &connection.tags {
+                    if let Some(normalized) = Connection::normalize_tag(tag) {
+                        ins_tag.execute(params![conn_id, normalized])?;
+                    }
+                }
+
+                existing_names.insert(connection.name.clone());
+                result.inserted += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// Return names of connections that do not belong to `source_id`.
+    pub fn connection_names_not_in_source(&self, source_id: uuid::Uuid) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT name FROM connections WHERE source_id IS NULL OR source_id != ?1",
+        )?;
+        let rows = stmt.query_map(params![source_id.to_string()], |row| {
+            row.get::<_, String>(0)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Hydrate full `Connection` rows (without tags/aliases) for the given IDs,
+    /// preserving the input ID order.
+    pub(crate) fn connections_by_ids(&self, ids: &[String]) -> Result<Vec<Connection>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_id: HashMap<String, Connection> = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path,
+                        created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+                 FROM connections
+                 WHERE id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let sql_params: Vec<&dyn rusqlite::ToSql> =
+                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+            let mut rows = stmt.query(rusqlite::params_from_iter(sql_params.iter()))?;
+            while let Some(row) = rows.next()? {
+                let conn = self.row_to_connection(row)?;
+                by_id.insert(conn.id.to_string(), conn);
+            }
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(conn) = by_id.remove(id) {
+                out.push(conn);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn connection(&self, name_or_id: &str) -> Result<Option<Connection>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
              FROM connections
              WHERE id = ? OR name = ?",
@@ -241,16 +376,18 @@ impl Database {
         }
 
         // Re-sync the tag set inside the same transaction.
-        tx.execute(
-            "DELETE FROM connection_tags WHERE connection_id = ?",
-            params![connection.id.to_string()],
-        )?;
-        for tag in &connection.tags {
-            if let Some(normalized) = Connection::normalize_tag(tag) {
-                tx.execute(
-                    "INSERT OR IGNORE INTO connection_tags (connection_id, tag) VALUES (?, ?)",
-                    params![connection.id.to_string(), normalized],
-                )?;
+        {
+            let conn_id = connection.id.to_string();
+            let mut del =
+                tx.prepare_cached("DELETE FROM connection_tags WHERE connection_id = ?")?;
+            del.execute(params![conn_id])?;
+            let mut ins = tx.prepare_cached(
+                "INSERT OR IGNORE INTO connection_tags (connection_id, tag) VALUES (?, ?)",
+            )?;
+            for tag in &connection.tags {
+                if let Some(normalized) = Connection::normalize_tag(tag) {
+                    ins.execute(params![conn_id, normalized])?;
+                }
             }
         }
         tx.commit()?;
@@ -267,13 +404,13 @@ impl Database {
     /// semantics for the connect path, where updating recency is a nice
     /// to have but not a hard requirement.
     pub fn touch_connection(&self, connection: &Connection) -> Result<()> {
-        self.conn.execute(
-            "UPDATE connections SET last_used = ? WHERE id = ?",
-            params![
-                connection.last_used.map(|d| d.to_rfc3339()),
-                connection.id.to_string()
-            ],
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("UPDATE connections SET last_used = ? WHERE id = ?")?;
+        stmt.execute(params![
+            connection.last_used.map(|d| d.to_rfc3339()),
+            connection.id.to_string()
+        ])?;
         Ok(())
     }
 
@@ -402,7 +539,7 @@ impl Database {
             .ok();
 
         // Single query for the ten most-recently-used.
-        let mut recent_stmt = self.conn.prepare(
+        let mut recent_stmt = self.conn.prepare_cached(
             "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
              FROM connections
              WHERE last_used IS NOT NULL

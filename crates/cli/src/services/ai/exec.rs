@@ -5,7 +5,9 @@
 //! prompting on a TTY an MCP server does not have.
 
 use super::cert;
+use super::cert_cache;
 use super::jail;
+use super::jail_caps;
 use super::types::{ExecLimits, ExecMode, ExecResult, Executor};
 use crate::config::AppConfig;
 use crate::models::Connection;
@@ -108,47 +110,74 @@ impl AiExecutor {
         }
     }
 
-    /// Log in as `bssh-agent` with a certificate whose force-command is `command`.
-    /// `what` names the mode in the error, for when there is no CA to issue from.
-    fn agent_connection(
-        &self,
+    fn apply_agent_cert(
         conn: &Connection,
-        command: &str,
+        issued: cert::IssuedCert,
         opts: &mut ExecOptions,
-        what: &str,
-    ) -> anyhow::Result<Connection> {
+    ) -> Connection {
+        opts.cert_auth = Some(CertAuth {
+            private_key_openssh: issued.private_key_openssh,
+            certificate_openssh: issued.certificate_openssh,
+        });
+        let mut agent_conn = conn.clone();
+        agent_conn.user = cert::AGENT_PRINCIPAL.to_string();
+        if conn.bastion.is_some() {
+            agent_conn.bastion_user = Some(
+                conn.bastion_user
+                    .clone()
+                    .unwrap_or_else(|| conn.user.clone()),
+            );
+        } else {
+            agent_conn.key_path = None;
+        }
+        agent_conn
+    }
+
+    fn require_ca(&self, what: &str) -> anyhow::Result<()> {
         if !cert::ca_available(&self.config) {
             anyhow::bail!(
                 "{what} is not supported yet: no local CA \
                  (initialise one with `bssh ai ca init`)"
             );
         }
-        let issued = cert::issue(&self.config, command, CERT_TTL, None)
-            .map_err(|e| anyhow::anyhow!("{what} is not supported yet: {e}"))?;
-        opts.cert_auth = Some(CertAuth {
-            private_key_openssh: issued.private_key_openssh,
-            certificate_openssh: issued.certificate_openssh,
-        });
-        // Only the certificate may authenticate, as the agent principal.
-        let mut agent_conn = conn.clone();
-        agent_conn.user = cert::AGENT_PRINCIPAL.to_string();
-        if conn.bastion.is_some() {
-            // The bastion hop still logs in as the user: the certificate authorises the
-            // login *on the target*, not on a bastion that has no bssh-agent account.
-            agent_conn.bastion_user = Some(
-                conn.bastion_user
-                    .clone()
-                    .unwrap_or_else(|| conn.user.clone()),
-            );
-            // `key_path` stays for the ProxyCommand hop only. `build_exec_argv_with`
-            // ignores it once `cert_auth` is set, so the target offers no key.
-        } else {
-            agent_conn.key_path = None;
-        }
-        Ok(agent_conn)
+        Ok(())
     }
 
-    /// Turn a call into the connection, command and options the transport needs.
+    async fn agent_connection_async(
+        &self,
+        conn: &Connection,
+        command: &str,
+        opts: &mut ExecOptions,
+        what: &str,
+    ) -> anyhow::Result<Connection> {
+        self.require_ca(what)?;
+        let issued = cert_cache::issue_async(&self.config, command, CERT_TTL, None)
+            .await
+            .map_err(|e| anyhow::anyhow!("{what} is not supported yet: {e}"))?;
+        Ok(Self::apply_agent_cert(conn, issued, opts))
+    }
+
+    fn base_exec_options(limits: &ExecLimits) -> ExecOptions {
+        ExecOptions {
+            timeout: Some(limits.timeout),
+            max_output_bytes: Some(limits.max_output_bytes),
+            connect_timeout: Some(CONNECT_TIMEOUT.min(limits.timeout.max(Duration::from_secs(1)))),
+            non_interactive: true,
+            cert_auth: None,
+            control_dir: None,
+        }
+    }
+
+    fn attach_control_dir(&self, opts: &mut ExecOptions) {
+        #[cfg(unix)]
+        if opts.cert_auth.is_none() {
+            opts.control_dir = self.control_dir();
+        }
+        #[cfg(not(unix))]
+        let _ = opts;
+    }
+
+    #[cfg(test)]
     fn prepare(
         &self,
         conn: &Connection,
@@ -156,41 +185,68 @@ impl AiExecutor {
         mode: &ExecMode,
         limits: &ExecLimits,
     ) -> anyhow::Result<(Connection, String, ExecOptions)> {
-        let mut opts = ExecOptions {
-            timeout: Some(limits.timeout),
-            max_output_bytes: Some(limits.max_output_bytes),
-            connect_timeout: Some(CONNECT_TIMEOUT.min(limits.timeout.max(Duration::from_secs(1)))),
-            non_interactive: true,
-            cert_auth: None,
-            control_dir: None,
-        };
-        let prepared: anyhow::Result<(Connection, String, ExecOptions)> = match mode {
-            ExecMode::Plain => Ok((conn.clone(), command.to_string(), opts)),
+        let mut opts = Self::base_exec_options(limits);
+        let (conn, command, mut opts) = match mode {
+            ExecMode::Plain => (conn.clone(), command.to_string(), opts),
             ExecMode::Jailed(kind) => {
-                let wrapped = jail::wrap_with(*kind, &self.jail_spec(), command)?;
-                Ok((conn.clone(), wrapped, opts))
+                let wrapped = jail_caps::wrap_with_cached(conn, *kind, &self.jail_spec(), command)?;
+                (conn.clone(), wrapped, opts)
             }
             ExecMode::JailedAsAgent(kind) => {
-                // The certificate's force-command is the jailed command, so the agent
-                // principal runs nothing but the jail the policy asked for.
-                let wrapped = jail::wrap_with(*kind, &self.jail_spec(), command)?;
-                let agent = self.agent_connection(conn, &wrapped, &mut opts, "jailed exec")?;
-                Ok((agent, wrapped, opts))
+                let wrapped = jail_caps::wrap_with_cached(conn, *kind, &self.jail_spec(), command)?;
+                self.require_ca("jailed exec")?;
+                let issued = cert::issue(&self.config, &wrapped, CERT_TTL, None)
+                    .map_err(|e| anyhow::anyhow!("jailed exec is not supported yet: {e}"))?;
+                (
+                    Self::apply_agent_cert(conn, issued, &mut opts),
+                    wrapped,
+                    opts,
+                )
             }
             ExecMode::Certified => {
-                let agent = self.agent_connection(conn, command, &mut opts, "certified exec")?;
-                Ok((agent, command.to_string(), opts))
+                self.require_ca("certified exec")?;
+                let issued = cert::issue(&self.config, command, CERT_TTL, None)
+                    .map_err(|e| anyhow::anyhow!("certified exec is not supported yet: {e}"))?;
+                (
+                    Self::apply_agent_cert(conn, issued, &mut opts),
+                    command.to_string(),
+                    opts,
+                )
             }
         };
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let (conn, command, mut opts) = prepared?;
-        #[cfg(unix)]
-        if opts.cert_auth.is_none() {
-            // One ssh connection per run. A certificate is a different identity per
-            // command, so certified calls do not share a connection. Windows `ssh` has
-            // no connection multiplexing, so it never gets these options.
-            opts.control_dir = self.control_dir();
-        }
+        self.attach_control_dir(&mut opts);
+        Ok((conn, command, opts))
+    }
+
+    async fn prepare_async(
+        &self,
+        conn: &Connection,
+        command: &str,
+        mode: &ExecMode,
+        limits: &ExecLimits,
+    ) -> anyhow::Result<(Connection, String, ExecOptions)> {
+        let mut opts = Self::base_exec_options(limits);
+        let (conn, command, mut opts) = match mode {
+            ExecMode::Plain => (conn.clone(), command.to_string(), opts),
+            ExecMode::Jailed(kind) => {
+                let wrapped = jail_caps::wrap_with_cached(conn, *kind, &self.jail_spec(), command)?;
+                (conn.clone(), wrapped, opts)
+            }
+            ExecMode::JailedAsAgent(kind) => {
+                let wrapped = jail_caps::wrap_with_cached(conn, *kind, &self.jail_spec(), command)?;
+                let agent = self
+                    .agent_connection_async(conn, &wrapped, &mut opts, "jailed exec")
+                    .await?;
+                (agent, wrapped, opts)
+            }
+            ExecMode::Certified => {
+                let agent = self
+                    .agent_connection_async(conn, command, &mut opts, "certified exec")
+                    .await?;
+                (agent, command.to_string(), opts)
+            }
+        };
+        self.attach_control_dir(&mut opts);
         Ok((conn, command, opts))
     }
 }
@@ -245,7 +301,7 @@ impl Executor for AiExecutor {
         // An agent runs without a human in the loop: a team sync that moved
         // this host must be confirmed first, never followed silently.
         crate::services::pending::ensure_cleared(conn)?;
-        let (conn, command, opts) = self.prepare(conn, command, &mode, &limits)?;
+        let (conn, command, opts) = self.prepare_async(conn, command, &mode, &limits).await?;
         let started = Instant::now();
         let out = execute_with_fallback(&conn, &self.config, |transport| {
             let conn = conn.clone();

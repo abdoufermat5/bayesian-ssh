@@ -3,9 +3,9 @@
 use super::output::PtyChunk;
 use super::replay::{switch_sink_off, switch_sink_on};
 use super::spawn::validate_session_id;
-use crate::commands::CommandError;
 use crate::commands::{
-    DockedSessionInfo, PopoutMainOverlap, PopoutSessionInfo, PtyState, ReattachSessionInfo,
+    CommandError, DockedSessionInfo, PopoutMainOverlap, PopoutSessionInfo, PtyState,
+    ReattachSessionInfo, run_blocking,
 };
 use std::sync::atomic::Ordering;
 use tauri::ipc::Channel;
@@ -50,62 +50,65 @@ pub(super) fn rect_center_over(a: &WindowRect, container: &WindowRect) -> bool {
 }
 
 // Window creation from a synchronous command can deadlock (Tauri docs); run it
-// off the main thread.
-#[tauri::command(async)]
-pub fn open_terminal_window(
+// on Tokio's blocking pool so neither the main thread nor async workers stall.
+#[tauri::command]
+pub async fn open_terminal_window(
     app: AppHandle,
-    state: State<'_, PtyState>,
     session_id: String,
     title: String,
     snapshot: Option<String>,
 ) -> Result<(), CommandError> {
-    validate_session_id(&session_id)?;
-    let label = format!("terminal-{session_id}");
+    run_blocking(move || {
+        let state = app.state::<PtyState>();
+        validate_session_id(&session_id)?;
+        let label = format!("terminal-{session_id}");
 
-    if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.set_focus();
-        return Ok(());
-    }
-
-    let previous_sink = {
-        let session = state
-            .get_session(&session_id)
-            .ok_or_else(|| format!("PTY session '{session_id}' not found"))?;
-        // The new window creates its own channel when it claims the session;
-        // until then nobody listens, so stop delivering to this window.
-        session.popout_window.set(Some(label.clone()));
-        session.detached.store(false, Ordering::SeqCst);
-        switch_sink_off(&session, snapshot)
-    };
-
-    let window_title = format!("{title} — Bayesian SSH");
-    let built = WebviewWindowBuilder::new(
-        &app,
-        label.clone(),
-        WebviewUrl::App(format!("/terminal/{session_id}").into()),
-    )
-    .title(window_title)
-    .inner_size(960.0, 640.0)
-    .min_inner_size(480.0, 320.0)
-    .decorations(false)
-    .background_color(tauri::window::Color::from((12, 13, 18, 255)))
-    .build();
-
-    if let Err(e) = built {
-        // No window will ever claim or dock this session: release the popout
-        // binding and hand output back to the window that still displays it.
-        if let Some(session) = state.get_session(&session_id)
-            && session.popout_window.get().as_deref() == Some(label.as_str())
-        {
-            session.popout_window.set(None);
-            if let Some(channel) = previous_sink {
-                session.sink.set(channel);
-            }
+        if let Some(existing) = app.get_webview_window(&label) {
+            let _ = existing.set_focus();
+            return Ok(());
         }
-        return Err(e.to_string().into());
-    }
 
-    Ok(())
+        let previous_sink = {
+            let session = state
+                .get_session(&session_id)
+                .ok_or_else(|| format!("PTY session '{session_id}' not found"))?;
+            // The new window creates its own channel when it claims the session;
+            // until then nobody listens, so stop delivering to this window.
+            session.popout_window.set(Some(label.clone()));
+            session.detached.store(false, Ordering::SeqCst);
+            switch_sink_off(&session, snapshot)
+        };
+
+        let window_title = format!("{title} — Bayesian SSH");
+        let built = WebviewWindowBuilder::new(
+            &app,
+            label.clone(),
+            WebviewUrl::App(format!("/terminal/{session_id}").into()),
+        )
+        .title(window_title)
+        .inner_size(960.0, 640.0)
+        .min_inner_size(480.0, 320.0)
+        .decorations(false)
+        .background_color(tauri::window::Color::from((12, 13, 18, 255)))
+        .build();
+
+        if let Err(e) = built {
+            // No window will ever claim or dock this session: release the popout
+            // binding and hand output back to the window that still displays it.
+            if let Some(session) = state.get_session(&session_id)
+                && session.popout_window.get().as_deref() == Some(label.as_str())
+            {
+                session.popout_window.set(None);
+                if let Some(channel) = previous_sink {
+                    session.sink.set(channel);
+                }
+            }
+            return Err(e.to_string().into());
+        }
+
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
