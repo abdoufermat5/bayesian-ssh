@@ -10,8 +10,7 @@ How the desktop GUI looks and how new screens must be built. The implementation 
 | `components.css` | Every shared primitive (buttons, inputs, tables, lamps, modals, settings rows, …) |
 | `app.css` | Entry point: Tailwind, bundled fonts, the files above |
 
-Fonts are bundled (`@fontsource-variable/archivo`, `@fontsource-variable/ibm-plex-sans`,
-`@fontsource-variable/jetbrains-mono`): the app's CSP blocks remote fonts, and the UI must look
+Fonts are bundled (`@fontsource-variable/ibm-plex-sans`, `@fontsource-variable/jetbrains-mono`): the app's CSP blocks remote fonts, and the UI must look
 the same offline.
 
 ---
@@ -220,8 +219,8 @@ committing.
   their hit box with a transparent `::before`.
 
 **Type.** UI text, view titles, modal titles and section eyebrows all use **IBM Plex Sans**
-(`--font-sans`) at normal width (`font-stretch: normal`). **Archivo** (`--font-display`) is
-reserved for the brand wordmark. **JetBrains Mono** (`--font-mono`) is for every machine value —
+(`--font-sans`) at normal width (`font-stretch: normal`). The brand wordmark
+(`--font-display`) uses IBM Plex Sans too, so no extra font is bundled for it. **JetBrains Mono** (`--font-mono`) is for every machine value —
 addresses, paths, counts, keys — and the terminals reference it by name. View titles (18 px/24 px)
 and modal titles (15 px/20 px) are sentence case with `-0.02em` tracking and weight 600. Eyebrows,
 sidebar section labels, table header cells and `.settings-group-title` use normal-width uppercase
