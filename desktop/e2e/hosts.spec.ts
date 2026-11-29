@@ -191,6 +191,7 @@ test.describe("hosts row actions", () => {
     const menu = page.getByRole("menu", { name: "Actions for prod-api-01" });
     await expect(menu.getByRole("menuitem")).toHaveText([
       /Copy ssh command/,
+      /Tunnels…/,
       /Edit/,
       /Duplicate/,
       /Why this rank\?/,

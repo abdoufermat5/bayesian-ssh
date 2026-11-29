@@ -80,8 +80,13 @@ test.describe("performance smoke", () => {
     await expect(page.getByRole("heading", { level: 1, name: "Files" })).toBeVisible();
 
     const display = await page.evaluate(() => {
-      const panel = document.querySelector("[data-terminals-view]")?.closest(".view");
-      return panel ? getComputedStyle(panel).display : null;
+      let el: HTMLElement | null = document.querySelector("[data-terminals-view]");
+      if (!el) return null;
+      while (el) {
+        if (getComputedStyle(el).display === "none") return "none";
+        el = el.parentElement;
+      }
+      return "visible";
     });
     expect(display).toBe("none");
   });

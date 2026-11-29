@@ -869,7 +869,7 @@ test.describe("AI cleanup", () => {
 
   test("shows the storage, previews and deletes runs older than N days", async ({ app, page }) => {
     const dialog = await openCleanup(app, page);
-    await expect(dialog.getByTestId("st-log")).toHaveText("47 KB");
+    await expect(dialog.getByTestId("st-log")).toHaveText("47.1 KB");
     await dialog.getByRole("button", { name: "7d" }).click();
     await expect(dialog.getByTestId("plan-summary")).toBeVisible();
     const confirm = dialog.getByRole("button", { name: /^Delete \d+ runs? \(/ });

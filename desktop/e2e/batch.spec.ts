@@ -179,7 +179,7 @@ test.describe("batch exec modal", () => {
     await page.getByRole("button", { name: `Preview on ${HOST_COUNT} hosts` }).click();
     await app.waitForIpc("run_batch_command", 1);
 
-    await dialog(page).getByRole("button", { name: /^History/ }).click();
+    await dialog(page).getByRole("tab", { name: /^History/ }).click();
     const row = dialog(page).locator("tbody tr").filter({ hasText: "uptime" });
     await expect(row).toHaveCount(1);
     await expect(row).toContainText("Dry run");
