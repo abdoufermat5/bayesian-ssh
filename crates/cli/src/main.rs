@@ -2,7 +2,7 @@ use clap::Parser;
 use tracing::{debug, info};
 use tracing_subscriber::filter::LevelFilter;
 
-use bayesian_ssh::cli::{Cli, Commands};
+use bayesian_ssh::cli::Cli;
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::errors;
 
@@ -19,13 +19,47 @@ fn parse_log_level(level: &str) -> LevelFilter {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn init_tracing(log_level: LevelFilter) {
+    let format = tracing_subscriber::fmt::format()
+        .with_target(false)
+        .compact();
+
+    // Logs go to stderr so stdout stays clean for data output
+    // (`export` to stdout, `exec`, `completions`, piping in scripts).
+    tracing_subscriber::fmt()
+        .event_format(format)
+        .with_max_level(log_level)
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+fn main() -> anyhow::Result<()> {
     // Parse command line arguments first
     let cli = Cli::parse();
+    let is_quiet = cli.is_quiet();
 
-    // Check if this is a completions command (don't log for completions)
-    let is_completions = matches!(&cli.command, Some(Commands::Completions { .. }));
+    // Fast path for commands that do not need AppConfig or a Tokio runtime
+    // (`completions`, `env`, `_complete envs`).
+    if !cli.needs_config() {
+        if !is_quiet
+            && let Ok(level) = std::env::var("RUST_LOG")
+            && !level.trim().is_empty()
+        {
+            init_tracing(parse_log_level(level.trim()));
+        }
+
+        if let Err(e) = cli.execute_without_config() {
+            if e.downcast_ref::<errors::SilentExit>().is_some() {
+                std::process::exit(1);
+            }
+            errors::report_cli_error(&e);
+            if !is_quiet {
+                debug!("Error executing command: {e:?}");
+            }
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     // Load configuration first (before initializing logging)
     let config = match AppConfig::load(cli.env.clone()) {
@@ -38,45 +72,33 @@ async fn main() -> anyhow::Result<()> {
 
     let env_prefix = format!("[{}] ", config.environment);
 
-    if !is_completions {
-        // Initialize logging with the configured log level and environment prefix
+    if !is_quiet {
+        // Initialize logging with the configured log level and environment prefix.
         // `RUST_LOG=info` (or debug, ...) overrides the configured level.
         let log_level = match std::env::var("RUST_LOG") {
             Ok(level) if !level.trim().is_empty() => parse_log_level(level.trim()),
             _ => parse_log_level(&config.log_level),
         };
-
-        // Use a custom format block to prepend the [environment] tag to logs
-        let format = tracing_subscriber::fmt::format()
-            .with_target(false)
-            .compact();
-
-        // Logs go to stderr so stdout stays clean for data output
-        // (`export` to stdout, `exec`, `completions`, piping in scripts).
-        tracing_subscriber::fmt()
-            .event_format(format)
-            .with_max_level(log_level)
-            .with_writer(std::io::stderr)
-            .init();
+        init_tracing(log_level);
 
         if log_level >= LevelFilter::INFO {
             info!("{}Starting Bayesian SSH...", env_prefix);
         }
     }
 
-    // Execute CLI command
-    if let Err(e) = cli.execute(config).await {
+    // Execute CLI command (builds a Tokio runtime lazily only for async commands)
+    if let Err(e) = cli.execute_sync(config) {
         if e.downcast_ref::<errors::SilentExit>().is_some() {
             std::process::exit(1);
         }
         errors::report_cli_error(&e);
-        if !is_completions {
+        if !is_quiet {
             debug!("Error executing command: {e:?}");
         }
         std::process::exit(1);
     }
 
-    if !is_completions {
+    if !is_quiet {
         info!("{}Bayesian SSH completed successfully", env_prefix);
     }
     Ok(())

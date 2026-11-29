@@ -13,6 +13,8 @@ pub struct Database {
 mod alias;
 mod connection;
 mod migrations;
+#[cfg(test)]
+mod perf_tests;
 mod search;
 mod session;
 mod snippet;
@@ -23,6 +25,7 @@ mod tests;
 mod tunnel;
 mod workspace;
 
+pub use connection::BatchInsertResult;
 use migrations::SCHEMA_VERSION;
 pub(crate) use search::weekday_name;
 pub use search::{Prediction, RankContext, ScoreBreakdown, SearchField};
@@ -62,8 +65,7 @@ impl Database {
 
         // Ensure database directory exists
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-            crate::config::enforce_secure_dir(parent);
+            crate::config::ensure_secure_dir(parent)?;
         }
 
         let db = Self::open(config)?;
@@ -146,7 +148,7 @@ impl Database {
     pub fn tag_counts(&self) -> Result<HashMap<String, usize>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT tag, COUNT(*) FROM connection_tags GROUP BY tag")?;
+            .prepare_cached("SELECT tag, COUNT(*) FROM connection_tags GROUP BY tag")?;
         let rows = stmt.query_map([], |r| {
             let tag: String = r.get(0)?;
             let count: i64 = r.get(1)?;

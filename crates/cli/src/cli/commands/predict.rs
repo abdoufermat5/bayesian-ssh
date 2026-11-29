@@ -1,7 +1,7 @@
 use crate::cli::Cli;
 use crate::cli::utils::fuzzy_select_connection;
 use crate::config::AppConfig;
-use crate::database::{Database, RankContext};
+use crate::database::RankContext;
 use crate::services::{ConnectOverrides, SshService};
 use crate::ui::{Glyph, Style, Table, Tone, heading};
 use anyhow::Result;
@@ -10,9 +10,11 @@ use std::io::{self, IsTerminal, Write};
 
 pub async fn execute(config: AppConfig) -> Result<()> {
     let style = Style::terminal();
-    let db = Database::new(&config)?;
+    // One connection for the ranking and the interactive pick.
+    let ssh_service = SshService::new(config.clone())?;
+    let db = ssh_service.database();
     let ctx = if config.prediction.enabled {
-        RankContext::current(&db, &config)
+        RankContext::current(db, &config)
     } else {
         RankContext::default()
     };
@@ -48,7 +50,6 @@ pub async fn execute(config: AppConfig) -> Result<()> {
         return Ok(());
     }
 
-    let ssh_service = SshService::new(config.clone())?;
     let dot = style.glyph(Glyph::Dot);
     let prompt = style.paint(
         Tone::Dim,

@@ -58,7 +58,8 @@ pub async fn execute(args: ConnectArgs, config: AppConfig) -> Result<()> {
         };
 
     if let Some(stale_since) = connection.stale_since {
-        let source_name = crate::database::Database::new(&config)?
+        let source_name = ssh_service
+            .database()
             .list_sources()?
             .into_iter()
             .find(|summary| Some(summary.source.id) == connection.source_id)
@@ -74,8 +75,10 @@ pub async fn execute(args: ConnectArgs, config: AppConfig) -> Result<()> {
     // Team connections go into the team's audit log at the next `bssh teams
     // sync`. Best-effort: auditing must never stand between you and a host.
     if connection.source_id.is_some() {
-        let recorded = crate::database::Database::new(&config)
-            .and_then(|db| crate::services::teams::session::record_session_start(&db, &connection));
+        let recorded = crate::services::teams::session::record_session_start(
+            ssh_service.database(),
+            &connection,
+        );
         if let Err(e) = recorded {
             tracing::warn!("couldn't queue the team audit event: {e:#}");
         }

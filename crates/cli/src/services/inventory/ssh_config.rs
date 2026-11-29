@@ -1,6 +1,7 @@
 use super::{InventoryProvider, config_str, expand_tilde};
 use crate::models::{DiscoveredHost, Source};
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::warn;
 
@@ -17,10 +18,11 @@ impl InventoryProvider for SshConfigProvider {
             .with_context(|| format!("failed to read SSH config {}", path.display()))?;
 
         let parsed = parse_ssh_config(&content);
+        let index = index_hosts(&parsed);
         Ok(parsed
             .iter()
             .map(|host| {
-                let jump = resolve_bastion(&parsed, host);
+                let jump = resolve_bastion_with_index(&index, host);
                 for message in &jump.warnings {
                     warn!("ssh config host '{}': {}", host.alias, message);
                 }
@@ -148,12 +150,37 @@ fn proxy_command_target(command: &str) -> Option<&str> {
     target.filter(|_| forward)
 }
 
+/// Index parsed SSH config hosts by alias (first match wins, matching OpenSSH).
+pub(crate) fn index_hosts(all: &[ParsedHost]) -> HashMap<&str, &ParsedHost> {
+    let mut index = HashMap::with_capacity(all.len());
+    for host in all {
+        index.entry(host.alias.as_str()).or_insert(host);
+    }
+    index
+}
+
 /// Work out the bastion for `host` from its `ProxyJump` (or, failing that, a
 /// `ssh -W %h:%p` `ProxyCommand`). A jump host that is itself an alias in
 /// `all` is resolved to its HostName/User/Port; explicit `user@`/`:port` in
 /// the jump spec win over the alias. Only one hop is supported: for a chain
 /// the first hop is kept and a warning names the rest.
 pub(crate) fn resolve_bastion(all: &[ParsedHost], host: &ParsedHost) -> ResolvedBastion {
+    resolve_bastion_lookup(|alias| all.iter().find(|h| h.alias == alias), host)
+}
+
+/// Same as [`resolve_bastion`], but looks up jump aliases in `O(1)` using a
+/// prebuilt [`index_hosts`] map instead of scanning `all` linearly per host.
+pub(crate) fn resolve_bastion_with_index(
+    index: &HashMap<&str, &ParsedHost>,
+    host: &ParsedHost,
+) -> ResolvedBastion {
+    resolve_bastion_lookup(|alias| index.get(alias).copied(), host)
+}
+
+fn resolve_bastion_lookup<'a>(
+    lookup: impl FnOnce(&str) -> Option<&'a ParsedHost>,
+    host: &ParsedHost,
+) -> ResolvedBastion {
     let mut warnings = Vec::new();
     let unset = |warnings| ResolvedBastion {
         route: BastionRoute::Unset,
@@ -202,7 +229,7 @@ pub(crate) fn resolve_bastion(all: &[ParsedHost], host: &ParsedHost) -> Resolved
         return unset(warnings);
     };
 
-    let alias = all.iter().find(|h| h.alias == hop.host);
+    let alias = lookup(&hop.host);
     let real_host = alias
         .and_then(|a| a.hostname.clone())
         .unwrap_or_else(|| hop.host.clone());

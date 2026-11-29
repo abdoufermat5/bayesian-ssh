@@ -1,11 +1,105 @@
 //! Maps a parsed [`Cli`] onto the command that runs it.
 
 use super::commands;
-use super::parser::{AliasSubcommand, Cli, Commands, KeyCommands};
+use super::parser::{AliasSubcommand, Cli, Commands, KeyCommands, SnippetCommands, TunnelCommands};
 use crate::config::AppConfig;
 use anyhow::Result;
+use std::io::IsTerminal;
+
+/// Drive a purely synchronous `async fn` future to completion without
+/// initializing a Tokio runtime.
+fn poll_sync<F: std::future::Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(out) => out,
+        std::task::Poll::Pending => {
+            unreachable!("synchronous CLI command yielded Poll::Pending without a Tokio runtime")
+        }
+    }
+}
 
 impl Cli {
+    /// Whether this command suppresses startup/completion logging (e.g. shell
+    /// completion hooks where stderr noise or init latency is unwanted).
+    pub fn is_quiet(&self) -> bool {
+        matches!(
+            &self.command,
+            Some(Commands::Completions { .. } | Commands::Complete { .. })
+        )
+    }
+
+    /// Whether this command needs [`AppConfig::load`] before running.
+    pub fn needs_config(&self) -> bool {
+        match &self.command {
+            Some(Commands::Completions { .. } | Commands::Env { .. }) => false,
+            Some(Commands::Complete { kind, .. }) if kind == "envs" => false,
+            _ => true,
+        }
+    }
+
+    /// Whether this command uses Tokio async I/O, timers, signals, or tasks.
+    /// Commands that return `false` run synchronously without building a Tokio
+    /// runtime.
+    pub fn requires_tokio(&self) -> bool {
+        match &self.command {
+            // Interactive `bssh` (predict) may connect via TokioCommand; when
+            // stdin is not a terminal it prints suggestions and exits synchronously.
+            None => std::io::stdin().is_terminal(),
+            Some(
+                Commands::Connect { .. }
+                | Commands::Ping { .. }
+                | Commands::Teams { .. }
+                | Commands::Org { .. }
+                | Commands::Ai { .. }
+                | Commands::Replay { .. }
+                | Commands::Exec { .. }
+                | Commands::Upload { .. }
+                | Commands::Download { .. }
+                | Commands::Forward { .. }
+                | Commands::Proxy { .. },
+            ) => true,
+            Some(Commands::Tunnel { command }) => matches!(command, TunnelCommands::Up { .. }),
+            Some(Commands::Snippet { command }) => matches!(command, SnippetCommands::Run { .. }),
+            _ => false,
+        }
+    }
+
+    /// Execute commands that require neither [`AppConfig::load`] nor a Tokio runtime.
+    pub fn execute_without_config(self) -> Result<()> {
+        match self.command {
+            Some(Commands::Completions { shell }) => {
+                poll_sync(commands::completions::execute(shell, AppConfig::default()))
+            }
+            Some(Commands::Env { command }) => poll_sync(commands::env::execute(command)),
+            Some(Commands::Complete {
+                kind,
+                prefix,
+                describe,
+            }) if kind == "envs" => poll_sync(commands::completions::complete(
+                kind,
+                prefix,
+                describe,
+                AppConfig::default(),
+            )),
+            _ => {
+                unreachable!("execute_without_config called for a command that requires AppConfig")
+            }
+        }
+    }
+
+    /// Execute a command synchronously when possible, lazily constructing a
+    /// Tokio runtime only for commands that actually need async execution.
+    pub fn execute_sync(self, config: AppConfig) -> Result<()> {
+        if !self.requires_tokio() {
+            return poll_sync(self.execute(config));
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(self.execute(config))
+    }
+
     pub async fn execute(self, config: AppConfig) -> Result<()> {
         let Some(command) = self.command else {
             return commands::predict::execute(config).await;
@@ -304,5 +398,70 @@ impl Cli {
             Commands::Snippet { command } => commands::snippet::execute(command, config).await,
             Commands::Why { target } => commands::why::execute(target, config).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn sync_commands_do_not_require_tokio() {
+        for args in [
+            vec!["bssh", "list"],
+            vec!["bssh", "stats"],
+            vec!["bssh", "groups"],
+            vec!["bssh", "why", "web"],
+            vec!["bssh", "alias", "list"],
+            vec!["bssh", "env", "list"],
+            vec!["bssh", "completions", "bash"],
+            vec!["bssh", "_complete", "hosts", "web"],
+            vec!["bssh", "tunnel", "list"],
+            vec!["bssh", "snippet", "list"],
+            vec!["bssh", "history"],
+            vec!["bssh", "audit"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(
+                !cli.requires_tokio(),
+                "expected {args:?} to run without Tokio"
+            );
+        }
+    }
+
+    #[test]
+    fn async_commands_require_tokio() {
+        for args in [
+            vec!["bssh", "connect", "web"],
+            vec!["bssh", "ping", "web"],
+            vec!["bssh", "exec", "web", "--", "uptime"],
+            vec!["bssh", "tunnel", "up", "db"],
+            vec!["bssh", "snippet", "run", "disk", "web"],
+            vec!["bssh", "replay", "abcdef12"],
+            vec!["bssh", "proxy", "web", "-D", "1080"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(cli.requires_tokio(), "expected {args:?} to require Tokio");
+        }
+    }
+
+    #[test]
+    fn quiet_and_configless_commands_match_expectations() {
+        let comp = Cli::try_parse_from(["bssh", "completions", "zsh"]).unwrap();
+        assert!(comp.is_quiet());
+        assert!(!comp.needs_config());
+
+        let dyn_hosts = Cli::try_parse_from(["bssh", "_complete", "hosts", "w"]).unwrap();
+        assert!(dyn_hosts.is_quiet());
+        assert!(dyn_hosts.needs_config());
+
+        let dyn_envs = Cli::try_parse_from(["bssh", "_complete", "envs", "d"]).unwrap();
+        assert!(dyn_envs.is_quiet());
+        assert!(!dyn_envs.needs_config());
+
+        let env_cmd = Cli::try_parse_from(["bssh", "env", "list"]).unwrap();
+        assert!(!env_cmd.is_quiet());
+        assert!(!env_cmd.needs_config());
     }
 }

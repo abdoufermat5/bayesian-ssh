@@ -1,7 +1,6 @@
 use crate::config::AppConfig;
 use crate::services::SshService;
 use anyhow::Result;
-use std::collections::HashMap;
 
 pub async fn execute(group_name: Option<String>, config: AppConfig) -> Result<()> {
     let ssh_service = SshService::new(config)?;
@@ -19,15 +18,9 @@ pub async fn execute(group_name: Option<String>, config: AppConfig) -> Result<()
             }
         }
     } else {
-        // List all groups and their connection counts
-        let connections = ssh_service.list_connections(None, false).await?;
-        let mut group_counts: HashMap<String, usize> = HashMap::new();
-
-        for conn in connections {
-            for tag in conn.tags {
-                *group_counts.entry(tag).or_insert(0) += 1;
-            }
-        }
+        // Every group with its connection count, in one `GROUP BY` instead of
+        // loading every connection with its tags and aliases.
+        let group_counts = ssh_service.database().tag_counts()?;
 
         if group_counts.is_empty() {
             println!("No groups (tags) found.");

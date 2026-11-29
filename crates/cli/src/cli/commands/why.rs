@@ -1,6 +1,6 @@
 use crate::cli::utils::{format_duration, resolve_connection};
 use crate::config::AppConfig;
-use crate::database::{Database, RankContext};
+use crate::database::RankContext;
 use crate::services::SshService;
 use crate::services::context::abbreviate_home;
 use crate::ui::{Glyph, Style, Table, Tone, heading};
@@ -11,8 +11,8 @@ pub async fn execute(target: String, config: AppConfig) -> Result<()> {
     let ssh_service = SshService::new(config.clone())?;
     let connection = resolve_connection(&ssh_service, &target, "explain", true, &config).await?;
 
-    let db = Database::new(&config)?;
-    let captured = RankContext::current(&db, &config);
+    let db = ssh_service.database();
+    let captured = RankContext::current(db, &config);
     let disabled_ctx = RankContext::default();
     let rank_ctx = if config.prediction.enabled {
         &captured
