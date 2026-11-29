@@ -8,10 +8,7 @@
 [![CI](https://github.com/abdoufermat5/bayesian-ssh/workflows/CI/badge.svg)](https://github.com/abdoufermat5/bayesian-ssh/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-bssh.abdoufermat.dev-blue.svg)](https://bssh.abdoufermat.dev)
 
-An SSH session manager for the terminal and the desktop. Type part of a name and it connects:
-search ranks your connections by how often and how recently you use them, and it handles
-bastions, Kerberos, file transfers and session history. **bssh Teams** shares connections
-with your team, end-to-end encrypted.
+An SSH session manager for people and AI agents, in the terminal and in the desktop Operator Console. Type part of a name and it connects: Bayesian search ranks your hosts by usage and context, while handling bastions, cloud transports, Kerberos, managed tunnels, snippets and session history. **bssh AI** lets MCP agents operate servers under explicit policies and approvals with live terminal handoff, and **bssh Teams** shares connections end-to-end encrypted.
 
 **Documentation: [bssh.abdoufermat.dev](https://bssh.abdoufermat.dev)**
 
@@ -20,38 +17,38 @@ with your team, end-to-end encrypted.
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="assets/icon-search.svg" width="28" height="28" align="left" alt="">
-      &nbsp;<strong>Finds the host you mean</strong><br>
-      &nbsp;Type part of a name, a tag or an abbreviation. Hosts are ranked by how often, how recently and in what context you use them; <code>bssh why</code> explains a ranking.
+      <img src="assets/icon-terminal.svg" width="28" height="28" align="left" alt="">
+      &nbsp;<strong>bssh AI and terminal handoff</strong><br>
+      &nbsp;MCP server for Claude Code, Codex, Cursor, VS Code, omp and Antigravity. Commands are parsed, enforced with policies and Landlock jails, approved out of band, recorded and handed off live to your Console.
     </td>
     <td width="50%" valign="top">
-      <img src="assets/icon-terminal.svg" width="28" height="28" align="left" alt="">
-      &nbsp;<strong>Command line and desktop</strong><br>
-      &nbsp;The same hosts in <code>bssh</code> and in the desktop app: terminal tabs with groups and split screen, file transfer, a command palette.
+      <img src="assets/icon-search.svg" width="28" height="28" align="left" alt="">
+      &nbsp;<strong>Operator Console and workspaces</strong><br>
+      &nbsp;The same hosts in <code>bssh</code> and in the desktop Operator Console: terminal tabs with groups and split panes, saved workspaces, SFTP transfers, tunnels, snippets and a command palette.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <img src="assets/icon-bastion.svg" width="28" height="28" align="left" alt="">
-      &nbsp;<strong>Bastions and Kerberos</strong><br>
-      &nbsp;Jump hosts per connection or by default, <code>ProxyJump</code> picked up from <code>~/.ssh/config</code>, Kerberos tickets handled for you.
+      &nbsp;<strong>Bastions and cloud transports</strong><br>
+      &nbsp;Jump hosts, Kerberos bastions and cloud transports (<code>ssm://</code>, <code>iap://</code>, <code>cloudflared://</code>, <code>az-bastion://</code>), backed by 10 inventory providers from SSH config and Ansible to AWS, GCP, Azure, Terraform and Kubernetes.
     </td>
     <td width="50%" valign="top">
       <img src="assets/icon-fleet.svg" width="28" height="28" align="left" alt="">
-      &nbsp;<strong>Every host at once</strong><br>
-      &nbsp;Run a command or upload files across every host with a tag, in parallel, with one summary.
+      &nbsp;<strong>Managed tunnels and fleet snippets</strong><br>
+      &nbsp;Reusable local (<code>-L</code>), remote (<code>-R</code>) and SOCKS5 (<code>-D</code>) tunnel profiles, plus parameterized snippets and runbooks that preview and run across one host or a tagged fleet in parallel.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <img src="assets/icon-history.svg" width="28" height="28" align="left" alt="">
-      &nbsp;<strong>Session history</strong><br>
-      &nbsp;Who connected where, for how long, and how it ended. Sessions can be recorded and replayed.
+      &nbsp;<strong>Bayesian search, user certs and history</strong><br>
+      &nbsp;Context-aware fuzzy ranking explained by <code>bssh why</code>, OpenSSH user certificate expiry checks, and full session history with asciicast recording and replay.
     </td>
     <td width="50%" valign="top">
       <img src="assets/icon-vault.svg" width="28" height="28" align="left" alt="">
       &nbsp;<strong>bssh Teams</strong><br>
-      &nbsp;Share connections with your team through a vault encrypted on your devices, with a signed audit log.
+      &nbsp;Share connections through a vault encrypted on your devices, with out-of-band fingerprint verification, a signed audit log and unattended team agents.
     </td>
   </tr>
 </table>
@@ -65,23 +62,26 @@ curl -fsSL https://bssh.abdoufermat.dev/install.sh | bash
 Add `-s -- --no-gui` for the CLI only. `.deb`, `.rpm`, AppImage and checksums are on the
 [releases page](https://github.com/abdoufermat5/bayesian-ssh/releases); there is also a
 [snap](https://snapcraft.io/bayesian-ssh) (`sudo snap install bayesian-ssh`), and apt/dnf
-repositories that update with the rest of your system. All the methods, release signature
+repositories that update with the rest of your system. All installation methods, release signature
 checks and updates: [Installation](https://bssh.abdoufermat.dev/start/installation/).
 
 ## Quick start
 
 ```bash
-bssh import                          # bring in hosts from ~/.ssh/config
+bssh import                                       # bring in hosts from ~/.ssh/config
 bssh add web-prod web.example.com -u deploy
-bssh connect webprod                 # fuzzy: finds web-prod
-bssh upload -t prod ./app.tar.gz /opt/app/
-bssh history --days 7
-bayesian-ssh-desktop                 # the desktop app
+bssh connect webprod                              # fuzzy: finds web-prod
+bssh tunnel add pg db-prod -L 5432:localhost:5432
+bssh snippet add disk "df -h" --tag ops
+bssh ai install claude-code                       # configure an MCP client
+bayesian-ssh-desktop                              # open the Operator Console
 ```
 
-`bssh` is the short name for `bayesian-ssh`. Next: the [quick start](https://bssh.abdoufermat.dev/start/quick-start/),
-the [guides](https://bssh.abdoufermat.dev/guides/connections/), [bssh Teams](https://bssh.abdoufermat.dev/teams/overview/)
-and the [CLI reference](https://bssh.abdoufermat.dev/reference/cli/).
+`bssh` is the short name for `bayesian-ssh`. Next: [bssh AI](https://bssh.abdoufermat.dev/ai/overview/),
+the [Operator Console](https://bssh.abdoufermat.dev/desktop/console/),
+the [guides](https://bssh.abdoufermat.dev/guides/connections/),
+[bssh Teams](https://bssh.abdoufermat.dev/teams/overview/) and
+the [CLI reference](https://bssh.abdoufermat.dev/reference/cli/).
 
 ## Build from source
 
