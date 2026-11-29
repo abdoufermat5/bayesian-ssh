@@ -21,7 +21,7 @@ use commands::{
 use kerberos::{acquire_kerberos_ticket, get_kerberos_status, renew_kerberos_ticket};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tauri::{Manager, WindowEvent};
+use tauri::{DragDropEvent, Manager, WebviewEvent, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -63,9 +63,29 @@ pub fn run() {
             if window.label() != "main" {
                 return;
             }
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                    let allowed = window.state::<commands::AllowedPaths>();
+                    for path in paths {
+                        allowed.allow_upload_path(path);
+                    }
+                }
+                _ => {}
+            }
+        })
+        .on_webview_event(|webview, event| {
+            if webview.label() != "main" {
+                return;
+            }
+            if let WebviewEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
+                let allowed = webview.state::<commands::AllowedPaths>();
+                for path in paths {
+                    allowed.allow_upload_path(path);
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![

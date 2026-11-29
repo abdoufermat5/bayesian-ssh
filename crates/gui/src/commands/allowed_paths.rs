@@ -120,6 +120,15 @@ impl AllowedPaths {
         }
     }
 
+    /// Record a file or directory dropped onto the native window for upload.
+    pub fn allow_upload_path(&self, path: &Path) {
+        if path.is_dir() {
+            self.allow_dir(path);
+        } else {
+            self.allow_read_file(path);
+        }
+    }
+
     /// Check that `path` was previously approved as a read file.
     pub fn check_read_file(&self, path: &Path) -> Result<PathBuf, String> {
         let canon = path.canonicalize().map_err(|e| match e.kind() {
@@ -226,6 +235,14 @@ mod tests {
         assert!(state.check_upload_path(&folder).is_ok());
         assert!(state.check_upload_path(&nested).is_ok());
         assert!(state.check_upload_path(&outside).is_err());
+
+        let dropped = AllowedPaths::default();
+        dropped.allow_upload_path(&picked_file);
+        dropped.allow_upload_path(&folder);
+        assert!(dropped.check_upload_path(&picked_file).is_ok());
+        assert!(dropped.check_upload_path(&folder).is_ok());
+        assert!(dropped.check_upload_path(&nested).is_ok());
+        assert!(dropped.check_upload_path(&outside).is_err());
     }
 
     #[test]
