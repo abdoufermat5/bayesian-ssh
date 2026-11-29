@@ -132,10 +132,10 @@
   /* ---- end Type scale ------------------------------------------- */
 
   /* ---- Fonts (bundled: @fontsource-variable, see app.css) --------
-     sans    — IBM Plex Sans; UI titles, labels and body copy.
-     display — Archivo; reserved for the brand wordmark.
+     sans    — IBM Plex Sans; UI titles, labels, body copy, wordmark.
+     display — shares IBM Plex Sans to avoid shipping an extra font.
      mono    — JetBrains Mono; every machine value.                */
-  --font-display: "Archivo Variable", "Archivo", ui-sans-serif, system-ui,
+  --font-display: "IBM Plex Sans Variable", "IBM Plex Sans", ui-sans-serif, system-ui,
     -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue",
     Arial, sans-serif;
   --font-sans: "IBM Plex Sans Variable", "IBM Plex Sans", -apple-system,

@@ -18,7 +18,6 @@ export interface TabRuntime {
   /** Output received while the tab is hidden or still being created. */
   pending: Array<{ data: string; bytes: number }>;
   pendingBytes: number;
-  fitRaf: number | null;
   /** Cursor blink turned off while the Terminals view is hidden. */
   blinkSuspended: boolean;
   /** Plain-text tail of ssh's output, kept to explain a failed connect. */
@@ -47,7 +46,6 @@ export function createRuntime(tabId: string): TabRuntime {
     blocks: new CommandBlockBuffer(),
     pending: [],
     pendingBytes: 0,
-    fitRaf: null,
     blinkSuspended: false,
     recentOutput: "",
   };
@@ -59,11 +57,8 @@ export function disposeRuntime(tabId: string) {
   const rt = runtimes.get(tabId);
   if (!rt) return;
   runtimes.delete(tabId);
-  if (rt.fitRaf !== null) cancelAnimationFrame(rt.fitRaf);
-  for (const chunk of rt.pending) {
-    if (chunk.bytes > 0) {
-      invoke("ack_pty", { sessionId: tabId, bytes: chunk.bytes }).catch(() => {});
-    }
+  if (rt.pendingBytes > 0) {
+    invoke("ack_pty", { sessionId: tabId, bytes: rt.pendingBytes }).catch(() => {});
   }
   rt.pending = [];
   rt.pendingBytes = 0;
@@ -78,23 +73,11 @@ export function isContainerVisible(container: HTMLElement | null | undefined): b
 }
 
 /**
- * Fit a tab's terminal at most once per animation frame. `fit()` only
- * resizes when cols/rows change, and the PTY is told via `term.onResize`,
- * so unchanged layouts never reach the backend.
+ * Fit a tab's terminal at most once per animation frame via the session's single
+ * coalesced RAF handle (shared with ResizeObserver).
  */
 export function scheduleFit(tabId: string) {
-  const rt = runtimes.get(tabId);
-  if (!rt?.term || !rt.fitAddon || rt.fitRaf !== null) return;
-  rt.fitRaf = requestAnimationFrame(() => {
-    rt.fitRaf = null;
-    const term = rt.term;
-    if (!term || !rt.fitAddon || !isContainerVisible(term.element?.parentElement)) return;
-    try {
-      rt.fitAddon.fit();
-    } catch {
-      // Container may not have dimensions yet.
-    }
-  });
+  runtimes.get(tabId)?.session?.scheduleFit();
 }
 
 export function desiredCursorBlink(): boolean {

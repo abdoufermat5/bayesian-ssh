@@ -197,16 +197,19 @@ export class AppStateStore {
   };
 
   loadBackgroundData = () => {
-    void this.loadHistory();
+    if (this.activeTab === "history") {
+      void this.loadHistory();
+    }
     void this.loadAgentStatus().then(() => {
       if (this.settings.auto_start_agent && !this.agentActive) {
         void this.triggerStartAgent();
       }
     });
     refreshTray();
-    // Idempotent; also re-checks after a profile switch reloads the data.
-    startTeamsAttentionPoller();
-    void refreshTeamsAttention(true);
+    // Start poller once; only force-refresh if already running (e.g. profile switch).
+    if (!startTeamsAttentionPoller()) {
+      void refreshTeamsAttention(true);
+    }
     startCertExpiryMonitoring({
       shouldWarn: () => !this.showOnboarding,
     });

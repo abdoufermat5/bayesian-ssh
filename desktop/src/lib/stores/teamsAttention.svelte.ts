@@ -113,8 +113,9 @@ function onTeamsChanged() {
   void refreshTeamsAttention(true);
 }
 
-export function startTeamsAttentionPoller() {
-  if (running) return;
+/** Returns true if it just started (and triggered an initial poll), false if already running. */
+export function startTeamsAttentionPoller(): boolean {
+  if (running) return false;
   running = true;
   void refreshTeamsAttention();
   statusTimer = window.setInterval(() => {
@@ -122,6 +123,7 @@ export function startTeamsAttentionPoller() {
     void refreshTeamsAttention();
   }, STATUS_INTERVAL_MS);
   window.addEventListener(TEAMS_CHANGED_EVENT, onTeamsChanged);
+  return true;
 }
 
 export function stopTeamsAttentionPoller() {

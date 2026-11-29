@@ -31,12 +31,13 @@ const ANSI_PATTERN = new RegExp(
 );
 
 export function stripTerminalControls(data: string): string {
+  if (!data.includes("\x1b") && !data.includes("\r")) return data;
   return data.replace(ANSI_PATTERN, "").replace(/\r/g, "");
 }
 
 /** Plain-words explanation of the last ssh output; the raw lines stay as detail. */
 export function describeConnectFailure(output: string): ConnectFailure {
-  const detail = output
+  const detail = stripTerminalControls(output)
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean)

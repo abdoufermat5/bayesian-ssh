@@ -23,11 +23,28 @@
     const start = row ? box.left + divider.rect.x * box.width : box.top + divider.rect.y * box.height;
     const size = row ? divider.rect.w * box.width : divider.rect.h * box.height;
     const minRatio = Math.min(0.5, MIN_PANE_PX / size);
+    let pendingRatio: number | null = null;
+    let rafId: number | null = null;
+    const flushRatio = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (pendingRatio !== null) {
+        const next = pendingRatio;
+        pendingRatio = null;
+        resizeSplit(divider.splitId, next);
+      }
+    };
     const onMove = (ev: PointerEvent) => {
       const ratio = ((row ? ev.clientX : ev.clientY) - start) / size;
-      resizeSplit(divider.splitId, Math.min(1 - minRatio, Math.max(minRatio, ratio)));
+      pendingRatio = Math.min(1 - minRatio, Math.max(minRatio, ratio));
+      if (rafId === null) {
+        rafId = requestAnimationFrame(flushRatio);
+      }
     };
     const onEnd = () => {
+      flushRatio();
       handle.removeEventListener("pointermove", onMove);
       handle.removeEventListener("pointerup", onEnd);
       handle.removeEventListener("pointercancel", onEnd);

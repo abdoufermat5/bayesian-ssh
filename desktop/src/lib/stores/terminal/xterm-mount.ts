@@ -46,6 +46,9 @@ import {
   toggleTerminalSearch,
 } from "./broadcast-blocks";
 
+const OSC_SEQUENCE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const RECENT_OUTPUT_MAX = 4096;
+
 export function deliverPtyOutput(sessionId: string, data: string, bytes: number) {
   if (!data && bytes <= 0) return;
   const rt = runtimes.get(sessionId);
@@ -57,13 +60,18 @@ export function deliverPtyOutput(sessionId: string, data: string, bytes: number)
   }
 
   // ssh's first output (banner, password prompt, remote prompt) means it is
-  // past connecting; its text also explains a failure.
+  // past connecting; keep raw tail during connect window (stripped lazily in describeConnectFailure).
   const tab = findTab(sessionId);
   if (tab?.status === "connecting") tab.status = "connected";
-  const stripped = stripTerminalControls(data);
   if (tab && Date.now() - tab.connectStartedAt < CONNECT_WINDOW_MS) {
-    rt.recentOutput = (rt.recentOutput + stripped).slice(-4000);
+    rt.recentOutput =
+      data.length >= RECENT_OUTPUT_MAX
+        ? data.slice(-RECENT_OUTPUT_MAX)
+        : (rt.recentOutput + data).slice(-RECENT_OUTPUT_MAX);
   }
+
+  let stripped: string | null = null;
+  const getStripped = () => (stripped ??= stripTerminalControls(data));
 
   // Bastion/Kerberos guardrail: if any pane receiving broadcast input displays
   // an interactive password/OTP/bastion prompt, pause broadcast immediately.
@@ -71,19 +79,21 @@ export function deliverPtyOutput(sessionId: string, data: string, bytes: number)
     termStore.broadcastMode !== "off" &&
     tab &&
     getBroadcastTargetIds().includes(sessionId) &&
-    looksLikeInteractiveAuthPrompt(stripped)
+    looksLikeInteractiveAuthPrompt(getStripped())
   ) {
     stopBroadcast(`Broadcast paused: auth or bastion prompt detected on ${tab.name}`);
   }
 
+  const isShown = termStore.terminalsVisible && termStore.shownIds.includes(sessionId);
+
   // Passive output triggers and standalone BEL on background tabs (rate-limited).
-  if (tab && !(termStore.terminalsVisible && termStore.shownIds.includes(sessionId))) {
-    // Strip OSC sequences so OSC terminators (\x1b]...\x07) don't count as BEL.
-    if (data.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "").includes("\x07")) {
+  if (tab && !isShown) {
+    // Fast-check for BEL before stripping OSC sequences (\x1b]...\x07).
+    if (data.includes("\x07") && data.replace(OSC_SEQUENCE_RE, "").includes("\x07")) {
       tab.bell = true;
       void requestAttentionIfUnfocused();
     }
-    const match = matchOutputTriggers(stripped);
+    const match = matchOutputTriggers(getStripped());
     if (match) {
       tab.triggerAlert = match.label;
       const nowMs = Date.now();
@@ -96,7 +106,7 @@ export function deliverPtyOutput(sessionId: string, data: string, bytes: number)
     }
   }
 
-  if (rt.session && termStore.terminalsVisible && termStore.shownIds.includes(sessionId)) {
+  if (rt.session && isShown) {
     if (rt.pending.length > 0) flushRuntime(rt);
     rt.session.write(data, bytes);
     return;
@@ -106,11 +116,19 @@ export function deliverPtyOutput(sessionId: string, data: string, bytes: number)
   rt.pending.push({ data, bytes });
   rt.pendingBytes += bytes;
 
-  while (rt.pending.length > 0 && rt.pendingBytes > MAX_PENDING_OUTPUT_BYTES) {
-    const dropped = rt.pending.shift()!;
-    rt.pendingBytes -= dropped.bytes;
-    if (dropped.bytes > 0) {
-      invoke("ack_pty", { sessionId, bytes: dropped.bytes }).catch(() => {});
+  if (rt.pendingBytes > MAX_PENDING_OUTPUT_BYTES) {
+    let dropCount = 0;
+    let droppedBytes = 0;
+    while (dropCount < rt.pending.length && rt.pendingBytes > MAX_PENDING_OUTPUT_BYTES) {
+      const dropped = rt.pending[dropCount++];
+      rt.pendingBytes -= dropped.bytes;
+      if (dropped.bytes > 0) droppedBytes += dropped.bytes;
+    }
+    if (dropCount > 0) {
+      rt.pending = rt.pending.slice(dropCount);
+    }
+    if (droppedBytes > 0) {
+      invoke("ack_pty", { sessionId, bytes: droppedBytes }).catch(() => {});
     }
   }
 }

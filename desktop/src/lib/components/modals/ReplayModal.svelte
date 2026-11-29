@@ -303,7 +303,7 @@
         return;
       }
       instance.open(container);
-      addons = attachXtermAddons(instance);
+      addons = attachXtermAddons(instance, { readOnly: true });
       attachXtermKeyHandler(instance);
       fit.fit();
       term = instance;
@@ -322,13 +322,22 @@
       }
     });
 
+    let fitRaf: number | null = null;
     const resizeObserver = new ResizeObserver(() => {
-      if (!disposed) fitAddon?.fit();
+      if (disposed || fitRaf !== null) return;
+      fitRaf = requestAnimationFrame(() => {
+        fitRaf = null;
+        if (!disposed) fitAddon?.fit();
+      });
     });
     resizeObserver.observe(container);
 
     return () => {
       disposed = true;
+      if (fitRaf !== null) {
+        cancelAnimationFrame(fitRaf);
+        fitRaf = null;
+      }
       resizeObserver.disconnect();
       if (term !== instance) disposeInstance();
       destroyTerminal();

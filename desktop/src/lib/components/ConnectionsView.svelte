@@ -6,6 +6,7 @@
 </script>
 
 <script lang="ts">
+  import type { Component } from "svelte";
   import {
     ArrowLeftRight,
     BookOpen,
@@ -33,8 +34,6 @@
     type SourceInfo,
   } from "$lib/components/hosts/SourceBadge.svelte";
   import SourceFilter from "$lib/components/hosts/SourceFilter.svelte";
-  import WhyRankPopover from "$lib/components/hosts/WhyRankPopover.svelte";
-  import ShareToTeamModal from "$lib/components/modals/ShareToTeamModal.svelte";
   import HostContextMenu from "./hosts/HostContextMenu.svelte";
   import HostsTable from "./hosts/HostsTable.svelte";
   import SuggestedHostsBar from "./hosts/SuggestedHostsBar.svelte";
@@ -319,6 +318,26 @@
   const gridHelp = buildGridHelp();
   const newHostKeys = GLOBAL_SHORTCUTS.find((s) => s.id === "new-host")?.combos[0].join("+") ?? "";
   const filterKeys = GLOBAL_SHORTCUTS.find((s) => s.id === "filter")?.combos[0].join("+") ?? "";
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let ShareToTeamModalComp = $state.raw<Component<any> | null>(null);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let WhyRankPopoverComp = $state.raw<Component<any> | null>(null);
+
+  $effect(() => {
+    if (shareTarget && !ShareToTeamModalComp) {
+      void import("$lib/components/modals/ShareToTeamModal.svelte").then((m) => {
+        ShareToTeamModalComp = m.default;
+      });
+    }
+  });
+
+  $effect(() => {
+    if (whyTarget && !WhyRankPopoverComp) {
+      void import("$lib/components/hosts/WhyRankPopover.svelte").then((m) => {
+        WhyRankPopoverComp = m.default;
+      });
+    }
+  });
 </script>
 
 <svelte:window onkeydown={onWindowKeydown} bind:innerWidth />
@@ -527,7 +546,8 @@
   />
 {/if}
 
-{#if shareTarget}
+{#if shareTarget && ShareToTeamModalComp}
+  {@const ShareToTeamModal = ShareToTeamModalComp}
   <ShareToTeamModal
     connection={shareTarget}
     onClose={() => (shareTarget = null)}
@@ -536,7 +556,8 @@
   />
 {/if}
 
-{#if whyTarget}
+{#if whyTarget && WhyRankPopoverComp}
+  {@const WhyRankPopover = WhyRankPopoverComp}
   <WhyRankPopover
     connection={whyTarget.conn}
     anchor={whyTarget?.anchor ?? null}

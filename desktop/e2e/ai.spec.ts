@@ -426,12 +426,11 @@ test.describe("approval dialog", () => {
 
 test.describe("AI view accessibility", () => {
   test("run view has no serious violations", async ({ app, page }) => {
-    await seed(page, {
-      runs: [{ ...baseRun, pending: [serviceRequest] }],
-      events: { [RUN_ID]: events },
-    });
+    await seed(page, { runs: [{ ...baseRun, pending: [serviceRequest] }], events: { [RUN_ID]: events } });
     await app.gotoApp();
-    await page.keyboard.press("Escape"); // the dialog opens by itself for pending requests
+    // The dialog opens by itself for pending requests (its chunk loads on demand).
+    await expect(page.getByRole("dialog", { name: "Approval needed" })).toBeVisible();
+    await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await app.nav("AI agents");
     await expect(page.getByRole("heading", { name: "AI agents", level: 1 })).toBeVisible();

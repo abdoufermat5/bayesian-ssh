@@ -16,7 +16,7 @@
   <BrandMark class="size-10" />
 
   <div class="flex flex-col gap-1.5">
-    <h1 class="m-0 font-display text-sm font-semibold uppercase tracking-[0.08em] text-primary [font-stretch:75%]">{title}</h1>
+    <h1 class="m-0 font-display text-sm font-semibold uppercase tracking-[0.06em] text-primary">{title}</h1>
     <p class="m-0 text-xs text-muted">{subtitle}</p>
   </div>
 
