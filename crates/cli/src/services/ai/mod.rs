@@ -21,8 +21,10 @@ pub mod observe;
 pub mod plan;
 // Host enforcement
 pub mod cert;
+pub(crate) mod cert_cache;
 pub mod hostsetup;
 pub mod jail;
+pub(crate) mod jail_caps;
 // Audit, reports, client install
 pub mod audit;
 pub mod install;
@@ -36,6 +38,7 @@ pub mod feed;
 // Teams agents and gateway
 pub mod gateway;
 pub mod teams;
+mod teams_cache;
 
 use std::path::PathBuf;
 
