@@ -39,16 +39,8 @@
     listAwaySessions,
     startAwayDrag,
   } from "$lib/components/terminal/away-sessions";
-  import {
-    cssPercent,
-    dropZone,
-    layoutBoxes,
-    paneAt,
-    paneIds,
-    zoneRect,
-    type Rect,
-    type SplitSide,
-  } from "$lib/utils/split-layout";
+  import { cssPercent, layoutBoxes, paneIds, type SplitSide } from "$lib/utils/split-layout";
+  import { computeDropTarget, type DropTarget } from "$lib/components/terminal/tab-drag";
   import { tabGroupColorVar, tabGroupLabel, type TabGroup } from "$lib/utils/tab-groups";
   import { getTerminalFontSize, updateTerminalFontSize } from "$lib/stores/terminal-appearance.svelte";
   import {
@@ -130,11 +122,6 @@
   /** Element to refocus when a tab or group menu closes. */
   let menuOpener: HTMLElement | null = null;
 
-  type DropTarget =
-    | { kind: "strip"; beforeTabId: string | null; markerX: number }
-    | { kind: "group"; groupId: string }
-    | { kind: "pane"; tabId: string; side: SplitSide | "center"; rect: Rect }
-    | { kind: "away" };
   let drag = $state<{ tabId: string; target: DropTarget } | null>(null);
 
   const awaySessions = $derived(listAwaySessions());
@@ -348,40 +335,17 @@
 
   // ---- Dragging tabs ------------------------------------------------------
 
-  function inside(rect: DOMRect, x: number, y: number): boolean {
-    return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
-  }
-
   function dropTargetAt(tabId: string, x: number, y: number): DropTarget {
-    const bar = stripBar?.getBoundingClientRect();
-    if (bar && inside(bar, x, y)) {
-      const chip = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-group-id]");
-      if (chip?.dataset.groupId) return { kind: "group", groupId: chip.dataset.groupId };
-      const others = Array.from(tabStrip?.querySelectorAll<HTMLElement>("[data-tab-id]") ?? []).filter(
-        (el) => el.dataset.tabId !== tabId,
-      );
-      const before = others.find((el) => {
-        const r = el.getBoundingClientRect();
-        return x < r.left + r.width / 2;
-      });
-      const edge = before
-        ? before.getBoundingClientRect().left
-        : (others.at(-1)?.getBoundingClientRect().right ?? bar.left);
-      return { kind: "strip", beforeTabId: before?.dataset.tabId ?? null, markerX: edge - bar.left - 1 };
-    }
-
-    const area = surfaceArea?.getBoundingClientRect();
-    if (!area || !inside(area, x, y)) return { kind: "away" };
-    const fx = (x - area.left) / area.width;
-    const fy = (y - area.top) / area.height;
-    const pane = (splitLayout && paneAt(splitLayout.panes, fx, fy)) ?? {
-      tabId: terminalState.activeTabId ?? tabId,
-      rect: { x: 0, y: 0, w: 1, h: 1 },
-    };
-    // A pane can't be split against itself: the middle is the only target there.
-    const side =
-      pane.tabId === tabId ? "center" : dropZone((fx - pane.rect.x) / pane.rect.w, (fy - pane.rect.y) / pane.rect.h);
-    return { kind: "pane", tabId: pane.tabId, side, rect: zoneRect(pane.rect, side) };
+    return computeDropTarget(
+      tabId,
+      x,
+      y,
+      stripBar,
+      tabStrip,
+      surfaceArea,
+      splitLayout?.panes ?? null,
+      terminalState.activeTabId,
+    );
   }
 
   async function applyDrop(tabId: string, target: DropTarget) {
@@ -397,19 +361,33 @@
     }
   }
 
+  let dragRaf: number | null = null;
+  let pendingDrag: { tabId: string; x: number; y: number } | null = null;
+  function clearDragRaf() {
+    if (dragRaf !== null) { cancelAnimationFrame(dragRaf); dragRaf = null; }
+    pendingDrag = null;
+  }
+
   function dragHandlers(tabId: string): TabDragHandlers {
     return {
       move: (x, y) => {
-        drag = { tabId, target: dropTargetAt(tabId, x, y) };
+        pendingDrag = { tabId, x, y };
+        if (dragRaf === null) {
+          dragRaf = requestAnimationFrame(() => {
+            dragRaf = null;
+            const p = pendingDrag;
+            pendingDrag = null;
+            if (p) drag = { tabId: p.tabId, target: dropTargetAt(p.tabId, p.x, p.y) };
+          });
+        }
       },
       drop: async (x, y) => {
+        clearDragRaf();
         const target = dropTargetAt(tabId, x, y);
         drag = null;
         await applyDrop(tabId, target);
       },
-      cancel: () => {
-        drag = null;
-      },
+      cancel: () => { clearDragRaf(); drag = null; },
     };
   }
 
