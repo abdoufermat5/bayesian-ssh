@@ -9,7 +9,7 @@ use crate::services::ai::mcp::util::{now_rfc3339, rfc3339_in};
 use crate::services::ai::policy;
 use crate::services::ai::types::{
     AiEvent, Analysis, ApprovalOutcome, ApprovalRequest, ApprovalSubject, Decision, HostFacts,
-    Tier, ToolCall,
+    Profile, Tier, ToolCall,
 };
 use anyhow::Result;
 use std::sync::Arc;
@@ -233,6 +233,11 @@ impl RunContext {
     /// Like [`authorize`](Self::authorize), but `force_ask` makes a policy `Allow` ask a human
     /// anyway. Used where execution without enforcement is never silent: an unjailed,
     /// not-provably-read-only command.
+    ///
+    /// The yolo profile opts out of that: the human chose autonomous mode, and `run` already
+    /// executes the same command there without asking, so asking for the read-only tool alone
+    /// only gets in the way. Hard denies, deny paths and `request_access` are decided by the
+    /// engine and still apply.
     pub async fn authorize_or_ask(
         &self,
         call: &ToolCall,
@@ -240,6 +245,7 @@ impl RunContext {
         facts: &HostFacts,
         force_ask: Option<&str>,
     ) -> Result<(), ToolError> {
+        let force_ask = force_ask.filter(|_| self.policy.profile != Profile::Yolo);
         let (tier, reason) = match self.decide_only(call, analysis, facts)? {
             Decision::Allow { .. } if force_ask.is_none() => return Ok(()),
             Decision::Allow { .. } => (
