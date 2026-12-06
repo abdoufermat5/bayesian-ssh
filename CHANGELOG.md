@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.18.3] - 2026-12-06
+
+### Security
+- **Teams cryptography and trust pinning.** `agent_add` verifies server-returned agent public keys before wrapping the team key; agent credentials and relay approval operations pin admin/agent peers against `team_approved_devices`; `SyncEngine::vet_page` verifies Ed25519 entry signatures before committing pulled entries; `Session::team_keys` verifies and unwraps incoming wrapped keys before persisting them; relay polling enforces `team_id`, `kind`, `expires_at`, and unanimous two-person `Grant` agreement; `aes-gcm` enables the `zeroize` feature.
+- **`known_hosts` verification hardening.** A known host presenting a different key type now returns `Mismatch` instead of `Unknown` (closing cross-key-type `accept-new` MITM bypasses); `!pattern` exclusions are evaluated; hostnames/patterns match case-insensitively; HMAC-SHA1 verification is constant-time; `append` rejects whitespace/control/comma injection and creates new files with mode `0600`.
+- **Transport, CLI, and database safeguards.** `scp_impl` uses modern SFTP-mode `scp` by default (restricting `-O` to interactive Kerberos bastions with POSIX-quoted remote paths and `0700` wrapper scripts); unparseable `pending_change` JSON fails closed; inventory sync validates `bastion`/`bastion_user`; `bssh key copy` enforces `pending_change` and `StrictHostKeyChecking`; recording retention pruning confines deletions to regular `.cast` files inside `recordings_dir`; `install.sh` enforces `--proto '=https' --tlsv1.2`.
+- **AI guardrails and shell analyzer.** Closed classifier bypasses in `rpm --eval`, `watch -x`, `sed` character classes/flags/`r`/`R`, `awk` regex-vs-division and `getline`, `tar` abbreviated long options and old-style `I`/`F`, `bash --rcfile`/`--init-file`, and cross-part brace expansion; hardened `deny_paths`, pipeline/conditional `cd` tracking, and lexical `..`/`.`/`cwd` deny normalization; enforced `read_paths` and symlink resolution in `search_logs`, per-host `Tier::TwoPerson` in `run_many` and `undo`, `pending_change` in SFTP/tunnel tools, root-owned `0755` `.local/bin`, and `Match User bssh-agent`-scoped `TrustedUserCAKeys`.
+- **Desktop GUI and frontend hardening.** Eliminated Windows PowerShell command injection in desktop notifications by passing text through environment variables; enforced `AllowedPaths` and bounded reads on `import_connections_payload` and `import_ssh_config` (resetting security-sensitive config fields on backup import); verified directory/socket UID and `peer_cred()` on AI control sockets; guarded `start_tunnel` on `pending_change`; scoped `TeamsState` to the active environment; hardened multi-line snippet insertion (bracketed paste + confirmation), copied SSH commands (`--` and stricter quoting), CSV exports (formula neutralization), and vault-lock state cleanup.
+
+### Fixed
+- **Audit upload deadlock and paging truncation.** Capped client audit batches to 512 KiB, truncated oversized AI audit details to fit within the 32 KiB server limit before signing, and clamped `walk_audit_pages` page size to `1..=1000`.
+- **SFTP auth result, WAL mode after restore, terminal output ordering, and replay resilience.** `RusshTransport::open_sftp_after` checks the `authenticate_with` boolean; `Database::new` re-enables WAL mode after `bssh restore`; extracted a FIFO-serialized, surrogate-pair-safe `createOutputCoalescer`; fixed reactive `eventIndex` and malformed-line handling in `ReplayModal`; updated yanked `pin-project-lite` to `0.2.19`.
+
 ## [2.18.2] - 2026-11-29
 
 ### Fixed
