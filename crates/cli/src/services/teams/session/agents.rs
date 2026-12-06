@@ -39,8 +39,21 @@ fn device_peer(label: &str, account_id: Uuid, d: &DeviceInfo) -> Peer {
     }
 }
 
-/// Live devices of the team's human admins.
-fn admin_peers(members: &[Member]) -> Vec<Peer> {
+/// Live devices of the team's human admins filtered against locally pinned
+/// device keys (`approved_devices` + this admin's own device).
+fn pinned_admin_peers(
+    members: &[Member],
+    my_device_id: Uuid,
+    my_keys: &DeviceKeys,
+    approved: &std::collections::HashMap<
+        Uuid,
+        (
+            String,
+            bssh_teams_proto::wire::PublicKey32,
+            bssh_teams_proto::wire::PublicKey32,
+        ),
+    >,
+) -> Vec<Peer> {
     members
         .iter()
         .filter(|m| m.role == Role::Admin && m.kind == MemberKind::Human)
@@ -48,6 +61,16 @@ fn admin_peers(members: &[Member]) -> Vec<Peer> {
             m.devices
                 .iter()
                 .filter(|d| d.revoked_at.is_none())
+                .filter(|d| {
+                    if d.device_id == my_device_id {
+                        d.x25519_public == my_keys.x25519_public()
+                            && d.ed25519_public == my_keys.ed25519_public()
+                    } else if let Some((_, pinned_x, pinned_ed)) = approved.get(&d.device_id) {
+                        d.x25519_public == *pinned_x && d.ed25519_public == *pinned_ed
+                    } else {
+                        false
+                    }
+                })
                 .map(|d| device_peer(&m.email, m.account_id, d))
         })
         .collect()
@@ -107,6 +130,11 @@ impl<'a> Session<'a> {
                 },
             )
             .await?;
+        if created.device.x25519_public != keys.x25519_public()
+            || created.device.ed25519_public != keys.ed25519_public()
+        {
+            bail!("server returned mismatched public keys for newly created agent '{name}'");
+        }
         let wrapped = crypto::wrap_team_key(
             team_id,
             &key,
@@ -125,6 +153,7 @@ impl<'a> Session<'a> {
         self.approve_device(team_id, &created.device, &format!("agent:{name}"))?;
         let members = self.client.list_members(team_id).await?;
         self.remember_authors(team_id, &members)?;
+        let approved = self.approved_devices(team_id)?;
 
         let cred = AgentCredential::new(
             AgentCredentialParams {
@@ -135,7 +164,12 @@ impl<'a> Session<'a> {
                 account_id: created.account_id,
                 device_id: created.device.device_id,
                 trust_root: local.trust_root_ed25519,
-                approvers: admin_peers(&members),
+                approvers: pinned_admin_peers(
+                    &members,
+                    self.identity.device_id,
+                    &self.keys,
+                    &approved,
+                ),
                 policy: policy_name.clone(),
             },
             &keys,
@@ -233,12 +267,18 @@ impl<'a> Session<'a> {
         self.require_admin(team_id).await?;
         let ep = self.relay_endpoint(team_id)?;
         let members = self.client.list_members(team_id).await?;
-        let admins = admin_peers(&members);
+        let approved = self.approved_devices(team_id)?;
+        let admins = pinned_admin_peers(&members, self.identity.device_id, &self.keys, &approved);
         let agents: Vec<Peer> = self
             .client
             .list_agents(team_id)
             .await?
             .iter()
+            .filter(|a| {
+                approved.get(&a.device.device_id).is_some_and(|(_, x, ed)| {
+                    a.device.x25519_public == *x && a.device.ed25519_public == *ed
+                })
+            })
             .map(|a| device_peer(&a.name, a.account_id, &a.device))
             .collect();
         let (reqs, _) = ep.pending_requests(&agents, 0, 0).await?;
@@ -276,15 +316,10 @@ impl<'a> Session<'a> {
         };
         let ep = self.relay_endpoint(team_id)?;
         let members = self.client.list_members(team_id).await?;
-        ep.send_decision(
-            &req,
-            answer,
-            &self.identity.email,
-            reason,
-            None,
-            &admin_peers(&members),
-        )
-        .await?;
+        let approved = self.approved_devices(team_id)?;
+        let admins = pinned_admin_peers(&members, self.identity.device_id, &self.keys, &approved);
+        ep.send_decision(&req, answer, &self.identity.email, reason, None, &admins)
+            .await?;
         Ok(req)
     }
 }
