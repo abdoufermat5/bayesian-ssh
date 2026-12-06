@@ -55,6 +55,15 @@ pub(crate) fn import_ssh_config_blocking(file: Option<String>) -> Result<usize, 
 }
 
 #[tauri::command]
-pub async fn import_ssh_config(file: Option<String>) -> Result<usize, CommandError> {
-    run_blocking(move || import_ssh_config_blocking(file)).await
+pub async fn import_ssh_config(
+    file: Option<String>,
+    allowed: tauri::State<'_, super::allowed_paths::AllowedPaths>,
+) -> Result<usize, CommandError> {
+    let validated_file = if let Some(raw) = file.filter(|f| !f.trim().is_empty()) {
+        let canon = allowed.check_read_file(std::path::Path::new(&raw))?;
+        Some(canon.to_string_lossy().to_string())
+    } else {
+        None
+    };
+    run_blocking(move || import_ssh_config_blocking(validated_file)).await
 }

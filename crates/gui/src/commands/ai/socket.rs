@@ -44,11 +44,28 @@ impl Discovery {
         let dir = runs_dir.to_path_buf();
         let found: Vec<(PathBuf, Option<SystemTime>)> = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
+            let my_uid = current_euid();
+            // Verify runs_dir itself is a real directory owned by us with no group/world write.
+            let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+                return out;
+            };
+            if !dir_meta.file_type().is_dir() || !owned_by_and_private(&dir_meta, my_uid, true) {
+                return out;
+            }
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.extension().is_some_and(|e| e == "sock") {
-                        let seen = mtime(&path);
+                        use std::os::unix::fs::FileTypeExt;
+                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if !meta.file_type().is_socket()
+                            || !owned_by_and_private(&meta, my_uid, false)
+                        {
+                            continue;
+                        }
+                        let seen = meta.modified().ok();
                         out.push((path, seen));
                     }
                 }
@@ -72,6 +89,13 @@ impl Discovery {
             let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&path)).await;
             match stream {
                 Ok(Ok(stream)) => {
+                    let my_uid = current_euid();
+                    let peer_ok = stream.peer_cred().is_ok_and(|c| c.uid() == my_uid);
+                    if !peer_ok {
+                        tracing::warn!(path = %path.display(), "rejecting ai socket owned by another uid");
+                        self.slots.insert(path, Slot::Dead(seen_mtime));
+                        continue;
+                    }
                     let hub = Arc::clone(hub);
                     let handle = tokio::spawn(session(hub, stream));
                     self.slots.insert(path, Slot::Live(handle));
@@ -86,8 +110,20 @@ impl Discovery {
     }
 }
 
-fn mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+fn current_euid() -> u32 {
+    // SAFETY: geteuid() is always safe to call and has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+fn owned_by_and_private(meta: &std::fs::Metadata, uid: u32, check_dir_mode: bool) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() != uid {
+        return false;
+    }
+    if check_dir_mode && (meta.mode() & 0o002 != 0) {
+        return false;
+    }
+    true
 }
 
 fn encode(msg: &ClientMsg) -> Option<Vec<u8>> {

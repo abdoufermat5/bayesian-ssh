@@ -18,22 +18,35 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub struct TeamsState {
-    pub(super) keys: Mutex<Option<Arc<DeviceKeys>>>,
+    pub(super) keys: Mutex<Option<(String, Arc<DeviceKeys>)>>,
 }
 
 impl TeamsState {
     pub(super) fn get(&self) -> Option<Arc<DeviceKeys>> {
-        self.keys
+        let active = AppConfig::active_env();
+        let guard = self
+            .keys
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .filter(|(env, _)| *env == active)
+            .map(|(_, k)| Arc::clone(k))
     }
 
-    pub(super) fn set(&self, keys: Option<Arc<DeviceKeys>>) {
+    pub(crate) fn clear(&self) {
         *self
             .keys
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = keys;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    pub(super) fn set(&self, keys: Option<Arc<DeviceKeys>>) {
+        let entry = keys.map(|k| (AppConfig::active_env(), k));
+        *self
+            .keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = entry;
     }
 
     pub(super) fn unlocked(&self) -> Result<Arc<DeviceKeys>, CommandError> {

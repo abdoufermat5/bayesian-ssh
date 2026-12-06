@@ -203,21 +203,24 @@ pub(crate) fn send_desktop_notification_blocking(
     }
     #[cfg(target_os = "windows")]
     {
-        // Escape single quotes for the PowerShell string literals to prevent
-        // script injection through user-controlled text.
-        let script = format!(
-            "[void] [System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms'); \
-             $objNotifyIcon = New-Object System.Windows.Forms.NotifyIcon; \
-             $objNotifyIcon.Icon = [System.Drawing.SystemIcons]::Information; \
-             $objNotifyIcon.BalloonTipText = '{}'; \
-             $objNotifyIcon.BalloonTipTitle = '{}'; \
-             $objNotifyIcon.Visible = $True; \
-             $objNotifyIcon.ShowBalloonTip(5000)",
-            body.replace('\'', "''"),
-            title.replace('\'', "''")
-        );
+        // Pass untrusted text through environment variables instead of
+        // interpolating into the PowerShell script (prevents Unicode smart-quote
+        // and escape bypasses).
+        const SCRIPT: &str = "\
+            [void][System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms'); \
+            $objNotifyIcon = New-Object System.Windows.Forms.NotifyIcon; \
+            $objNotifyIcon.Icon = [System.Drawing.SystemIcons]::Information; \
+            $objNotifyIcon.BalloonTipText = $env:BSSH_NOTIFY_BODY; \
+            $objNotifyIcon.BalloonTipTitle = $env:BSSH_NOTIFY_TITLE; \
+            $objNotifyIcon.Visible = $True; \
+            $objNotifyIcon.ShowBalloonTip(5000)";
         let mut cmd = Command::new("powershell");
-        cmd.arg("-Command").arg(&script);
+        cmd.arg("-NoProfile")
+            .arg("-NonInteractive")
+            .arg("-Command")
+            .arg(SCRIPT)
+            .env("BSSH_NOTIFY_TITLE", &title)
+            .env("BSSH_NOTIFY_BODY", &body);
         let _ = spawn_and_reap(cmd);
     }
     Ok(())

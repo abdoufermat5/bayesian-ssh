@@ -37,6 +37,7 @@ pub async fn pick_key_file(
 #[tauri::command]
 pub async fn pick_ssh_config_file(
     window: tauri::WebviewWindow,
+    allowed: State<'_, AllowedPaths>,
 ) -> Result<Option<String>, CommandError> {
     let ssh_dir = dirs::home_dir().map(|h| h.join(".ssh"));
 
@@ -55,6 +56,10 @@ pub async fn pick_ssh_config_file(
     let file = dialog.pick_file().await.map(|h| h.path().to_path_buf());
     let _ = window.unminimize();
     let _ = window.set_focus();
+
+    if let Some(ref p) = file {
+        allowed.allow_read_file(p);
+    }
 
     Ok(file.map(|p| p.to_string_lossy().to_string()))
 }

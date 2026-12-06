@@ -22,8 +22,13 @@ pub(crate) fn set_active_env_blocking(name: String) -> Result<(), CommandError> 
 }
 
 #[tauri::command]
-pub async fn set_active_env(name: String) -> Result<(), CommandError> {
-    run_blocking(move || set_active_env_blocking(name)).await
+pub async fn set_active_env(
+    name: String,
+    teams: tauri::State<'_, super::teams::TeamsState>,
+) -> Result<(), CommandError> {
+    run_blocking(move || set_active_env_blocking(name)).await?;
+    teams.clear();
+    Ok(())
 }
 
 pub(crate) fn list_environments_blocking() -> Result<Vec<EnvInfo>, CommandError> {

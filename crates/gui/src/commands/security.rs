@@ -575,47 +575,33 @@ pub async fn export_connections_payload(
 
 #[tauri::command]
 pub async fn import_connections_payload(
-    file_path: String,
-    passphrase: Option<String>,
-    no_bastion: bool,
+    file_path: String, passphrase: Option<String>, no_bastion: bool,
+    allowed: tauri::State<'_, super::allowed_paths::AllowedPaths>,
 ) -> Result<usize, CommandError> {
+    let path = allowed.check_read_file(std::path::Path::new(&file_path))?;
     run_blocking(move || {
-        let path = std::path::PathBuf::from(&file_path);
-
-        if !path.exists() {
-            return Err(format!("File does not exist: {}", file_path).into());
+        use std::io::Read;
+        const MAX_BACKUP_BYTES: u64 = 64 * 1024 * 1024;
+        let mut raw_bytes = Vec::new();
+        std::fs::File::open(&path)?.take(MAX_BACKUP_BYTES + 1).read_to_end(&mut raw_bytes)?;
+        if raw_bytes.len() as u64 > MAX_BACKUP_BYTES {
+            return Err("Backup file exceeds the 64 MiB limit.".into());
         }
-
-        let raw_bytes = std::fs::read(&path)?;
-
-        // Only payloads carrying the encryption header are decrypted; a passphrase
-        // typed for a plain JSON backup must not turn a valid import into an error.
         let content_bytes = if raw_bytes.starts_with(b"BSSH") {
-            let pass =
-                passphrase.ok_or_else(|| "Encrypted file requires passphrase".to_string())?;
+            let pass = passphrase.ok_or_else(|| "Encrypted file requires passphrase".to_string())?;
             bayesian_ssh::services::crypto::decrypt_data(&raw_bytes, &pass)?
-        } else {
-            raw_bytes
-        };
-
+        } else { raw_bytes };
         let content_str = String::from_utf8_lossy(&content_bytes);
-
-        // Case 1: Try parsing FullBackupPayload (v2 full backup format)
         if let Ok(payload) = serde_json::from_str::<FullBackupPayload>(&content_str) {
             let mut total_imported = 0;
-
             for env_data in payload.environments {
-                // `AppConfig::environment` is serde-skipped (so it deserializes as
-                // "default") and `database_path` is an absolute path from the
-                // exporting machine. Rebind both to the named environment so each
-                // one lands in its own directory and a crafted backup cannot point
-                // the database (or the config write) outside the config tree.
-                if AppConfig::validate_env_name(&env_data.name).is_err() {
-                    continue;
-                }
+                if AppConfig::validate_env_name(&env_data.name).is_err() { continue; }
+                let default_env_cfg = AppConfig::default_for_env(&env_data.name);
                 let mut env_cfg = env_data.config;
-                env_cfg.database_path = AppConfig::default_for_env(&env_data.name).database_path;
+                env_cfg.database_path = default_env_cfg.database_path;
                 env_cfg.environment = env_data.name;
+                env_cfg.transport.strict_host_key_checking = default_env_cfg.transport.strict_host_key_checking;
+                env_cfg.auth.agent_socket = None;
                 let _ = env_cfg.save();
 
                 if let Ok(db) = Database::new(&env_cfg) {
