@@ -634,7 +634,7 @@ pub(super) const RULES: &[Rule] = &[
         ["rpm"],
         NO_GLOBALS,
         [
-            case!("query", [Read], has: &["-q", "--query", "-V", "--verify", "--version", "--showrc", "--eval"], lacks: &["--erase", "--install", "--upgrade", "--freshen", "--import", "--rebuilddb", "--initdb"]),
+            case!("query", [Read], has: &["-q", "--query", "-V", "--verify", "--version", "--showrc"], lacks: &["--erase", "--install", "--upgrade", "--freshen", "--import", "--rebuilddb", "--initdb", "--eval"]),
             case!("erase", [Destructive, Write], has: &["-e", "--erase"]),
             case!("install", [Write], has: &["-i", "-U", "-F", "--install", "--upgrade", "--freshen", "--import", "--rebuilddb", "--initdb"]),
         ]

@@ -240,20 +240,28 @@ pub(super) fn tar(prog: &str, args: &[Arg]) -> Class {
             }
         }
     }
+    const DANGEROUS_TAR_LONG: &[&str] = &[
+        "to-command",
+        "checkpoint-action",
+        "use-compress-program",
+        "rsh-command",
+        "info-script",
+        "new-volume-script",
+        "index-file",
+        "transform-no",
+    ];
     for (idx, a) in args.iter().enumerate() {
         let t = a.text.as_str();
         if let Some(long) = t.strip_prefix("--") {
             let name = long.split('=').next().unwrap_or(long);
+            if name.len() >= 3
+                && DANGEROUS_TAR_LONG
+                    .iter()
+                    .any(|d| d.starts_with(name) || name == *d)
+            {
+                return Class::unknown(prog, format!("tar --{name} runs a program or writes output"));
+            }
             match name {
-                "to-command"
-                | "checkpoint-action"
-                | "use-compress-program"
-                | "rsh-command"
-                | "info-script"
-                | "new-volume-script"
-                | "transform-no" => {
-                    return Class::unknown(prog, format!("tar --{name} runs a program"));
-                }
                 "create" | "append" | "update" | "extract" | "get" | "delete" | "concatenate"
                 | "catenate" => write_mode = true,
                 "list" | "diff" | "compare" => read_mode = true,
@@ -266,6 +274,9 @@ pub(super) fn tar(prog: &str, args: &[Arg]) -> Class {
             letters(&t[1..], &mut write_mode, &mut read_mode);
         } else if idx == 0 && !t.contains('=') && t.chars().all(|c| c.is_ascii_alphabetic()) {
             // old style: `tar xzf file`
+            if t.contains(['I', 'F']) {
+                return Class::unknown(prog, "tar I/F runs a program");
+            }
             letters(t, &mut write_mode, &mut read_mode);
         }
     }

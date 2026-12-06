@@ -73,9 +73,27 @@ pub(super) fn word_args(w: &Word) -> Vec<Arg> {
         w.parts.first(),
         Some(Part::Lit { text, quoted: false }) if text.starts_with(['*', '?', '['])
     );
-    let has_brace = w.parts.iter().any(|p| {
-        matches!(p, Part::Lit { text, quoted: false } if text.contains('{') && text.contains('}'))
-    });
+    let mut seen_open_brace = false;
+    let mut has_brace = false;
+    for p in &w.parts {
+        if let Part::Lit {
+            text,
+            quoted: false,
+        } = p
+        {
+            for ch in text.chars() {
+                if ch == '{' {
+                    seen_open_brace = true;
+                } else if ch == '}' && seen_open_brace {
+                    has_brace = true;
+                    break;
+                }
+            }
+            if has_brace {
+                break;
+            }
+        }
+    }
     if has_brace {
         if dynamic {
             return vec![Arg {

@@ -129,11 +129,31 @@ fn sed_script_risk(script: &str) -> Option<&'static str> {
             *i += 1;
         }
     };
-    let skip_delimited = |i: &mut usize, delim: char| -> bool {
+    let skip_delimited = |i: &mut usize, delim: char, track_brackets: bool| -> bool {
+        let mut in_class = false;
+        let mut class_start = 0usize;
         while *i < n {
             if c[*i] == '\\' {
                 *i += 2;
                 continue;
+            }
+            if track_brackets {
+                if !in_class && c[*i] == '[' {
+                    in_class = true;
+                    class_start = *i;
+                    *i += 1;
+                    continue;
+                }
+                if in_class {
+                    // `]` immediately after `[` or `[^` is a literal char in POSIX BRE.
+                    let is_first = *i == class_start + 1
+                        || (*i == class_start + 2 && c.get(class_start + 1) == Some(&'^'));
+                    if c[*i] == ']' && !is_first {
+                        in_class = false;
+                    }
+                    *i += 1;
+                    continue;
+                }
             }
             if c[*i] == delim {
                 *i += 1;
@@ -172,7 +192,7 @@ fn sed_script_risk(script: &str) -> Option<&'static str> {
                     '/'
                 };
                 i += 1;
-                if !skip_delimited(&mut i, delim) {
+                if !skip_delimited(&mut i, delim, true) {
                     return Some("has an unterminated address");
                 }
                 while i < n && matches!(c[i], 'I' | 'M') {
@@ -212,12 +232,15 @@ fn sed_script_risk(script: &str) -> Option<&'static str> {
             's' => {
                 let delim = *c.get(i)?;
                 i += 1;
-                if !skip_delimited(&mut i, delim) || !skip_delimited(&mut i, delim) {
+                if !skip_delimited(&mut i, delim, true) || !skip_delimited(&mut i, delim, false) {
                     return Some("has an unterminated s command");
                 }
-                while i < n && !matches!(c[i], ';' | '\n' | '}' | '#' | ' ') {
+                while i < n && !matches!(c[i], ';' | '\n' | '}' | ' ') {
                     if matches!(c[i], 'e' | 'w') {
                         return Some("runs a command or writes a file (s///e or s///w)");
+                    }
+                    if !matches!(c[i], 'g' | 'p' | 'i' | 'I' | 'm' | 'M' | '0'..='9') {
+                        return Some("uses an unrecognized s/// flag");
                     }
                     i += 1;
                 }
@@ -225,13 +248,13 @@ fn sed_script_risk(script: &str) -> Option<&'static str> {
             'y' => {
                 let delim = *c.get(i)?;
                 i += 1;
-                if !skip_delimited(&mut i, delim) || !skip_delimited(&mut i, delim) {
+                if !skip_delimited(&mut i, delim, false) || !skip_delimited(&mut i, delim, false) {
                     return Some("has an unterminated y command");
                 }
             }
             'e' => return Some("runs a command (e)"),
             'w' | 'W' => return Some("writes a file (w)"),
-            'r' | 'R' => skip_to_eol(&mut i),
+            'r' | 'R' => return Some("reads a file (r/R)"),
             'a' | 'i' | 'c' => loop {
                 skip_to_eol(&mut i);
                 if i > 0 && c.get(i.wrapping_sub(1)) == Some(&'\\') && i < n {

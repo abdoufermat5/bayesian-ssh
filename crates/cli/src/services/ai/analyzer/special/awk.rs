@@ -72,8 +72,10 @@ pub(super) fn awk(prog: &str, args: &[Arg]) -> Class {
     Class::new("awk (no system/pipe/redirect)", &[RiskTag::Read])
 }
 
-/// Replaces strings, regex literals and comments so only code remains.
-fn awk_code_only(src: &str) -> String {
+/// Strip comments, strings, and regexes from an AWK program.
+/// `rparen_starts_regex` controls whether `/` immediately after `)` is treated
+/// as a regex literal (as in `if (cond) /pat/`) or as division (as in `(a)/b`).
+fn awk_code_only_mode(src: &str, rparen_starts_regex: bool) -> String {
     let c: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len());
     let mut i = 0;
@@ -99,6 +101,7 @@ fn awk_code_only(src: &str) -> String {
                 let prev = out.chars().rev().find(|ch| !ch.is_whitespace());
                 let regex = match prev {
                     None => true,
+                    Some(')') => rparen_starts_regex,
                     Some(p) => "(,;{}!~&|=<>?:+-*%^".contains(p),
                 };
                 if regex {
@@ -125,14 +128,16 @@ fn awk_code_only(src: &str) -> String {
     out
 }
 
-fn awk_program_risk(src: &str) -> Option<&'static str> {
-    let code = awk_code_only(src);
+fn awk_code_risk(code: &str) -> Option<&'static str> {
     if code.contains('@') {
         return Some("uses a gawk directive (@include/@load)");
     }
     for word in code.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
         if word == "system" {
             return Some("calls system()");
+        }
+        if word == "getline" {
+            return Some("reads external input via getline");
         }
     }
     let flat = code.replace("||", "  ");
@@ -175,4 +180,11 @@ fn awk_program_risk(src: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+fn awk_program_risk(src: &str) -> Option<&'static str> {
+    // Check both regex and division interpretations of `/` after `)` so
+    // neither `if (1) /"/; system(c); /"/` nor `(1)/2; system(c); (1)/2` can hide code.
+    awk_code_risk(&awk_code_only_mode(src, false))
+        .or_else(|| awk_code_risk(&awk_code_only_mode(src, true)))
 }

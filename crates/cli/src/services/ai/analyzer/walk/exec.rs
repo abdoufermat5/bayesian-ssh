@@ -130,6 +130,10 @@ impl Walker {
         if inner.is_empty() {
             return self.leaf_unknown(text, "watch", rest, ctx, "watch without a command".into());
         }
+        if opts.has(&["-x", "--exec"]) {
+            self.command(inner.to_vec(), &ctx.wrapped("watch"));
+            return;
+        }
         let joined = inner
             .iter()
             .map(|a| a.text.as_str())
@@ -153,7 +157,15 @@ impl Walker {
                     "login" | "norc" | "noprofile" | "posix" | "restricted" | "verbose"
                     | "noediting" | "debugger" | "dump-strings" | "dump-po-strings" | "version"
                     | "help" => i += 1,
-                    "rcfile" | "init-file" => i += 2,
+                    "rcfile" | "init-file" => {
+                        return self.leaf_unknown(
+                            text,
+                            prog,
+                            rest,
+                            ctx,
+                            format!("{prog}: --rcfile/--init-file executes an arbitrary script"),
+                        );
+                    }
                     other => {
                         return self.leaf_unknown(
                             text,
