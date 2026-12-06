@@ -79,10 +79,10 @@ fn command_matches(words: &[String], cmd: &SimpleCommand) -> bool {
         if p == "*" {
             continue;
         }
-        let Some(found) = cmd_pos[cursor.min(cmd_pos.len())..]
-            .iter()
-            .position(|a| path_glob(p, a) || path_glob(p, &normalize(a)))
-        else {
+        let Some(found) = cmd_pos[cursor.min(cmd_pos.len())..].iter().position(|a| {
+            let resolved = resolve_with_cwd(a, cmd.cwd.as_deref());
+            path_glob(p, a) || path_glob(p, &normalize(&resolved))
+        }) else {
             return false;
         };
         cursor += found + 1;
@@ -154,17 +154,55 @@ fn path_glob(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// `//`, `/.`, `/*` and `/..` are the root directory for deny purposes.
+fn resolve_with_cwd(arg: &str, cwd: Option<&str>) -> String {
+    if let Some((k, v)) = arg.split_once('=')
+        && matches!(k, "of" | "if")
+    {
+        return format!("{k}={}", resolve_with_cwd(v, cwd));
+    }
+    if arg.starts_with('/') {
+        return arg.to_string();
+    }
+    if let Some(dir) = cwd {
+        return format!("{}/{arg}", dir.trim_end_matches('/'));
+    }
+    arg.to_string()
+}
+
+/// Normalize lexical `.` / `..` / `//` segments (including `of=`/`if=` operands).
+/// `//`, `/.`, `/*` and `/..` collapse to `/` for deny purposes.
 fn normalize(arg: &str) -> String {
-    let mut s = String::with_capacity(arg.len());
-    for c in arg.chars() {
-        if !(c == '/' && s.ends_with('/')) {
-            s.push(c);
+    if let Some((k, v)) = arg.split_once('=')
+        && matches!(k, "of" | "if")
+    {
+        return format!("{k}={}", normalize(v));
+    }
+    let abs = arg.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in arg.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && *parts.last().unwrap() != ".." {
+                    parts.pop();
+                } else if !abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
         }
     }
-    while s.len() > 1 && s.ends_with('/') {
-        s.pop();
-    }
+    let s = if abs {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    };
     if matches!(s.as_str(), "/*" | "/." | "/.." | "/.*") {
         return "/".into();
     }

@@ -20,9 +20,13 @@ impl Walker {
         match node {
             Node::Simple(cmd) => self.simple(cmd, ctx),
             Node::Pipeline(stages) => {
+                // Each pipeline stage executes in a subshell (or separate context),
+                // so a `cd` inside a pipeline must not overwrite the outer shell's cwd.
+                let saved = self.cwd.clone();
                 for s in stages {
                     self.node(s, ctx);
                 }
+                self.cwd = saved;
             }
             Node::Seq(items) => {
                 for s in items {
@@ -41,14 +45,16 @@ impl Walker {
                 for w in words {
                     self.subs(&w.subs, &fresh);
                 }
-                // A subshell and a function body run in their own directory;
-                // `{ ...; }` and `if`/loops/`case` keep the shell's.
                 let saved = self.cwd.clone();
                 for s in body {
                     self.node(s, &inner);
                 }
                 if matches!(kind, GroupKind::Subshell | GroupKind::Function) {
                     self.cwd = saved;
+                } else if !matches!(kind, GroupKind::Brace) && self.cwd != saved {
+                    // Conditional/loop bodies may or may not execute at runtime;
+                    // do not pretend `cd` inside them deterministically set cwd.
+                    self.cwd = Cwd::Changed;
                 }
             }
         }

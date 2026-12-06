@@ -66,6 +66,9 @@ fn push_path(
         return;
     }
     if raw.starts_with('/') {
+        if has_shell_var_ref(raw) && unsure.is_none() {
+            *unsure = Some(raw.to_string());
+        }
         out.push(Candidate {
             text: raw.to_string(),
             expansion,
@@ -75,6 +78,9 @@ fn push_path(
     if let Some(rest) = raw.strip_prefix('~') {
         if let Some(ix) = rest.find('/') {
             let below = &rest[ix + 1..];
+            if (below.contains("..") || has_shell_var_ref(below)) && unsure.is_none() {
+                *unsure = Some(raw.to_string());
+            }
             if !below.is_empty() {
                 out.push(Candidate {
                     text: below.to_string(),
@@ -90,16 +96,22 @@ fn push_path(
         };
         if name == "HOME" {
             let below = rest.strip_prefix('/').unwrap_or(rest);
+            if (below.contains("..") || has_shell_var_ref(below)) && unsure.is_none() {
+                *unsure = Some(raw.to_string());
+            }
             if !below.is_empty() {
                 out.push(Candidate {
                     text: below.to_string(),
                     expansion,
                 });
             }
-        } else if (rest.is_empty() || rest.starts_with('/')) && unsure.is_none() {
+        } else if unsure.is_none() {
             *unsure = Some(raw.to_string());
         }
         return;
+    }
+    if has_shell_var_ref(raw) && unsure.is_none() {
+        *unsure = Some(raw.to_string());
     }
     if let Some(dir) = cwd {
         out.push(Candidate {
@@ -111,6 +123,29 @@ fn push_path(
         text: raw.to_string(),
         expansion,
     });
+}
+
+/// Whether `s` contains a shell variable expansion (`$NAME` or `${NAME}`).
+/// Ignores AWK positional fields like `$1` and command substitutions `$(...)`.
+fn has_shell_var_ref(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'$' {
+            match bytes.get(i + 1) {
+                Some(b'{') => {
+                    if bytes
+                        .get(i + 2)
+                        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                    {
+                        return true;
+                    }
+                }
+                Some(c) if c.is_ascii_alphabetic() || *c == b'_' => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Split a leading shell variable reference: (`NAME`, rest) for `$NAME` and `${NAME}`.
