@@ -132,7 +132,7 @@ impl RusshTransport {
             .connect_with(conn, non_interactive, connect_timeout)
             .await?;
         let auth = self.authenticate_with(&mut handle, conn, non_interactive);
-        match connect_timeout {
+        let ok = match connect_timeout {
             Some(t) if non_interactive => tokio::time::timeout(t, auth).await.map_err(|_| {
                 TransportError::Permanent(anyhow!(
                     "authentication to {} timed out after {}s",
@@ -142,6 +142,9 @@ impl RusshTransport {
             })??,
             _ => auth.await?,
         };
+        if !ok {
+            return Err(TransportError::Permanent(anyhow!("Authentication failed")));
+        }
 
         let channel = handle
             .channel_open_session()

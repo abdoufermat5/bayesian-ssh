@@ -24,7 +24,7 @@ use crate::services::auth::SSH_AUTH_SOCK;
 pub const SCP_WRAPPER_TEMPLATE: &str = r#"#!/bin/sh
 # bayesian-ssh SCP wrapper for interactive bastions (auto-generated)
 # Translates scp's internal SSH invocation into the bastion --osh scp protocol.
-while ! [ "$1" = "--" ] ; do
+while [ $# -gt 0 ] && ! [ "$1" = "--" ] ; do
     if [ "$1" = "-l" ] ; then
         remoteuser="--user $2"
         shift 2
@@ -57,7 +57,7 @@ pub fn ensure_scp_wrapper() -> Result<PathBuf> {
     use std::io::Write;
 
     let data_dir = bssh_data_dir()?;
-    std::fs::create_dir_all(&data_dir)
+    crate::config::ensure_secure_dir(&data_dir)
         .with_context(|| format!("create data dir {}", data_dir.display()))?;
 
     let wrapper = data_dir.join("scp-wrapper.sh");
@@ -70,8 +70,8 @@ pub fn ensure_scp_wrapper() -> Result<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("chmod +x {}", wrapper.display()))?;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 700 {}", wrapper.display()))?;
     }
 
     tmp.persist(&wrapper)
@@ -110,7 +110,7 @@ fn create_bastion_wrapper(conn: &Connection) -> Result<tempfile::TempPath> {
 
     let bastion = conn.bastion.as_deref().unwrap_or_default();
     let data_dir = bssh_data_dir()?;
-    std::fs::create_dir_all(&data_dir)?;
+    crate::config::ensure_secure_dir(&data_dir)?;
 
     let safe_name: String = bastion
         .chars()
@@ -123,9 +123,7 @@ fn create_bastion_wrapper(conn: &Connection) -> Result<tempfile::TempPath> {
         })
         .collect();
 
-    let template = ensure_scp_wrapper()?;
-    let script = std::fs::read_to_string(&template)?;
-    let script = render_bastion_wrapper(&script, conn);
+    let script = render_bastion_wrapper(SCP_WRAPPER_TEMPLATE, conn);
 
     let mut tmp = tempfile::Builder::new()
         .prefix(&format!("scp-wrapper-{safe_name}-"))
@@ -136,7 +134,7 @@ fn create_bastion_wrapper(conn: &Connection) -> Result<tempfile::TempPath> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))?;
     }
 
     // Close the write fd before `scp` executes the wrapper (avoids ETXTBSY).
@@ -198,17 +196,32 @@ fn build_scp_argv(
 ) -> Result<(Vec<String>, Option<tempfile::TempPath>)> {
     let mut argv: Vec<String> = vec!["scp".into()];
     let mut wrapper_guard = None;
+    let use_legacy_bastion = conn.use_kerberos && conn.bastion.is_some();
 
-    // Use legacy SCP protocol (required for the wrapper).
-    argv.push("-O".into());
+    // Legacy SCP protocol (-O) passes the remote path to the remote shell; only
+    // enable it for interactive Kerberos bastions that require the wrapper, and
+    // POSIX-quote the remote path there to prevent remote shell injection.
+    if use_legacy_bastion {
+        argv.push("-O".into());
+    }
 
     if recursive {
         argv.push("-r".into());
     }
 
-    let remote_spec = format!("{}@{}:{}", conn.user, conn.host, remote_path);
+    let host_spec = if conn.host.contains(':') && !conn.host.starts_with('[') {
+        format!("[{}]", conn.host)
+    } else {
+        conn.host.clone()
+    };
+    let remote_arg = if use_legacy_bastion {
+        crate::services::transport::subprocess_impl::shell_quote(remote_path)
+    } else {
+        remote_path.to_string()
+    };
+    let remote_spec = format!("{}@{}:{}", conn.user, host_spec, remote_arg);
 
-    if conn.use_kerberos && conn.bastion.is_some() {
+    if use_legacy_bastion {
         // Interactive bastion mode — use the wrapper script.
         let wrapper = create_bastion_wrapper(conn)?;
         info!("using SCP bastion wrapper: {}", wrapper.display());
@@ -377,7 +390,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(argv[0], "scp");
-        assert!(argv.contains(&"-O".to_string()));
+        // Direct SCP uses modern SFTP mode (no -O legacy shell path injection).
+        assert!(!argv.contains(&"-O".to_string()));
         assert!(argv.contains(&"-P".to_string()));
         assert!(argv.contains(&"22".to_string()));
         assert!(
