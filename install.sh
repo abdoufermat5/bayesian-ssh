@@ -139,10 +139,10 @@ check_dependencies() {
 # Get latest release info
 get_latest_release() {
     if command -v jq &> /dev/null; then
-        LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | jq -r '.tag_name')
+        LATEST_TAG=$(curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | jq -r '.tag_name')
     else
         # Fallback: /releases/latest redirects to /releases/tag/<latest tag>
-        LATEST_TAG=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")
+        LATEST_TAG=$(curl --proto '=https' --tlsv1.2 -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")
         LATEST_TAG="${LATEST_TAG##*/tag/}"
     fi
 
@@ -183,13 +183,13 @@ fetch_checksums() {
     cd "$TEMP_DIR"
     RELEASE_URL="https://github.com/${REPO}/releases/download/${LATEST_TAG}"
 
-    curl -fsSL -o SHA256SUMS "${RELEASE_URL}/SHA256SUMS" \
+    curl --proto '=https' --tlsv1.2 -fsSL -o SHA256SUMS "${RELEASE_URL}/SHA256SUMS" \
         || die "could not download SHA256SUMS for ${LATEST_TAG}"
 
     # Without cosign the checksums are still enforced, but their provenance
     # cannot be verified.
     if command -v cosign &> /dev/null; then
-        curl -fsSL -o SHA256SUMS.sigstore.json "${RELEASE_URL}/SHA256SUMS.sigstore.json" \
+        curl --proto '=https' --tlsv1.2 -fsSL -o SHA256SUMS.sigstore.json "${RELEASE_URL}/SHA256SUMS.sigstore.json" \
             || die "could not download SHA256SUMS.sigstore.json for ${LATEST_TAG}"
         if ! cosign verify-blob \
             --bundle SHA256SUMS.sigstore.json \
@@ -214,7 +214,7 @@ download_asset() {
     # A progress bar on a terminal: the desktop binary is large.
     [ -t 2 ] && progress=(--progress-bar)
     info "${asset}"
-    if ! curl -fSL "${progress[@]}" -o "$dest" "${RELEASE_URL}/${asset}"; then
+    if ! curl --proto '=https' --tlsv1.2 -fSL "${progress[@]}" -o "$dest" "${RELEASE_URL}/${asset}"; then
         die "${LATEST_TAG} has no ${asset} download" \
             "See https://github.com/${REPO}/releases for what is available."
     fi
@@ -268,7 +268,7 @@ install_gui() {
     # does not follow. The icon is not in SHA256SUMS, so verify its PNG magic bytes.)
     local icon_url="https://raw.githubusercontent.com/${REPO}/${LATEST_TAG}/crates/gui/icons/128x128.png"
     local icon_file="${TEMP_DIR}/${GUI_NAME}.png"
-    if curl -fsSL -o "$icon_file" "$icon_url" \
+    if curl --proto '=https' --tlsv1.2 -fsSL -o "$icon_file" "$icon_url" \
         && [ "$(head -c 8 "$icon_file" | od -An -tx1 | tr -d ' \n')" = "89504e470d0a1a0a" ]; then
         $SUDO_CMD install -Dm644 "$icon_file" "/usr/share/icons/hicolor/128x128/apps/${GUI_NAME}.png"
     else
