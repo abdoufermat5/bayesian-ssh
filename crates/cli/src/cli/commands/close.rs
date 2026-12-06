@@ -274,7 +274,7 @@ fn cleanup_stale_sessions(db: &Database, config: &AppConfig) -> Result<()> {
     if config.recording.retention_days > 0 {
         let pruned = db.prune_recordings(config.recording.retention_days)?;
         for path in &pruned {
-            if let Err(e) = std::fs::remove_file(path)
+            if let Err(e) = crate::services::recording::remove_recording_file_safe(config, path)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
                 tracing::warn!("Failed to delete expired recording '{path}': {e}");

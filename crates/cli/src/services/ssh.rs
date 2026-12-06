@@ -233,7 +233,8 @@ impl SshService {
             {
                 Ok(paths) => {
                     for p in paths {
-                        if let Err(e) = std::fs::remove_file(&p)
+                        if let Err(e) =
+                            crate::services::recording::remove_recording_file_safe(&self.config, &p)
                             && e.kind() != std::io::ErrorKind::NotFound
                         {
                             warn!("Failed to remove expired recording '{p}': {e}");

@@ -92,14 +92,15 @@ pub fn plan(
         if let Some(&existing) = existing_by_ext.get(host.external_id.as_str()) {
             let mut updated = existing.clone();
             updated.host = host.host.clone();
-            if let Some(port) = host.port {
-                updated.port = port;
-            }
-            if let Some(user) = &host.user {
-                updated.user = user.clone();
-            }
-            if let Some(key) = &host.key_path {
-                updated.key_path = Some(key.clone());
+            if let Some(port) = host.port { updated.port = port; }
+            if let Some(user) = &host.user { updated.user = user.clone(); }
+            if let Some(key) = &host.key_path { updated.key_path = Some(key.clone()); }
+            if authoritative {
+                (updated.bastion, updated.bastion_user, updated.use_kerberos) =
+                    (host.bastion.clone(), host.bastion_user.clone(), host.use_kerberos);
+            } else {
+                if host.bastion.is_some() { updated.bastion = host.bastion.clone(); }
+                if host.bastion_user.is_some() { updated.bastion_user = host.bastion_user.clone(); }
             }
             for tag in &host.tags {
                 if let Some(tag) = Connection::normalize_tag(tag)
@@ -151,13 +152,9 @@ pub fn plan(
         }
 
         let probe = Connection {
-            key_path: host.key_path.clone(),
-            ..Connection::new(
-                name.clone(),
-                host.host.clone(),
-                host.user.clone().unwrap_or_else(|| "inventory".to_string()),
-                host.port.unwrap_or(22),
-            )
+            key_path: host.key_path.clone(), bastion: host.bastion.clone(),
+            bastion_user: host.bastion_user.clone(), use_kerberos: host.use_kerberos,
+            ..Connection::new(name.clone(), host.host.clone(), host.user.clone().unwrap_or_else(|| "inventory".to_string()), host.port.unwrap_or(22))
         };
         if let Err(reason) = probe.validate() {
             plan.invalid.push((name, reason.to_string()));

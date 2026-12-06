@@ -188,6 +188,8 @@ pub async fn execute_copy(config: AppConfig, target: String, key: Option<String>
     let conn = database
         .connection_or_alias(&target)?
         .ok_or_else(|| anyhow!("Connection '{}' not found", target))?;
+    conn.validate()?;
+    crate::services::pending::ensure_cleared(&conn)?;
 
     let pub_key_path = if let Some(k) = key {
         let p = PathBuf::from(&k);
@@ -241,6 +243,12 @@ pub async fn execute_copy(config: AppConfig, target: String, key: Option<String>
     if let Some(sock) = &config.auth.agent_socket {
         cmd.env(crate::services::auth::SSH_AUTH_SOCK, sock);
     }
+    cmd.arg("-o").arg(format!(
+        "StrictHostKeyChecking={}",
+        crate::services::transport::subprocess_impl::ssh_strict_host_key_value(
+            &config.transport.strict_host_key_checking
+        )
+    ));
     cmd.arg("-p").arg(conn.port.to_string());
     if let Some(bastion) = &conn.bastion {
         let bu = conn.bastion_user.as_deref().unwrap_or(&conn.user);

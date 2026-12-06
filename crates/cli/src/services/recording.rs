@@ -54,6 +54,40 @@ pub fn recording_path(config: &AppConfig, session_id: Uuid) -> PathBuf {
     recordings_dir(config).join(format!("{session_id}.cast"))
 }
 
+/// Remove a recording file only if it is a regular `.cast` file directly inside
+/// `recordings_dir(config)` (never follows symlinks or traverses outside).
+pub fn remove_recording_file_safe(config: &AppConfig, raw_path: &str) -> std::io::Result<()> {
+    let p = Path::new(raw_path);
+    if p.extension().and_then(|e| e.to_str()) != Some("cast")
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to delete recording path outside recordings directory",
+        ));
+    }
+    let meta = std::fs::symlink_metadata(p)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to delete non-regular recording path",
+        ));
+    }
+    let allowed_dir = std::fs::canonicalize(recordings_dir(config))?;
+    let parent = p
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "missing parent"))
+        .and_then(std::fs::canonicalize)?;
+    if parent != allowed_dir {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to delete recording outside recordings directory",
+        ));
+    }
+    std::fs::remove_file(p)
+}
+
 #[derive(Serialize)]
 struct CastHeader<'a> {
     version: u8,
