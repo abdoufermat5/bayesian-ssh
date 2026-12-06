@@ -151,7 +151,7 @@ fn agent_script_runs_against_fake_tools() {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&home), 0o700);
-        assert_eq!(mode(&home.join(".local/bin")), 0o700);
+        assert_eq!(mode(&home.join(".local/bin")), 0o755);
     }
 }
 
@@ -270,19 +270,14 @@ fn trust_installs_the_ca_principals_and_reloads() {
     assert!(out.contains("sshd reloaded"));
     assert_eq!(b.read("bssh_ai_ca.pub"), format!("{}\n", ca_line()));
     assert_eq!(b.read("bssh_ai_principals/bssh-agent"), "bssh-agent\n");
-    let drop_in = b.read("sshd_config.d/50-bssh-ai.conf");
-    assert!(drop_in.contains(&format!("TrustedUserCAKeys {}/bssh_ai_ca.pub", b.ssh())));
     let cfg = b.read("sshd_config");
-    assert!(
-        cfg.starts_with(&format!("Include {}/sshd_config.d/*.conf\n", b.ssh())),
-        "{cfg}"
-    );
     assert!(
         cfg.contains("Port 22\nPermitRootLogin no\n"),
         "existing settings are kept"
     );
     let block = cfg.split("# bssh-ai begin").nth(1).expect("our block");
     assert!(block.contains("Match User bssh-agent"));
+    assert!(block.contains(&format!("TrustedUserCAKeys {}/bssh_ai_ca.pub", b.ssh())));
     assert!(block.contains(&format!(
         "AuthorizedPrincipalsFile {}/bssh_ai_principals/%u",
         b.ssh()

@@ -74,8 +74,10 @@ done
 H=$(getent passwd "$U" | cut -d: -f6)
 G=$(id -gn "$U")
 mkdir -p "$H/.local/bin" "$H/backups"
-chown "$U:$G" "$H" "$H/.local" "$H/.local/bin" "$H/backups"
-chmod 0700 "$H" "$H/.local" "$H/.local/bin" "$H/backups"
+chown "$U:$G" "$H" "$H/backups"
+chown root:root "$H/.local" "$H/.local/bin"
+chmod 0700 "$H" "$H/backups"
+chmod 0755 "$H/.local" "$H/.local/bin"
 echo "ready: $H"
 "#
     .replace("@HOME@", &shell_quote(home))
@@ -151,20 +153,13 @@ printf 'bssh-agent\n' > "$PRINC_DIR/bssh-agent"
 chmod 0755 "$PRINC_DIR"
 chmod 0644 "$PRINC_DIR/bssh-agent"
 
-mkdir -p "$DROPIN_DIR"
-if [ "$EXTERNAL" = 0 ]; then
-  printf '%s\n' '# Managed by bssh ai ca trust.' "TrustedUserCAKeys $CA_FILE" > "$DROPIN"
-  chmod 0644 "$DROPIN"
-fi
-if [ "$EXTERNAL" = 0 ] && ! grep -qiE '^[[:space:]]*Include[[:space:]].*sshd_config\.d' "$CFG"; then
-  cp -p "$CFG" "$CFG.bssh-new"
-  { printf 'Include %s/*.conf\n' "$DROPIN_DIR"; cat "$CFG"; } > "$CFG.bssh-new"
-  mv "$CFG.bssh-new" "$CFG"
-fi
 if ! grep -qF '# bssh-ai begin' "$CFG"; then
   {
     printf '\n# bssh-ai begin (bssh ai ca trust): principal bssh-agent may log in as bssh-agent only\n'
     printf 'Match User bssh-agent\n'
+    if [ "$EXTERNAL" = 0 ]; then
+      printf '    TrustedUserCAKeys %s\n' "$CA_FILE"
+    fi
     printf '    AuthorizedPrincipalsFile %s/%%u\n' "$PRINC_DIR"
     printf '# bssh-ai end\n'
   } >> "$CFG"
