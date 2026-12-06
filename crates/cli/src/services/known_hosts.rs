@@ -55,10 +55,19 @@ pub enum CheckResult {
 struct KnownEntry {
     /// Raw marker field (e.g. `@revoked`, `@cert-authority`) — empty if absent.
     marker: String,
-    /// Canonical host patterns for matching (already decoded if hashed).
+    /// Positive canonical host patterns for matching (already decoded if hashed).
     patterns: Vec<HostPattern>,
+    /// Negated (`!pattern`) exclusions: if any matches, the entry does not apply.
+    negated: Vec<HostPattern>,
     key_type: String,
     key_bytes: Vec<u8>,
+}
+
+impl KnownEntry {
+    fn matches_host(&self, canonical_host: &str) -> bool {
+        self.patterns.iter().any(|p| p.matches(canonical_host))
+            && !self.negated.iter().any(|p| p.matches(canonical_host))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -221,8 +230,9 @@ fn load_entries_with_hit(path: &Path) -> Result<Option<LoadedEntries>, KnownHost
 }
 
 fn canonical_hostport(host: &str, port: u16) -> String {
+    let host = host.to_ascii_lowercase();
     if port == 22 {
-        host.to_string()
+        host
     } else {
         format!("[{host}]:{port}")
     }
@@ -231,7 +241,7 @@ fn canonical_hostport(host: &str, port: u16) -> String {
 fn hmac_sha1_matches(salt: &[u8], expected_hash: &[u8], data: &[u8]) -> bool {
     let mut mac = HmacSha1::new_from_slice(salt).expect("HMAC accepts any key length");
     mac.update(data);
-    mac.finalize().into_bytes().as_slice() == expected_hash
+    mac.verify_slice(expected_hash).is_ok()
 }
 
 /// Minimal glob: only `*` wildcard (no `?`, no charset).
@@ -269,10 +279,18 @@ fn parse_entry(line: &str) -> Option<KnownEntry> {
     let key_b64 = parts.next()?;
     let key_bytes = B64.decode(key_b64).ok()?;
 
-    let patterns = host_field
-        .split(',')
-        .filter_map(|p| parse_host_pattern(p.trim()))
-        .collect::<Vec<_>>();
+    let mut patterns = Vec::new();
+    let mut negated = Vec::new();
+    for raw in host_field.split(',') {
+        let trimmed = raw.trim();
+        if let Some(neg) = trimmed.strip_prefix('!') {
+            if let Some(p) = parse_host_pattern(neg) {
+                negated.push(p);
+            }
+        } else if let Some(p) = parse_host_pattern(trimmed) {
+            patterns.push(p);
+        }
+    }
 
     if patterns.is_empty() {
         return None;
@@ -281,12 +299,16 @@ fn parse_entry(line: &str) -> Option<KnownEntry> {
     Some(KnownEntry {
         marker,
         patterns,
+        negated,
         key_type,
         key_bytes,
     })
 }
 
 fn parse_host_pattern(pattern: &str) -> Option<HostPattern> {
+    if pattern.is_empty() {
+        return None;
+    }
     if let Some(rest) = pattern.strip_prefix("|1|") {
         // |1|base64-salt|base64-hash
         let mut it = rest.splitn(2, '|');
@@ -294,12 +316,7 @@ fn parse_host_pattern(pattern: &str) -> Option<HostPattern> {
         let hash = B64.decode(it.next()?).ok()?;
         Some(HostPattern::Hashed { salt, hash })
     } else {
-        // strip negation prefix `!` — we don't support deny patterns but skip gracefully
-        if pattern.starts_with('!') {
-            None
-        } else {
-            Some(HostPattern::Plain(pattern.to_string()))
-        }
+        Some(HostPattern::Plain(pattern.to_ascii_lowercase()))
     }
 }
 
@@ -347,8 +364,9 @@ pub fn check(
     // later in the file must still win over an earlier match.
     let mut known_good = false;
     let mut stored_fp: Option<String> = None;
+    let mut other_type_fp: Option<String> = None;
     for entry in entries.iter() {
-        if !entry.patterns.iter().any(|p| p.matches(&canonical)) {
+        if !entry.matches_host(&canonical) {
             continue;
         }
 
@@ -361,18 +379,22 @@ pub fn check(
             // `@cert-authority` lines hold CA keys, not host keys; host
             // certificates are not supported, so they neither vouch for nor
             // contradict a plain host key.
-            "" if entry.key_type == key_type => {
-                if entry.key_bytes == key_bytes {
-                    known_good = true;
-                } else if stored_fp.is_none() {
-                    stored_fp = Some(fingerprint_sha256(&entry.key_bytes));
+            "" => {
+                if entry.key_type == key_type {
+                    if entry.key_bytes == key_bytes {
+                        known_good = true;
+                    } else if stored_fp.is_none() {
+                        stored_fp = Some(fingerprint_sha256(&entry.key_bytes));
+                    }
+                } else if other_type_fp.is_none() {
+                    other_type_fp = Some(fingerprint_sha256(&entry.key_bytes));
                 }
             }
             _ => {}
         }
     }
 
-    Ok(match (known_good, stored_fp) {
+    Ok(match (known_good, stored_fp.or(other_type_fp)) {
         (true, _) => CheckResult::KnownGood,
         (false, Some(stored_fp)) => CheckResult::Mismatch {
             stored_fp,
@@ -399,6 +421,18 @@ pub fn append(
     key_type: &str,
     key_bytes: &[u8],
 ) -> Result<(), KnownHostsError> {
+    if hostname.is_empty()
+        || key_type.is_empty()
+        || hostname
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == ',')
+        || key_type.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(KnownHostsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid hostname or key type for known_hosts entry",
+        )));
+    }
     // Ensure parent directory exists (0700, as OpenSSH expects for ~/.ssh)
     if let Some(parent) = path.parent() {
         use std::os::unix::fs::DirBuilderExt;
@@ -408,10 +442,14 @@ pub fn append(
             .create(parent)?;
     }
 
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts.open(path)?;
     let host_field = canonical_hostport(hostname, port);
     let key_b64 = B64.encode(key_bytes);
     writeln!(file, "{host_field} {key_type} {key_b64}")?;
