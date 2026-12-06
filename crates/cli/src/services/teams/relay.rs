@@ -236,7 +236,7 @@ impl RelayEndpoint {
                     tracing::warn!("ignoring a decision from an unpinned device");
                     continue;
                 };
-                if m.kind != RelayKind::Decision || m.request_id != relay_request_id {
+                if m.team_id != self.team_id || m.kind != RelayKind::Decision || m.request_id != relay_request_id || m.expires_at <= Utc::now() {
                     continue;
                 }
                 let plain = match crypto::open_relay(&m, self.device_id, &self.keys, &peer.ed25519)
@@ -262,8 +262,8 @@ impl RelayEndpoint {
                     });
                 }
                 if !approved.iter().any(|(acct, _)| *acct == peer.account_id) {
+                    grant = if approved.is_empty() { d.grant } else if grant == d.grant { grant } else { None };
                     approved.push((peer.account_id, peer.label.clone()));
-                    grant = grant.or(d.grant);
                 }
                 if approved.len() >= needed {
                     return Ok(Verdict::Approved {
@@ -295,28 +295,23 @@ impl RelayEndpoint {
             .await
             .context("fetching approval requests")?;
         let mut out = Vec::new();
+        let now = Utc::now();
         for env in poll.messages {
             let m = env.message;
+            if m.team_id != self.team_id || m.kind != RelayKind::Request || m.expires_at <= now { continue; }
             let Some(sender) = senders.iter().find(|p| p.device_id == m.sender_device_id) else {
                 tracing::warn!("ignoring a request from an unknown device");
                 continue;
             };
-            let Ok(plain) = crypto::open_relay(&m, self.device_id, &self.keys, &sender.ed25519)
-            else {
+            let Ok(plain) = crypto::open_relay(&m, self.device_id, &self.keys, &sender.ed25519) else {
                 tracing::warn!("ignoring a request that does not verify");
                 continue;
             };
-            let Ok(payload) = serde_json::from_slice::<RelayRequestPayload>(&plain) else {
-                continue;
-            };
+            let Ok(payload) = serde_json::from_slice::<RelayRequestPayload>(&plain) else { continue; };
             out.push(IncomingRequest {
-                seq: env.seq,
-                message_id: m.message_id,
-                relay_request_id: m.request_id,
-                sender: sender.clone(),
-                expires_at: m.expires_at,
-                request_hash: request_hash(&plain),
-                payload,
+                seq: env.seq, message_id: m.message_id, relay_request_id: m.request_id,
+                sender: sender.clone(), expires_at: m.expires_at,
+                request_hash: request_hash(&plain), payload,
             });
         }
         Ok((out, poll.next))
@@ -325,17 +320,16 @@ impl RelayEndpoint {
     /// Admin side: decisions already taken on requests (by any admin), so a
     /// pending list can hide what is done.
     pub async fn seen_decisions(&self, approvers: &[Peer]) -> Result<BTreeSet<(Uuid, Uuid)>> {
-        let poll = self
-            .transport
-            .poll_relay(self.team_id, Some(RelayKind::Decision), None, 0, 0)
-            .await?;
+        let poll = self.transport.poll_relay(self.team_id, Some(RelayKind::Decision), None, 0, 0).await?;
         let mut out = BTreeSet::new();
+        let now = Utc::now();
         for env in poll.messages {
             let m = env.message;
-            let Some(p) = approvers.iter().find(|p| p.device_id == m.sender_device_id) else {
-                continue;
-            };
-            if crypto::open_relay(&m, self.device_id, &self.keys, &p.ed25519).is_ok() {
+            if m.team_id != self.team_id || m.kind != RelayKind::Decision || m.expires_at <= now { continue; }
+            let Some(p) = approvers.iter().find(|p| p.device_id == m.sender_device_id) else { continue; };
+            if let Ok(plain) = crypto::open_relay(&m, self.device_id, &self.keys, &p.ed25519)
+                && serde_json::from_slice::<RelayDecisionPayload>(&plain).is_ok()
+            {
                 out.insert((m.request_id, p.account_id));
             }
         }
