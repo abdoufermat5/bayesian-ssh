@@ -17,7 +17,8 @@ pub use ai::{
 };
 pub use keys::{DeviceKeys, TeamKey, fingerprint, sign_with, verify_with};
 pub use vault::{
-    open_entry, seal_entry, sign_audit_event, unwrap_team_key, verify_audit_event, wrap_team_key,
+    open_entry, seal_entry, sign_audit_event, unwrap_team_key, verify_audit_event,
+    verify_entry_signature, wrap_team_key,
 };
 
 use aes_gcm::aead::{Aead, Payload};

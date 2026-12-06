@@ -185,12 +185,22 @@ impl<'a> Session<'a> {
     pub(super) async fn team_keys(&self, team_id: Uuid, current: u32) -> Result<Vec<TeamKey>> {
         let local = self.local_team(team_id)?;
         let incoming = self.client.keys(team_id).await?;
-        self.store.accept_wrapped_keys(
+        // Verify and unwrap fresh server wraps against the pinned trust root
+        // BEFORE persisting them, so a forged wrap cannot poison local storage.
+        let stored = self.store.wrapped_keys(team_id)?;
+        let fresh = super::super::codec::check_incoming_keys(
             team_id,
             self.identity.device_id,
+            &stored,
             &incoming,
             Some(current),
         )?;
+        for w in &fresh {
+            super::super::crypto::unwrap_team_key(w, &self.keys, &local.trust_root_ed25519)?;
+        }
+        if !fresh.is_empty() {
+            self.store.save_wrapped_keys(team_id, &fresh)?;
+        }
         let wrapped = self.store.wrapped_keys(team_id)?;
         if wrapped.is_empty() {
             return Ok(Vec::new());

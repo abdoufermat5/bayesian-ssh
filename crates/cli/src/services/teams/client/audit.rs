@@ -75,7 +75,7 @@ where
     Fut: std::future::Future<Output = ClientResult<Vec<AuditRecord>>>,
     E: FnMut(Vec<AuditRecord>) -> bool,
 {
-    let page_size = first.limit.unwrap_or(DEFAULT_AUDIT_PAGE).max(1) as usize;
+    let page_size = first.limit.unwrap_or(DEFAULT_AUDIT_PAGE).clamp(1, 1000) as usize;
     let mut query = first;
     loop {
         let page = fetch(query.clone()).await?;

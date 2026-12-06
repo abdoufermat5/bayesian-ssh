@@ -36,6 +36,12 @@ pub trait VaultCodec {
     /// member). Entries from unknown authors are rejected on pull.
     fn knows_author(&self, device_id: Uuid) -> bool;
 
+    /// Verify the author's signature on a pulled entry before persisting it.
+    fn verify_signature(&self, entry: &EncryptedEntry) -> Result<()> {
+        let _ = entry;
+        Ok(())
+    }
+
     /// Encrypt `plaintext` as the detail of `event` under the team's audit
     /// key (bssh AI events). Only the production codec supports it.
     fn seal_audit_detail(&self, event: &AuditEvent, plaintext: &[u8]) -> Result<AuditDetail> {
@@ -242,6 +248,14 @@ impl VaultCodec for CryptoCodec {
 
     fn knows_author(&self, device_id: Uuid) -> bool {
         self.author_keys.contains_key(&device_id)
+    }
+
+    fn verify_signature(&self, entry: &EncryptedEntry) -> Result<()> {
+        let author = self
+            .author_keys
+            .get(&entry.author_device_id)
+            .ok_or_else(|| anyhow!("unknown author device {}", entry.author_device_id))?;
+        Ok(crypto::verify_entry_signature(self.team_id, entry, author)?)
     }
 
     fn seal_audit_detail(&self, event: &AuditEvent, plaintext: &[u8]) -> Result<AuditDetail> {

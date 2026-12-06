@@ -123,6 +123,22 @@ pub fn seal_entry(
     Ok(entry)
 }
 
+/// Verify the author's Ed25519 signature over `entry` without decrypting it.
+pub fn verify_entry_signature(
+    team_id: Uuid,
+    entry: &EncryptedEntry,
+    author_ed25519: &PublicKey32,
+) -> Result<()> {
+    if !verify(
+        author_ed25519,
+        &layout::entry_signing_bytes(team_id, entry),
+        &entry.signature,
+    ) {
+        return Err(TeamsCryptoError::BadSignature);
+    }
+    Ok(())
+}
+
 /// Verify the author's signature, then decrypt. `key` must match
 /// `entry.key_version`.
 pub fn open_entry(
@@ -131,13 +147,7 @@ pub fn open_entry(
     entry: &EncryptedEntry,
     author_ed25519: &PublicKey32,
 ) -> Result<VaultPayload> {
-    if !verify(
-        author_ed25519,
-        &layout::entry_signing_bytes(team_id, entry),
-        &entry.signature,
-    ) {
-        return Err(TeamsCryptoError::BadSignature);
-    }
+    verify_entry_signature(team_id, entry, author_ed25519)?;
     if key.key_version != entry.key_version {
         return Err(TeamsCryptoError::Malformed("entry (key version mismatch)"));
     }

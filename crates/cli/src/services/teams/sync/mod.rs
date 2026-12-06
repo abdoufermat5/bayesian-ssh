@@ -198,6 +198,8 @@ impl<'a, T: TeamsTransport + ?Sized, C: VaultCodec + ?Sized> SyncEngine<'a, T, C
             };
             let reason = if !self.codec.knows_author(e.author_device_id) {
                 Some(format!("unknown author device {}", e.author_device_id))
+            } else if let Err(err) = self.codec.verify_signature(e) {
+                Some(format!("invalid entry signature: {err}"))
             } else if have > 0 && e.revision == have {
                 // Re-delivery of what we hold (e.g. our own accepted push).
                 match &stored {
@@ -364,6 +366,20 @@ impl<'a, T: TeamsTransport + ?Sized, C: VaultCodec + ?Sized> SyncEngine<'a, T, C
             if batch.is_empty() {
                 return Ok(());
             }
+            // Keep serialized request well under the 1 MiB server body limit so
+            // large AI-detail events cannot wedge the sequential audit chain.
+            const MAX_AUDIT_BATCH_BYTES: usize = 512 * 1024;
+            let mut send_batch = Vec::with_capacity(batch.len());
+            let mut approx_bytes = 64usize;
+            for event in batch {
+                let sz = serde_json::to_vec(&event).map(|v| v.len() + 2).unwrap_or(512);
+                if !send_batch.is_empty() && approx_bytes + sz > MAX_AUDIT_BATCH_BYTES {
+                    break;
+                }
+                approx_bytes += sz;
+                send_batch.push(event);
+            }
+            let batch = send_batch;
             let resp = match self
                 .transport
                 .ingest_audit(
@@ -410,6 +426,7 @@ impl<'a, T: TeamsTransport + ?Sized, C: VaultCodec + ?Sized> SyncEngine<'a, T, C
 /// Same sealed edit, ignoring the server-assigned revision.
 fn same_content(a: &EncryptedEntry, b: &EncryptedEntry) -> bool {
     a.entry_id == b.entry_id
+        && a.base_revision == b.base_revision
         && a.author_device_id == b.author_device_id
         && a.key_version == b.key_version
         && a.nonce == b.nonce
