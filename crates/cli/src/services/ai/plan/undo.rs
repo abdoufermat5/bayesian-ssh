@@ -80,9 +80,17 @@ pub async fn undo(ctx: &Arc<RunContext>, change_id: &str) -> ToolResult {
     for h in plan_hosts(&plan) {
         conns.insert(h.clone(), ctx.resolve_host(&h).await?);
     }
-    let facts0 = match plan_hosts(&plan).first().and_then(|h| conns.get(h)) {
-        Some(c) => ctx.facts(c).await,
-        None => HostFacts::default(),
+    let all_facts: Vec<HostFacts> = {
+        let mut out = Vec::new();
+        for h in plan_hosts(&plan) {
+            if let Some(c) = conns.get(&h) {
+                out.push(ctx.facts(c).await);
+            }
+        }
+        if out.is_empty() {
+            out.push(HostFacts::default());
+        }
+        out
     };
     let analyses: Vec<Option<Analysis>> = undo_plan
         .steps
@@ -96,21 +104,38 @@ pub async fn undo(ctx: &Arc<RunContext>, change_id: &str) -> ToolResult {
         .collect();
     // Before asking: a human must never approve work the budget then refuses.
     ctx.consume_change()?;
-    match ctx.decide_only(&call, None, &facts0)? {
-        Decision::Allow { .. } => {}
-        Decision::Deny { reason } => {
-            ctx.note_denial(&reason);
-            return Err(ToolError::Denied(reason));
+    // Evaluate policy across EVERY host touched by the plan and enforce the strictest outcome/tier.
+    let mut strictest_tier: Option<crate::services::ai::types::Tier> = None;
+    for f in &all_facts {
+        let per_host_call = ctx.new_call(
+            call.tool,
+            (!f.name.is_empty()).then_some(f.name.as_str()),
+            None,
+            None,
+            call.args.clone(),
+        );
+        match ctx.decide_only(&per_host_call, None, f)? {
+            Decision::Allow { .. } => {}
+            Decision::Deny { reason } => {
+                ctx.note_denial(&reason);
+                return Err(ToolError::Denied(reason));
+            }
+            Decision::Ask { tier, .. } => {
+                strictest_tier = Some(match strictest_tier {
+                    Some(prev) => prev.max(tier),
+                    None => tier,
+                });
+            }
         }
-        Decision::Ask { tier, .. } => {
-            let subject = ApprovalSubject::Plan {
-                plan: undo_plan.clone(),
-                plan_hash: undo_hash.clone(),
-                analyses,
-            };
-            ctx.request_approval(tier, subject, &undo_plan.title)
-                .await?;
-        }
+    }
+    if let Some(tier) = strictest_tier {
+        let subject = ApprovalSubject::Plan {
+            plan: undo_plan.clone(),
+            plan_hash: undo_hash.clone(),
+            analyses,
+        };
+        ctx.request_approval(tier, subject, &undo_plan.title)
+            .await?;
     }
 
     let mut undone: Vec<String> = Vec::new();

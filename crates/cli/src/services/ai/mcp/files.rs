@@ -82,6 +82,7 @@ pub trait FileAccess: Send + Sync {
         dest: &Path,
         max_bytes: u64,
     ) -> Result<ArtifactDownload> {
+        crate::services::pending::ensure_cleared(conn)?;
         artifact::download_by_reads(self, conn, path, dest, max_bytes).await
     }
 }
@@ -307,6 +308,7 @@ impl FileAccess for SftpFiles {
         offset: u64,
         max_bytes: usize,
     ) -> Result<FileRead> {
+        crate::services::pending::ensure_cleared(conn)?;
         if self.via_subprocess(conn) {
             return self.read_exec(conn, path, offset, max_bytes).await;
         }
@@ -320,6 +322,7 @@ impl FileAccess for SftpFiles {
         data: &[u8],
         mode: Option<u32>,
     ) -> Result<()> {
+        crate::services::pending::ensure_cleared(conn)?;
         if self.via_subprocess(conn) {
             return self.write_exec(conn, path, data, mode).await;
         }
@@ -353,6 +356,7 @@ impl FileAccess for SftpFiles {
         dest: &Path,
         max_bytes: u64,
     ) -> Result<ArtifactDownload> {
+        crate::services::pending::ensure_cleared(conn)?;
         if self.via_subprocess(conn) {
             // One `stat`, then large windows: two `ssh` runs per 256 KiB made a 10 MiB
             // artifact cost 80 connections.

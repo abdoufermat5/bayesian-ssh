@@ -237,12 +237,17 @@ impl DefaultPolicyEngine {
                     reason: "tunnel: closing an active tunnel is allowed".into(),
                 };
             }
-            ToolName::Observe | ToolName::SearchLogs => {
+            ToolName::Observe => {
                 return Decision::Allow {
                     reason: "read: observe tools run read-only commands".into(),
                 };
             }
-            ToolName::ReadFile | ToolName::FetchArtifact => {
+            ToolName::SearchLogs if call.path.is_none() => {
+                return Decision::Allow {
+                    reason: "read: journalctl log query is read-only".into(),
+                };
+            }
+            ToolName::SearchLogs | ToolName::ReadFile | ToolName::FetchArtifact => {
                 let tool_name = super::super::mcp::tools::name_str(call.tool);
                 return match &call.path {
                     Some(p) if path_matches_any(&policy.read_paths, p).is_some() => {

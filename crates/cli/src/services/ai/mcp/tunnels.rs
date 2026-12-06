@@ -131,6 +131,7 @@ impl TunnelOpener for TransportTunnelOpener {
         remote_host: &str,
         remote_port: u16,
     ) -> Result<OpenedTunnel> {
+        crate::services::pending::ensure_cleared(conn)?;
         let via_subprocess = matches!(pick_kind(conn, &self.config), TransportKind::Subprocess);
         let mut last_err = None;
         for _ in 0..3 {

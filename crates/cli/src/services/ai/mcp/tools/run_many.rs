@@ -59,13 +59,52 @@ pub(super) async fn run_many(ctx: &Arc<RunContext>, a: RunManyArgs) -> ToolResul
         None,
         json!({ "tag": a.tag, "hosts": names, "command": a.command }),
     );
+    // Check every individual host's policy decision so host-name rules
+    // (such as `two_person_hosts`) cannot be bypassed by `aggregate_facts`'s empty name.
+    let mut strictest_tier: Option<crate::services::ai::types::Tier> = None;
+    let mut ask_reason: Option<String> = None;
+    for f in &facts_per_host {
+        let per_host_call = ctx.new_call(
+            ToolName::RunMany,
+            Some(f.name.as_str()),
+            Some(a.command.clone()),
+            None,
+            call.args.clone(),
+        );
+        match ctx.decide_only(&per_host_call, Some(&analysis), f)? {
+            crate::services::ai::types::Decision::Allow { .. } => {}
+            crate::services::ai::types::Decision::Deny { reason } => {
+                ctx.note_denial(&reason);
+                return Err(ToolError::Denied(reason));
+            }
+            crate::services::ai::types::Decision::Ask { tier, reason } => {
+                let replace = strictest_tier.is_none_or(|prev| tier > prev);
+                if replace {
+                    strictest_tier = Some(tier);
+                    ask_reason = Some(reason);
+                }
+            }
+        }
+    }
     let unenforced = facts.enforcement.jail == JailKind::None && !analysis.is_read_only();
     let force = unenforced.then_some(
         "analyzer: not provably read-only, and at least one host has no read-only jail to \
          stop writes",
     );
-    ctx.authorize_or_ask(&call, Some(&analysis), &facts, force)
-        .await?;
+    if let Some(tier) = strictest_tier {
+        let reason = force
+            .map(str::to_string)
+            .or(ask_reason)
+            .unwrap_or_else(|| "run_many requires approval".into());
+        let subject = crate::services::ai::types::ApprovalSubject::Call {
+            call: call.clone(),
+            analysis: Some(analysis.clone()),
+        };
+        ctx.request_approval(tier, subject, &reason).await?;
+    } else {
+        ctx.authorize_or_ask(&call, Some(&analysis), &facts, force)
+            .await?;
+    }
 
     let progress = current_progress_token();
     let mut set = tokio::task::JoinSet::new();

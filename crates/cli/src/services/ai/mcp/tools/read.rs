@@ -262,6 +262,30 @@ pub(super) async fn search_logs(ctx: &Arc<RunContext>, a: SearchLogsArgs) -> Too
     }
     let conn = ctx.resolve_host(&a.host).await?;
     let facts = ctx.facts(&conn).await;
+    let call = if let Some(requested) = path.as_deref() {
+        let normalized = normalize_path(requested)
+            .map_err(|why| ctx.deny_call(&call, &format!("{requested}: {why}")))?;
+        let resolved = match resolve_path(ctx, &conn, &normalized).await {
+            Ok(p) => p,
+            Err(why) => return Err(ctx.deny_call(&call, &format!("{requested}: {why}"))),
+        };
+        let resolved_call = ctx.new_call(
+            ToolName::SearchLogs,
+            Some(&a.host),
+            Some(cmd.clone()),
+            Some(resolved.clone()),
+            json!({ "host": a.host, "source": a.source, "resolved_path": resolved, "pattern": a.pattern, "since": a.since, "lines": lines }),
+        );
+        if let Some(why) = ctx.path_denied(&resolved) {
+            return Err(ctx.deny_call(
+                &resolved_call,
+                &format!("{resolved} (from {requested}): {why}"),
+            ));
+        }
+        resolved_call
+    } else {
+        call
+    };
     ctx.authorize(&call, None, &facts).await?;
     let mode = RunContext::read_mode(&facts);
     let jailed = mode.is_jailed();

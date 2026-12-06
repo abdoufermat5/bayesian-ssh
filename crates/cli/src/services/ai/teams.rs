@@ -264,6 +264,16 @@ pub(crate) fn flush_pending(
         let at = DateTime::parse_from_rfc3339(&at)
             .map(|t| t.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
+        // Cap detail plaintext so sealed ciphertext stays <= 32 KiB server MAX_DETAIL_LEN.
+        const MAX_DETAIL_PLAIN_BYTES: usize = 32 * 1024 - 16;
+        let detail_bytes: Vec<u8> = if detail.len() <= MAX_DETAIL_PLAIN_BYTES {
+            detail.into_bytes()
+        } else {
+            let cut = detail.floor_char_boundary(MAX_DETAIL_PLAIN_BYTES.saturating_sub(128));
+            serde_json::to_vec(&serde_json::json!({
+                "truncated": true, "original_bytes": detail.len(), "prefix": &detail[..cut],
+            }))?
+        };
         store.append_audit_event_with(
             team_id,
             codec,
@@ -272,7 +282,7 @@ pub(crate) fn flush_pending(
                 entry_id: entry.as_deref().and_then(|e| Uuid::parse_str(e).ok()),
                 occurred_at: at,
                 actor: Some(serde_json::from_str(&actor)?),
-                detail: Some(detail.as_bytes()),
+                detail: Some(&detail_bytes),
             },
         )?;
         db.conn
