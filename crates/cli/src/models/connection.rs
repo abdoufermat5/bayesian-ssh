@@ -73,6 +73,22 @@ pub struct PendingChange {
 }
 
 impl PendingChange {
+    /// Fail-closed sentinel used when a stored `pending_change` JSON blob
+    /// cannot be parsed (e.g. written by a newer schema or corrupted).
+    pub fn unknown_shape() -> Self {
+        Self {
+            detected_at: Utc::now(),
+            previous: RouteValues {
+                host: "<unknown>".to_string(),
+                port: 0,
+                user: "<unknown>".to_string(),
+                bastion: None,
+                bastion_user: None,
+                use_kerberos: false,
+            },
+        }
+    }
+
     /// Remember the route `connection` had before a sync replaced it.
     pub fn detect(previous: &Connection, at: DateTime<Utc>) -> Self {
         Self {

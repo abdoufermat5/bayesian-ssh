@@ -501,10 +501,14 @@ impl Database {
             }),
             forward_agent: row.get(14)?,
             // A row written by a newer build with an unknown shape must not
-            // take the whole connection list down: treat it as unconfirmed.
-            pending_change: row
-                .get::<_, Option<String>>(15)?
-                .and_then(|s| serde_json::from_str(&s).ok()),
+            // take the whole connection list down, AND must fail closed as
+            // unconfirmed so the route-change gate cannot be bypassed.
+            pending_change: row.get::<_, Option<String>>(15)?.map(|s| {
+                serde_json::from_str(&s).unwrap_or_else(|e| {
+                    tracing::warn!("unparseable pending_change JSON (failing closed): {e}");
+                    crate::models::PendingChange::unknown_shape()
+                })
+            }),
         })
     }
 

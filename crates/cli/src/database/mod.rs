@@ -72,6 +72,14 @@ impl Database {
         crate::config::enforce_secure_file(path);
         if db.current_schema_version()? != SCHEMA_VERSION {
             db.init()?;
+        } else {
+            let mode: String = db
+                .conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap_or_default();
+            if !mode.eq_ignore_ascii_case("wal") {
+                let _ = db.conn.execute_batch("PRAGMA journal_mode = WAL;");
+            }
         }
 
         INITIALIZED_PATHS
