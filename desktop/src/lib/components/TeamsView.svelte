@@ -248,13 +248,21 @@
     await refresh();
   }
 
+  function clearUnlockedState() {
+    attention = {};
+    orgs = null;
+    lastSync = {};
+    openOrgId = null;
+    openTeamId = null;
+    joinSeed = null;
+    modal = null;
+  }
+
   async function lock() {
     try {
       await invoke("teams_lock");
-      attention = {};
-      orgs = null;
-      openOrgId = null;
-      openTeamId = null;
+      clearUnlockedState();
+      window.dispatchEvent(new CustomEvent(TEAMS_CHANGED_EVENT));
       await refresh();
     } catch (err) {
       notify(String(err), "error");
@@ -319,7 +327,11 @@
   onMount(() => {
     void refresh();
     // Sync, lock or share from the palette or the Hosts view.
-    const onTeamsChanged = () => void refresh();
+    const onTeamsChanged = () => {
+      void refresh().then(() => {
+        if (!status?.unlocked) clearUnlockedState();
+      });
+    };
     window.addEventListener(TEAMS_CHANGED_EVENT, onTeamsChanged);
     return () => window.removeEventListener(TEAMS_CHANGED_EVENT, onTeamsChanged);
   });

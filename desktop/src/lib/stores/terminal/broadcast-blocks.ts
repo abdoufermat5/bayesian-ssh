@@ -123,8 +123,16 @@ export async function writeToActiveTerminal(data: string): Promise<boolean> {
   if (!termStore.activeTabId) return false;
   const tab = findTab(termStore.activeTabId);
   if (!tab) return false;
+  const term = runtimes.get(tab.id)?.term;
+  // Use xterm bracketed paste when inserting non-executing multi-line text so
+  // embedded newlines do not immediately execute commands on the remote shell.
+  if (term && /[\r\n]/.test(data) && !/[\r\n]$/.test(data)) {
+    term.paste(data);
+    term.focus();
+    return true;
+  }
   await invoke("write_pty", { sessionId: tab.id, data });
-  runtimes.get(tab.id)?.term?.focus();
+  term?.focus();
   return true;
 }
 

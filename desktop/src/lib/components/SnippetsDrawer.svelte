@@ -253,10 +253,9 @@
       return;
     }
     const shouldSendNewline = snippet.risk === "readonly" && sendReadonlyNewline;
-    const payload = shouldSendNewline
-      ? snippet.body
-      : snippet.body.replace(/[\r\n]+$/, "");
-    await onInsertDirect(payload, shouldSendNewline);
+    const stripped = snippet.body.replace(/[\r\n]+$/, "");
+    if (!shouldSendNewline && /[\r\n]/.test(stripped)) { onRunSnippet(snippet, "terminal"); return; }
+    await onInsertDirect(shouldSendNewline ? snippet.body : stripped, shouldSendNewline);
     await recordSnippetUse(snippet.id).catch(() => {});
   }
 </script>

@@ -52,7 +52,7 @@
   let term: Terminal | undefined;
   let fitAddon: FitAddon | undefined;
   let addons: LoadedAddons | undefined;
-  let eventIndex = 0;
+  let eventIndex = $state(0);
   let rafId: number | null = null;
   let lastFrameMs = 0;
 
@@ -83,7 +83,13 @@
     for (let i = headerIdx + 1; i < lines.length; i++) {
       const line = lines[i].trim();
       if (!line) continue;
-      const tuple = JSON.parse(line) as [number, string, string];
+      let tuple: unknown;
+      try {
+        tuple = JSON.parse(line);
+      } catch {
+        // Skip truncated trailing/corrupt lines from unclean session exit.
+        continue;
+      }
       if (!Array.isArray(tuple) || tuple.length < 3) continue;
       const [rawTime, kind, data] = tuple;
       if (kind !== "o" || typeof data !== "string" || typeof rawTime !== "number") continue;

@@ -86,10 +86,15 @@
   async function handleSubmit(e: SubmitEvent) {
     e.preventDefault();
     if (!canSubmit) return;
-    if (renewing) {
-      await onRenew(needsPassword ? password : undefined);
-    } else {
-      await onAcquire(principal, password, forwardable, proxiable, lifetime, renewLifetime);
+    const secret = password;
+    try {
+      if (renewing) {
+        await onRenew(needsPassword ? secret : undefined);
+      } else {
+        await onAcquire(principal, secret, forwardable, proxiable, lifetime, renewLifetime);
+      }
+    } finally {
+      password = "";
     }
   }
 </script>

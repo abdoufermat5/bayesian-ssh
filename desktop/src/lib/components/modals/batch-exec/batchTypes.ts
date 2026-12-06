@@ -91,7 +91,11 @@ export function buildExportContent(
     return JSON.stringify({ command, dryRun, results }, null, 2);
   }
   if (exportFormat === "csv") {
-    const esc = (s: string) => `"${(s ?? "").replace(/"/g, '""')}"`;
+    const esc = (s: string) => {
+      const raw = s ?? "";
+      const safe = /^[\t\r]*[=+\-@]/.test(raw) ? `'${raw}` : raw;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const lines = ["name,host,user,exit_code,duration_ms,success,stdout,stderr"];
     for (const r of results) {
       lines.push(

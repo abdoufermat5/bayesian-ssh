@@ -28,7 +28,7 @@ function splitBastion(bastion: string): { host: string; port?: number } {
 }
 
 function shellQuote(value: string): string {
-  return /^[A-Za-z0-9/._:~@\[\]-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
+  return /^[A-Za-z0-9/._:@-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function proxyQuote(value: string): string {
@@ -55,25 +55,25 @@ export function toSshCommand(conn: Connection): string {
       let proxy = `aws ssm start-session --target ${safeHost} --document-name AWS-StartSSHSession --parameters portNumber=%p`;
       if (route.region) proxy += ` --region ${proxyQuote(route.region)}`;
       if (route.profile) proxy += ` --profile ${proxyQuote(route.profile)}`;
-      cmd += `-o ${shellQuote(`ProxyCommand=${proxy}`)} -p ${conn.port} ${target}`;
+      cmd += `-o ${shellQuote(`ProxyCommand=${proxy}`)} -p ${conn.port} -- ${target}`;
       return cmd;
     }
     if (route.mode === "gcp_iap") {
       const safeHost = shellQuote(conn.host) === conn.host ? "%h" : proxyQuote(conn.host);
       const proxy = `gcloud compute start-iap-tunnel ${safeHost} %p --listen-on-stdin --project ${proxyQuote(route.project)} --zone ${proxyQuote(route.zone)}`;
-      cmd += `-o ${shellQuote(`ProxyCommand=${proxy}`)} -p ${conn.port} ${target}`;
+      cmd += `-o ${shellQuote(`ProxyCommand=${proxy}`)} -p ${conn.port} -- ${target}`;
       return cmd;
     }
     if (route.mode === "cloudflare") {
       const safeHost = shellQuote(conn.host) === conn.host ? "%h" : proxyQuote(conn.host);
       const proxy = `cloudflared access ssh --hostname ${safeHost}`;
-      cmd += `-o ${shellQuote(`ProxyCommand=${proxy}`)} -p ${conn.port} ${target}`;
+      cmd += `-o ${shellQuote(`ProxyCommand=${proxy}`)} -p ${conn.port} -- ${target}`;
       return cmd;
     }
     if (route.mode === "azure_bastion") {
       const safeHost = shellQuote(conn.host) === conn.host ? "%h" : proxyQuote(conn.host);
       const proxy = `az network bastion tunnel --name ${proxyQuote(route.bastionName)} --resource-group ${proxyQuote(route.resourceGroup)} --target-resource-id ${safeHost} --resource-port ${conn.port}`;
-      cmd += `-o ${shellQuote(`ProxyCommand=${proxy}`)} -p ${conn.port} ${target}`;
+      cmd += `-o ${shellQuote(`ProxyCommand=${proxy}`)} -p ${conn.port} -- ${target}`;
       return cmd;
     }
 
@@ -83,12 +83,12 @@ export function toSshCommand(conn: Connection): string {
       // Interactive bastion: log into the bastion and hand it the target.
       // Its port is only pinned when the stored value has one.
       if (bastion.port) cmd += `-p ${bastion.port} `;
-      cmd += `${shellQuote(`${bastionUser}@${bastion.host}`)} ${target}`;
+      cmd += `-- ${shellQuote(`${bastionUser}@${bastion.host}`)} ${target}`;
     } else {
-      cmd += `-J ${shellQuote(`${bastionUser}@${conn.bastion}`)} -p ${conn.port} ${target}`;
+      cmd += `-J ${shellQuote(`${bastionUser}@${conn.bastion}`)} -p ${conn.port} -- ${target}`;
     }
   } else {
-    cmd += `-p ${conn.port} ${target}`;
+    cmd += `-p ${conn.port} -- ${target}`;
   }
 
   return cmd;

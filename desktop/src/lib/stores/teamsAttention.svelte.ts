@@ -76,9 +76,7 @@ export async function refreshTeamsAttention(force = false): Promise<void> {
     const status = await invoke<TeamsStatus>("teams_status");
     if (!status?.unlocked) {
       if (wasUnlocked || raisedTeams.size > 0) {
-        resolveAttentionPrefix("teams:pending:");
-        resolveAttentionPrefix("teams:waiting-key:");
-        resolveAttentionPrefix("teams:removed:");
+        resolveAttentionPrefix("teams:");
         raisedTeams.clear();
       }
       wasUnlocked = false;
