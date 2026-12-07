@@ -7,6 +7,7 @@
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![CI](https://github.com/abdoufermat5/bayesian-ssh/workflows/CI/badge.svg)](https://github.com/abdoufermat5/bayesian-ssh/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-bssh.abdoufermat.dev-blue.svg)](https://bssh.abdoufermat.dev)
+[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/abdoufermat5)
 
 An SSH session manager for people and AI agents, in the terminal and in the desktop Operator Console. Type part of a name and it connects: Bayesian search ranks your hosts by usage and context, while handling bastions, cloud transports, Kerberos, managed tunnels, snippets and session history. **bssh AI** lets MCP agents operate servers under explicit policies and approvals with live terminal handoff, and **bssh Teams** shares connections end-to-end encrypted.
 
@@ -95,6 +96,11 @@ make release && make install         # `make package` builds .deb and .rpm
 Pull requests are welcome; open an issue first for anything large. Release notes are in
 [CHANGELOG.md](CHANGELOG.md), and the documentation source is in
 [bssh-docs](https://github.com/abdoufermat5/bssh-docs).
+
+## Sponsor
+
+If Bayesian SSH saves you time, you can support its development through
+[GitHub Sponsors](https://github.com/sponsors/abdoufermat5).
 
 ## License
 
