@@ -669,10 +669,10 @@
     {@const ApprovalDialog = loaded.approvalDialog}
     <ApprovalDialog />
   {/if}
-
-  <Toast />
 </div>
 {/if}
+
+<Toast />
 
 {#if showShortcutsModal && loaded.shortcutsModal}
   {@const ShortcutsModal = loaded.shortcutsModal}

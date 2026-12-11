@@ -91,7 +91,10 @@ export async function importSshConfig(store: AppStateStore) {
   }
 }
 
-export async function completeOnboarding(store: AppStateStore, payload: OnboardingPayload) {
+export async function completeOnboarding(
+  store: AppStateStore,
+  payload: OnboardingPayload,
+): Promise<string | null> {
   try {
     const imported = await invoke<number>("complete_onboarding", { payload });
     store.showOnboarding = false;
@@ -103,8 +106,11 @@ export async function completeOnboarding(store: AppStateStore, payload: Onboardi
     } else {
       notify("Workspace ready. Add your first host whenever you like.", "success");
     }
+    return null;
   } catch (e: unknown) {
-    notify(`Setup failed: ${e}`, "error");
+    const message = `Setup failed: ${e}`;
+    notify(message, "error");
+    return message;
   }
 }
 

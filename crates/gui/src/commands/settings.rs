@@ -1,12 +1,13 @@
 use super::agent::start_agent_blocking;
 use super::env::{create_environment_blocking, set_active_env_blocking};
-use super::import::import_ssh_config_blocking;
+use super::import::{
+    expand_tilde_path, import_ssh_config_blocking, resolve_onboarding_import_path,
+};
 use super::{
     CommandError, DesktopSettings, OnboardingPayload, WorkspaceConfigUpdate, WorkspaceInfo,
     bayesian_config_root, run_blocking, sync_search_mode_to_config,
 };
 use bayesian_ssh::config::AppConfig;
-use std::path::PathBuf;
 
 #[tauri::command]
 pub async fn get_workspace_info() -> Result<WorkspaceInfo, CommandError> {
@@ -49,7 +50,7 @@ fn save_workspace_config_blocking(update: WorkspaceConfigUpdate) -> Result<(), C
         config.ssh_config_path = if path.trim().is_empty() {
             None
         } else {
-            Some(PathBuf::from(path))
+            Some(expand_tilde_path(&path))
         };
     }
     if let Some(mode) = update.search_mode
@@ -98,9 +99,19 @@ pub async fn complete_onboarding(payload: OnboardingPayload) -> Result<usize, Co
         if profile.is_empty() {
             return Err("Profile name is required.".into());
         }
+        AppConfig::validate_env_name(&profile)?;
+
+        let import_path = if payload.import_ssh_config {
+            resolve_onboarding_import_path(payload.ssh_config_path.as_deref())?
+        } else {
+            None
+        };
 
         if payload.create_profile && profile != "default" {
-            create_environment_blocking(profile.clone())?;
+            let env_dir = bayesian_config_root().join("environments").join(&profile);
+            if !env_dir.exists() {
+                create_environment_blocking(profile.clone())?;
+            }
         }
 
         set_active_env_blocking(profile)?;
@@ -117,6 +128,12 @@ pub async fn complete_onboarding(payload: OnboardingPayload) -> Result<usize, Co
             auto_save_history: None,
             max_history_size: None,
         })?;
+
+        let imported = if let Some(path) = import_path {
+            import_ssh_config_blocking(Some(path.to_string_lossy().to_string()))?
+        } else {
+            0
+        };
 
         let mut settings = if bayesian_config_root()
             .join("desktop_settings.json")
@@ -139,11 +156,7 @@ pub async fn complete_onboarding(payload: OnboardingPayload) -> Result<usize, Co
             let _ = start_agent_blocking();
         }
 
-        if payload.import_ssh_config {
-            import_ssh_config_blocking(payload.ssh_config_path)
-        } else {
-            Ok(0)
-        }
+        Ok(imported)
     })
     .await
 }

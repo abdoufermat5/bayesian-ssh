@@ -64,3 +64,42 @@ test("stepper drives to completion and submits the exact onboarding payload", as
   await expect(page.locator(".app-shell")).toBeVisible();
   await expect(setup).toHaveCount(0);
 });
+
+test.describe("failed completion", () => {
+  test.use({
+    mockOptions: {
+      onboarding: true,
+      overrides: {
+        complete_onboarding: () => {
+          throw "SSH config file not found: /custom/missing";
+        },
+      },
+    },
+  });
+
+  test("surfaces completion errors inline and in a toast on the last step", async ({
+    app,
+    page,
+  }) => {
+    await app.gotoApp();
+
+    await page.getByRole("button", { name: "Get started" }).click();
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page.getByRole("heading", { name: "Appearance" })).toBeVisible();
+
+    await page.getByRole("button", { name: "Open Bayesian SSH" }).click();
+    await app.waitForIpc("complete_onboarding", 1);
+
+    const setup = page.getByRole(SETUP.role, { name: SETUP.name });
+    await expect(setup.getByRole("alert")).toContainText(
+      "Setup failed: SSH config file not found: /custom/missing",
+    );
+    await expect(
+      page.getByRole("button", { name: "Dismiss notification" }),
+    ).toBeVisible();
+
+    // Going back clears the inline error so the user can adjust step 2.
+    await page.getByRole("button", { name: "Back" }).click();
+    await expect(setup.getByRole("alert")).toHaveCount(0);
+  });
+});

@@ -17,7 +17,7 @@
     defaultSshConfigPath: string;
     configRoot: string;
     onBrowseSshConfig: () => Promise<string | null>;
-    onComplete: (payload: OnboardingPayload) => Promise<void>;
+    onComplete: (payload: OnboardingPayload) => Promise<string | null | void>;
   }
 
   let { defaultUser, defaultSshConfigPath, configRoot, onBrowseSshConfig, onComplete }: Props = $props();
@@ -73,6 +73,7 @@
   let path = $state<"machine" | "invite">("machine");
   let inInvitePath = $state(false);
   let busy = $state(false);
+  let submitError = $state<string | null>(null);
 
   // Form fields
   let default_user = $state("");
@@ -105,6 +106,7 @@
 
   function next() {
     if (step === 1 && portInvalid) return;
+    submitError = null;
     if (step === 0 && path === "invite") {
       inInvitePath = true;
       return;
@@ -113,6 +115,7 @@
   }
 
   function back() {
+    submitError = null;
     if (step > 0) step -= 1;
   }
 
@@ -126,45 +129,50 @@
     if (picked) ssh_config_path = picked;
   }
 
-  async function finish() {
+  function minimalPayload(port = 22): OnboardingPayload {
+    return {
+      profile_name: "default",
+      create_profile: false,
+      default_user: default_user.trim() || defaultUser || "root",
+      default_port: port,
+      ssh_config_path: null,
+      theme,
+      auto_start_agent: false,
+      import_ssh_config: false,
+      fuzzy_search: false,
+    };
+  }
+
+  async function submitCompletion(payload: OnboardingPayload) {
     busy = true;
+    submitError = null;
     try {
-      await onComplete({
-        profile_name: profileTrimmed,
-        create_profile: profileTrimmed !== "default",
-        default_user: default_user.trim() || defaultUser || "root",
-        default_port: portInvalid ? 22 : default_port,
-        ssh_config_path: ssh_config_path.trim() || null,
-        theme,
-        auto_start_agent,
-        import_ssh_config,
-        fuzzy_search,
-      });
+      const err = await onComplete(payload);
+      if (err) submitError = err;
     } finally {
       busy = false;
     }
   }
 
+  function finish() {
+    return submitCompletion({
+      profile_name: profileTrimmed,
+      create_profile: profileTrimmed !== "default",
+      default_user: default_user.trim() || defaultUser || "root",
+      default_port: portInvalid ? 22 : default_port,
+      ssh_config_path: ssh_config_path.trim() || null,
+      theme,
+      auto_start_agent,
+      import_ssh_config,
+      fuzzy_search,
+    });
+  }
+
   async function finishInvited(join: TeamJoin) {
-    busy = true;
-    try {
-      await onComplete({
-        profile_name: "default",
-        create_profile: false,
-        default_user: default_user.trim() || defaultUser || "root",
-        default_port: 22,
-        ssh_config_path: null,
-        theme,
-        auto_start_agent: false,
-        import_ssh_config: false,
-        fuzzy_search: false,
-      });
-      if (!appState.showOnboarding) {
-        appState.activeTab = "teams";
-        requestTeamFocus(join.team_id);
-      }
-    } finally {
-      busy = false;
+    await submitCompletion(minimalPayload());
+    if (!appState.showOnboarding) {
+      appState.activeTab = "teams";
+      requestTeamFocus(join.team_id);
     }
   }
 
@@ -189,17 +197,7 @@
       });
       showPassphraseInput = false;
       restorePassphrase = "";
-      await onComplete({
-        profile_name: "default",
-        create_profile: false,
-        default_user: default_user || defaultUser || "root",
-        default_port: 22,
-        ssh_config_path: null,
-        theme,
-        auto_start_agent: false,
-        import_ssh_config: false,
-        fuzzy_search: false,
-      });
+      await onComplete(minimalPayload());
       notify(`Backup restored (${count} connection(s) loaded)`, "success");
     } catch (err: unknown) {
       const errStr = String(err);
@@ -223,18 +221,9 @@
   }
 
   // Skip setup entirely: complete onboarding with minimal defaults.
-  function handleSkip() {
-    onComplete({
-      profile_name: "default",
-      create_profile: false,
-      default_user: default_user.trim() || defaultUser || "root",
-      default_port: portInvalid ? 22 : default_port,
-      ssh_config_path: null,
-      theme,
-      auto_start_agent: false,
-      import_ssh_config: false,
-      fuzzy_search: false,
-    });
+  async function handleSkip() {
+    if (busy) return;
+    await submitCompletion(minimalPayload(portInvalid ? 22 : default_port));
   }
 
   function handleSubmit(e: SubmitEvent) {
@@ -539,6 +528,12 @@
           {/if}
         </div>
       {/key}
+
+      {#if submitError}
+        <div class="px-6 pb-4">
+          <div class="alert alert-error" role="alert">{submitError}</div>
+        </div>
+      {/if}
 
       <div class="flex items-center gap-2 border-t border-border px-6 py-3">
         {#if step > 0}
