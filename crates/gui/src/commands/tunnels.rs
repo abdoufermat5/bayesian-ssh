@@ -564,10 +564,13 @@ pub async fn start_tunnel(
             .connection(&tunnel.connection_id.to_string())
             .map_err(friendly_tunnel_db_error)?
             .ok_or_else(|| CommandError::from("Target host connection not found."))?;
-        if conn.pending_change.is_some() { return Err(bayesian_ssh::services::pending::refusal(&conn).into()); }
+        if conn.pending_change.is_some() {
+            return Err(bayesian_ssh::services::pending::refusal(&conn).into());
+        }
         Ok::<(Tunnel, Connection, AppConfig), CommandError>((tunnel, conn, cfg))
     })
-    .await.map_err(|e| CommandError::from(format!("Background task failed: {e}")))??;
+    .await
+    .map_err(|e| CommandError::from(format!("Background task failed: {e}")))??;
 
     let starting = registry.try_reserve(tunnel.id)?;
     emit_status(&app, tunnel.id, starting);

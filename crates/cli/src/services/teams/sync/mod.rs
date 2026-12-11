@@ -372,7 +372,9 @@ impl<'a, T: TeamsTransport + ?Sized, C: VaultCodec + ?Sized> SyncEngine<'a, T, C
             let mut send_batch = Vec::with_capacity(batch.len());
             let mut approx_bytes = 64usize;
             for event in batch {
-                let sz = serde_json::to_vec(&event).map(|v| v.len() + 2).unwrap_or(512);
+                let sz = serde_json::to_vec(&event)
+                    .map(|v| v.len() + 2)
+                    .unwrap_or(512);
                 if !send_batch.is_empty() && approx_bytes + sz > MAX_AUDIT_BATCH_BYTES {
                     break;
                 }

@@ -426,7 +426,9 @@ pub fn append(
         || hostname
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == ',')
-        || key_type.chars().any(|c| c.is_whitespace() || c.is_control())
+        || key_type
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(KnownHostsError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

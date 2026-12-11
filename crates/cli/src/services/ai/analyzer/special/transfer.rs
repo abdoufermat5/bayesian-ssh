@@ -259,7 +259,10 @@ pub(super) fn tar(prog: &str, args: &[Arg]) -> Class {
                     .iter()
                     .any(|d| d.starts_with(name) || name == *d)
             {
-                return Class::unknown(prog, format!("tar --{name} runs a program or writes output"));
+                return Class::unknown(
+                    prog,
+                    format!("tar --{name} runs a program or writes output"),
+                );
             }
             match name {
                 "create" | "append" | "update" | "extract" | "get" | "delete" | "concatenate"

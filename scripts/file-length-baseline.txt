@@ -29,11 +29,11 @@
 623 crates/cli/src/services/ai/redact/tests.rs
 742 crates/cli/src/services/ai/store.rs
 607 crates/cli/src/services/ai/types.rs
-711 crates/cli/src/services/inventory/sync.rs
+728 crates/cli/src/services/inventory/sync.rs
 655 crates/cli/src/services/kerberos.rs
 946 crates/cli/src/services/sftp_shared.rs
 841 crates/cli/src/services/snippet.rs
-960 crates/cli/src/services/teams/relay.rs
+980 crates/cli/src/services/teams/relay.rs
 815 crates/cli/src/services/teams/session/tests.rs
 790 crates/cli/src/services/teams/store.rs
 754 crates/cli/src/services/transfer.rs
@@ -45,7 +45,7 @@
 675 crates/gui/src/commands/connections.rs
 900 crates/gui/src/commands/security.rs
 672 crates/gui/src/commands/snippets.rs
-936 crates/gui/src/commands/tunnels.rs
+939 crates/gui/src/commands/tunnels.rs
 631 crates/teams-proto/src/layout.rs
 950 desktop/e2e/ai.spec.ts
 713 desktop/e2e/teams.spec.ts
