@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.18.4] - 2026-12-11
+
+### Fixed
+- **Onboarding completion on the final step.** `complete_onboarding` now expands leading `~/`/`~\` in SSH config paths, skips missing default `~/.ssh/config` files instead of failing setup when OpenSSH import is left enabled, reuses an existing profile directory rather than erroring on retry, validates inputs before marking `onboarding_complete`, and moves `<Toast />` outside the post-onboarding shell while displaying completion errors inline in `OnboardingModal`.
+
 ## [2.18.3] - 2026-12-06
 
 ### Security
