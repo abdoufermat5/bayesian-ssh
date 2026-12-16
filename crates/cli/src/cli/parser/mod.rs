@@ -16,7 +16,7 @@ mod workspace;
 
 pub use alias::AliasSubcommand;
 pub use cli::Cli;
-pub use commands::Commands;
+pub use commands::{Commands, CredentialsCommands};
 pub use env::EnvCommands;
 pub use key::KeyCommands;
 pub use org::{OrgCommands, OrgOwnerCommands};

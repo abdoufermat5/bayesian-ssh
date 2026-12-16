@@ -9,6 +9,7 @@
 //! Spec format (same as OpenSSH -L / -R):
 //!   [bind_addr:]bind_port:target_host:target_port
 
+use std::io::IsTerminal;
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
@@ -388,6 +389,13 @@ pub(crate) async fn spawn_remote_forward(
     let mut cmd = TokioCommand::new(cmd_name);
     if let Some(sock) = config.auth.agent_socket.as_deref() {
         cmd.env(SSH_AUTH_SOCK, sock);
+    }
+    if let Ok(extra_env) =
+        crate::services::credentials::askpass_env(config, conn, std::io::stdin().is_terminal())
+    {
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
     }
     let mut child = cmd
         .args(args)

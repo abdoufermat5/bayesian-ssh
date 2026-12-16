@@ -5,6 +5,7 @@ use crate::models::Connection;
 use crate::services::SshService;
 use crate::ui::{Glyph, Style, Table, Tone, heading};
 use anyhow::{Result, bail};
+use std::io::IsTerminal;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::process::Command;
@@ -54,10 +55,17 @@ pub async fn execute(
             style.paint(Tone::Strong, &connection.name),
             style.paint(Tone::Dim, &connection.host)
         );
+        let extra_env = crate::services::credentials::askpass_env(
+            &config,
+            connection,
+            std::io::stdin().is_terminal(),
+        )
+        .unwrap_or_default();
         let probe = ping_single_host(
             connection,
             timeout_secs,
             config.auth.agent_socket.as_deref(),
+            &extra_env,
         )
         .await;
         let latency = format_latency(probe.elapsed);
@@ -93,10 +101,12 @@ pub async fn execute(
     for conn in targets {
         let semaphore = Arc::clone(&semaphore);
         let agent = config.auth.agent_socket.clone();
+        let extra_env =
+            crate::services::credentials::askpass_env(&config, &conn, false).unwrap_or_default();
         set.spawn(async move {
             // The semaphore is never closed, so acquire cannot fail.
             let _permit = semaphore.acquire_owned().await.ok();
-            let probe = ping_single_host(&conn, timeout_secs, agent.as_deref()).await;
+            let probe = ping_single_host(&conn, timeout_secs, agent.as_deref(), &extra_env).await;
             (conn, probe.reachable, probe.elapsed)
         });
     }
@@ -176,12 +186,25 @@ fn format_latency(duration: Duration) -> String {
 /// stored value when there is one and from ~/.ssh/config otherwise, and pass
 /// `user@target` as its sole argument); otherwise the bastion is a classic
 /// jump host reached via `-J`, so `ConnectTimeout`/`BatchMode` cover both hops.
+#[cfg(test)]
 fn ping_args(connection: &Connection, timeout_secs: u64) -> Vec<String> {
+    ping_args_with_password(connection, timeout_secs, false)
+}
+
+fn ping_args_with_password(
+    connection: &Connection,
+    timeout_secs: u64,
+    allow_password: bool,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-o".into(),
         format!("ConnectTimeout={}", timeout_secs),
         "-o".into(),
-        "BatchMode=yes".into(),
+        if allow_password {
+            "NumberOfPasswordPrompts=1".into()
+        } else {
+            "BatchMode=yes".into()
+        },
     ];
     if connection.use_kerberos {
         args.extend(["-o".into(), "GSSAPIAuthentication=yes".into()]);
@@ -232,15 +255,21 @@ async fn ping_single_host(
     connection: &Connection,
     timeout_secs: u64,
     agent: Option<&std::path::Path>,
+    extra_env: &[(String, String)],
 ) -> PingProbe {
     let start_time = Instant::now();
     let mut cmd = Command::new("ssh");
     if let Some(sock) = agent {
         cmd.env(crate::services::auth::SSH_AUTH_SOCK, sock);
     }
-    cmd.args(ping_args(connection, timeout_secs))
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
+    cmd.envs(extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    cmd.args(ping_args_with_password(
+        connection,
+        timeout_secs,
+        !extra_env.is_empty(),
+    ))
+    .stdin(std::process::Stdio::null())
+    .kill_on_drop(true);
 
     // ConnectTimeout only bounds the TCP connect; also cap the whole probe so
     // a stalled handshake or auth exchange cannot hang the command.

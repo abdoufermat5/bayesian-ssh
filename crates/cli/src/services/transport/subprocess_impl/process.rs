@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::argv::prepare_ssh_command;
+use super::argv::prepare_ssh_command_with_env;
 use crate::services::transport::types::{
     CappedBuf, CertAuth, ExecOptions, LimitedOutput, TransportError,
 };
@@ -83,12 +83,12 @@ pub(super) fn classify_ssh_failure(
             if line.starts_with(&format!("{bu}@")) {
                 return Some(TransportError::permanent(anyhow::anyhow!(
                     "the bastion {bastion} refused the login ({line}); \
-                         use a key or ssh-agent that works on the bastion"
+                         use a key or ssh-agent that works on the bastion, or store its password with `bssh credentials set --bastion`"
                 )));
             }
         }
         return Some(TransportError::permanent(anyhow::anyhow!(
-            "needs interactive auth; use a key or ssh-agent ({line})"
+            "needs interactive auth; use a key or ssh-agent (or store a password with `bssh credentials set`) ({line})"
         )));
     }
     Some(TransportError::permanent(anyhow::anyhow!("ssh: {line}")))
@@ -109,13 +109,25 @@ async fn drain_capped<R: AsyncRead + Unpin>(reader: Option<R>, buf: &mut CappedB
 /// Run `program args` with the limits in `opts`. The timeout covers the whole process
 /// lifetime (connect included); on expiry the child is killed and the partial output kept.
 /// Split from `exec_limited` so tests can drive it with `sh -c`.
+#[cfg(test)]
 pub(crate) async fn run_argv_limited(
     program: &str,
     args: &[String],
     opts: &ExecOptions,
     agent: Option<&Path>,
 ) -> Result<LimitedOutput, TransportError> {
-    let mut child = prepare_ssh_command(program, agent)
+    run_argv_limited_with_env(program, args, opts, agent, &[]).await
+}
+
+/// [`run_argv_limited`] with extra environment variables (stored-credential askpass).
+pub(crate) async fn run_argv_limited_with_env(
+    program: &str,
+    args: &[String],
+    opts: &ExecOptions,
+    agent: Option<&Path>,
+    extra_env: &[(String, String)],
+) -> Result<LimitedOutput, TransportError> {
+    let mut child = prepare_ssh_command_with_env(program, agent, extra_env)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

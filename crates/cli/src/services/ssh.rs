@@ -333,7 +333,19 @@ impl SshService {
     }
 
     pub async fn remove_connection(&self, target: &str) -> Result<bool> {
-        self.database.remove_connection(target)
+        let existing = self.database.connection(target)?;
+        let removed = self.database.remove_connection(target)?;
+        if removed && let Some(connection) = existing {
+            self.remove_stored_credential(connection.id);
+        }
+        Ok(removed)
+    }
+
+    fn remove_stored_credential(&self, id: uuid::Uuid) {
+        let store = crate::services::credentials::CredentialStore::new(&self.config);
+        if let Err(e) = store.remove(id) {
+            warn!("Failed to remove stored credential for connection {id}: {e}");
+        }
     }
 
     pub async fn connection(&self, target: &str) -> Result<Option<Connection>> {
@@ -381,6 +393,9 @@ impl SshService {
         println!("   Agent forwarding is off for this connection until you confirm.");
         if crate::cli::utils::confirm("Connect with these new values?", false)? {
             self.database.clear_pending_change(&connection.id)?;
+            // A stored password was bound to the old route; do not carry it to
+            // the newly accepted route.
+            self.remove_stored_credential(connection.id);
             return Ok(());
         }
         anyhow::bail!(
@@ -391,8 +406,19 @@ impl SshService {
     }
 
     pub async fn update_connection(&self, mut connection: Connection) -> Result<()> {
+        let previous = self.database.connection(&connection.id.to_string())?;
+        let route_changed = previous
+            .as_ref()
+            .map(|old| {
+                crate::models::RouteValues::of(old) != crate::models::RouteValues::of(&connection)
+            })
+            .unwrap_or(false);
         connection.update_last_used();
-        self.database.update_connection(&connection)
+        self.database.update_connection(&connection)?;
+        if route_changed {
+            self.remove_stored_credential(connection.id);
+        }
+        Ok(())
     }
 
     pub async fn stats(&self) -> Result<crate::models::ConnectionStats> {

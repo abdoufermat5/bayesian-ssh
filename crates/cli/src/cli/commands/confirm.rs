@@ -30,6 +30,14 @@ pub async fn execute(target: String, config: AppConfig) -> Result<()> {
         println!("   Agent forwarding is off for this connection.");
     }
 
+    if let Err(e) =
+        crate::services::credentials::CredentialStore::new(&config).remove(connection.id)
+    {
+        tracing::warn!(
+            "Failed to remove stored credential for '{}': {e}",
+            connection.name
+        );
+    }
     ssh_service
         .database()
         .clear_pending_change(&connection.id)?;

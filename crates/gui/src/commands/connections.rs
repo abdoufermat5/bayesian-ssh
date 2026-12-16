@@ -1,7 +1,7 @@
 use super::CommandError;
 use super::open_db_and_config;
 pub(crate) use bayesian_ssh::models::validate_connection_fields;
-use bayesian_ssh::models::{Connection, Session, SessionStatus};
+use bayesian_ssh::models::{Connection, RouteValues, Session, SessionStatus};
 use chrono::Utc;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -212,7 +212,7 @@ pub async fn edit_connection(
     forward_agent: Option<bool>,
 ) -> Result<(), CommandError> {
     tokio::task::spawn_blocking(move || {
-        let (db, _config) = open_db_and_config()?;
+        let (db, config) = open_db_and_config()?;
 
         let uuid = Uuid::parse_str(&id)?;
 
@@ -223,6 +223,7 @@ pub async fn edit_connection(
         if existing.id != uuid {
             return Err("Connection id mismatch.".into());
         }
+        let old_route = RouteValues::of(&existing);
 
         validate_connection_fields(
             &name,
@@ -258,8 +259,19 @@ pub async fn edit_connection(
             connection.add_tag(tag);
         }
 
+        let new_route = RouteValues::of(&connection);
         db.update_connection(&connection)
-            .map_err(CommandError::from)
+            .map_err(CommandError::from)?;
+        if old_route != new_route
+            && let Err(e) =
+                bayesian_ssh::services::credentials::CredentialStore::new(&config).remove(uuid)
+        {
+            eprintln!(
+                "Failed to remove stored credential for '{}': {e}",
+                existing.name
+            );
+        }
+        Ok(())
     })
     .await
     .map_err(|e| CommandError::from(format!("Background task failed: {e}")))?
@@ -270,12 +282,21 @@ pub async fn edit_connection(
 #[tauri::command]
 pub async fn confirm_connection_change(id_or_name: String) -> Result<(), CommandError> {
     tokio::task::spawn_blocking(move || {
-        let (db, _config) = open_db_and_config()?;
+        let (db, config) = open_db_and_config()?;
         let connection = db
             .connection(&id_or_name)?
             .ok_or_else(|| format!("Connection '{}' not found", id_or_name))?;
         db.clear_pending_change(&connection.id)
-            .map_err(CommandError::from)
+            .map_err(CommandError::from)?;
+        if let Err(e) =
+            bayesian_ssh::services::credentials::CredentialStore::new(&config).remove(connection.id)
+        {
+            eprintln!(
+                "Failed to remove stored credential for '{}': {e}",
+                connection.name
+            );
+        }
+        Ok(())
     })
     .await
     .map_err(|e| CommandError::from(format!("Background task failed: {e}")))?
@@ -284,8 +305,19 @@ pub async fn confirm_connection_change(id_or_name: String) -> Result<(), Command
 #[tauri::command]
 pub async fn remove_connection(id_or_name: String) -> Result<(), CommandError> {
     tokio::task::spawn_blocking(move || {
-        let (db, _config) = open_db_and_config()?;
-        db.remove_connection(&id_or_name)?;
+        let (db, config) = open_db_and_config()?;
+        let existing = db.connection(&id_or_name)?;
+        let removed = db.remove_connection(&id_or_name)?;
+        if removed
+            && let Some(connection) = existing
+            && let Err(e) = bayesian_ssh::services::credentials::CredentialStore::new(&config)
+                .remove(connection.id)
+        {
+            eprintln!(
+                "Failed to remove stored credential for '{}': {e}",
+                connection.name
+            );
+        }
         Ok(())
     })
     .await

@@ -9,6 +9,7 @@
 //! 2. Exposes `scp_upload` / `scp_download` that shell out to `scp -S <wrapper>`.
 //! 3. Supports recursive directory transfers via `scp -r`.
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -16,6 +17,7 @@ use anyhow::{Context, Result};
 use tokio::process::Command as TokioCommand;
 use tracing::{debug, info};
 
+use crate::config::AppConfig;
 use crate::models::Connection;
 use crate::services::auth::SSH_AUTH_SOCK;
 
@@ -150,6 +152,7 @@ fn create_bastion_wrapper(conn: &Connection) -> Result<tempfile::TempPath> {
 /// `recursive` enables `-r` for directory trees; `agent` is the configured
 /// ssh-agent socket (`auth.agent_socket`), passed to scp when set.
 pub async fn scp_upload(
+    config: &AppConfig,
     conn: &Connection,
     local: &Path,
     remote_path: &str,
@@ -161,20 +164,50 @@ pub async fn scp_upload(
     // The caller owns the terminal (progress bars): silence scp's own meter
     // and capture its diagnostics instead of letting them scribble over it.
     quiet_scp_argv(&mut argv);
-    run_scp(&argv, true, agent).await
+    let extra_env = credential_env(config, conn);
+    add_single_password_prompt(&mut argv, !extra_env.is_empty());
+    run_scp(&argv, true, agent, &extra_env).await
 }
 
 /// Download `remote_path` from the target to `local`; `agent` as in [`scp_upload`].
 pub async fn scp_download(
+    config: &AppConfig,
     conn: &Connection,
     remote_path: &str,
     local: &Path,
     recursive: bool,
     agent: Option<&Path>,
 ) -> Result<()> {
-    let (argv, _wrapper_guard) =
+    let (mut argv, _wrapper_guard) =
         build_scp_argv(conn, local, remote_path, recursive, Direction::Download)?;
-    run_scp(&argv, false, agent).await
+    let extra_env = credential_env(config, conn);
+    add_single_password_prompt(&mut argv, !extra_env.is_empty());
+    run_scp(&argv, false, agent, &extra_env).await
+}
+
+fn credential_env(config: &AppConfig, conn: &Connection) -> Vec<(String, String)> {
+    match crate::services::credentials::askpass_env(config, conn, std::io::stdin().is_terminal()) {
+        Ok(env) => env,
+        Err(e) => {
+            debug!("Could not prepare stored-credential askpass: {e}");
+            Vec::new()
+        }
+    }
+}
+
+fn add_single_password_prompt(argv: &mut Vec<String>, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    const OPT: &str = "NumberOfPasswordPrompts=1";
+    if argv.iter().any(|a| a == OPT) {
+        return;
+    }
+    let mut insert_at = argv.len();
+    if let Some(pos) = argv.iter().position(|a| a == "--") {
+        insert_at = pos;
+    }
+    argv.splice(insert_at..insert_at, ["-o".into(), OPT.into()]);
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -304,12 +337,20 @@ fn quiet_scp_argv(argv: &mut Vec<String>) {
 
 /// Run scp. When `capture` is set, stdout is discarded and stderr is captured
 /// into the returned error instead of being written to the terminal.
-async fn run_scp(argv: &[String], capture: bool, agent: Option<&Path>) -> Result<()> {
+async fn run_scp(
+    argv: &[String],
+    capture: bool,
+    agent: Option<&Path>,
+    extra_env: &[(String, String)],
+) -> Result<()> {
     let (cmd_name, args) = argv.split_first().expect("argv non-empty");
     let command = || {
         let mut cmd = TokioCommand::new(cmd_name);
         if let Some(sock) = agent {
             cmd.env(SSH_AUTH_SOCK, sock);
+        }
+        for (key, value) in extra_env {
+            cmd.env(key, value);
         }
         cmd
     };

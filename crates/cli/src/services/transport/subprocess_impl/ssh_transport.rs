@@ -6,14 +6,15 @@
 
 use crate::models::Connection;
 use async_trait::async_trait;
+use std::io::IsTerminal;
 use std::process::Stdio;
 
 use super::SubprocessTransport;
-use super::argv::{ArgvExtras, prepare_ssh_command};
+use super::argv::{ArgvExtras, prepare_ssh_command_with_env};
 use super::interactive::{
     cert_through_kerberos_bastion, needs_tty, prepare_control_dir, require_kerberos_ticket,
 };
-use super::process::{classify_ssh_failure, run_argv_limited, write_cert_files};
+use super::process::{classify_ssh_failure, run_argv_limited_with_env, write_cert_files};
 use crate::services::transport::types::{
     CappedBuf, ExecOptions, ExecOutput, ForwardHandle, LimitedOutput, PtyIo, SftpSession,
     ShellHandle, SshTransport, TransportError,
@@ -46,12 +47,13 @@ pub(super) fn summarize_ssh_stderr(stderr: &str) -> String {
 fn spawn_forward_child(
     argv: &[String],
     agent_socket: Option<&std::path::Path>,
+    extra_env: &[(String, String)],
 ) -> Result<ForwardHandle, TransportError> {
     let (cmd_name, args) = argv
         .split_first()
         .ok_or_else(|| TransportError::Permanent(anyhow::anyhow!("empty argv")))?;
 
-    let mut child = prepare_ssh_command(cmd_name, agent_socket)
+    let mut child = prepare_ssh_command_with_env(cmd_name, agent_socket, extra_env)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -117,6 +119,18 @@ fn spawn_forward_child(
     Ok(ForwardHandle::with_exit(task, cancel_tx, exit_rx))
 }
 
+impl SubprocessTransport {
+    fn credential_env(&self, conn: &Connection, allow_prompt: bool) -> Vec<(String, String)> {
+        match crate::services::credentials::askpass_env(&self.config, conn, allow_prompt) {
+            Ok(env) => env,
+            Err(e) => {
+                tracing::debug!("Could not prepare stored-credential askpass: {e}");
+                Vec::new()
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl SshTransport for SubprocessTransport {
     async fn open_shell(
@@ -138,23 +152,32 @@ impl SshTransport for SubprocessTransport {
             return self.run_interactive_exec(conn, command).await;
         }
 
-        let argv = Self::build_exec_argv(
+        let allow_prompt = std::io::stdin().is_terminal();
+        let extra_env = self.credential_env(conn, allow_prompt);
+        let allow_password = !extra_env.is_empty();
+        let argv = Self::build_exec_argv_with_auth(
             conn,
             command,
             &self.config.transport.strict_host_key_checking,
+            &ArgvExtras::default(),
+            allow_password,
         );
         let (cmd_name, args) = argv
             .split_first()
             .ok_or_else(|| TransportError::permanent(anyhow::anyhow!("empty argv")))?;
 
-        let output = prepare_ssh_command(cmd_name, self.config.auth.agent_socket.as_deref())
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .map_err(|e| TransportError::permanent(anyhow::Error::from(e)))?;
+        let output = prepare_ssh_command_with_env(
+            cmd_name,
+            self.config.auth.agent_socket.as_deref(),
+            &extra_env,
+        )
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| TransportError::permanent(anyhow::Error::from(e)))?;
 
         let stdout_str = String::from_utf8_lossy(&output.stdout);
         let stderr_str = String::from_utf8_lossy(&output.stderr);
@@ -219,20 +242,25 @@ impl SshTransport for SubprocessTransport {
                 .map(|(_, key, cert)| (key.clone(), cert.clone())),
             control_dir: opts.control_dir.clone(),
         };
-        let argv = Self::build_exec_argv_with(
+        let allow_prompt = !opts.non_interactive && std::io::stdin().is_terminal();
+        let extra_env = self.credential_env(conn, allow_prompt);
+        let allow_password = !extra_env.is_empty();
+        let argv = Self::build_exec_argv_with_auth(
             conn,
             command,
             &self.config.transport.strict_host_key_checking,
             &extras,
+            allow_password,
         );
         let (cmd_name, args) = argv
             .split_first()
             .ok_or_else(|| TransportError::permanent(anyhow::anyhow!("empty argv")))?;
-        let out = run_argv_limited(
+        let out = run_argv_limited_with_env(
             cmd_name,
             args,
             opts,
             self.config.auth.agent_socket.as_deref(),
+            &extra_env,
         )
         .await?;
         drop(cert_files);
@@ -270,7 +298,8 @@ impl SshTransport for SubprocessTransport {
             remote_port,
             &self.config.transport.strict_host_key_checking,
         );
-        spawn_forward_child(&argv, self.config.auth.agent_socket.as_deref())
+        let extra_env = self.credential_env(conn, std::io::stdin().is_terminal());
+        spawn_forward_child(&argv, self.config.auth.agent_socket.as_deref(), &extra_env)
     }
 
     async fn forward_remote(
@@ -289,7 +318,8 @@ impl SshTransport for SubprocessTransport {
             local_port,
             &self.config.transport.strict_host_key_checking,
         );
-        spawn_forward_child(&argv, self.config.auth.agent_socket.as_deref())
+        let extra_env = self.credential_env(conn, std::io::stdin().is_terminal());
+        spawn_forward_child(&argv, self.config.auth.agent_socket.as_deref(), &extra_env)
     }
 
     async fn forward_dynamic(
@@ -304,7 +334,8 @@ impl SshTransport for SubprocessTransport {
             bind_port,
             &self.config.transport.strict_host_key_checking,
         );
-        spawn_forward_child(&argv, self.config.auth.agent_socket.as_deref())
+        let extra_env = self.credential_env(conn, std::io::stdin().is_terminal());
+        spawn_forward_child(&argv, self.config.auth.agent_socket.as_deref(), &extra_env)
     }
 
     async fn run_interactive(
@@ -312,20 +343,32 @@ impl SshTransport for SubprocessTransport {
         conn: &Connection,
         recorder: Option<crate::services::recording::SharedRecorder>,
     ) -> Result<i32, TransportError> {
-        let argv =
-            Self::build_shell_argv_with_shkc(conn, self.config.transport.host_key_policy(), true);
+        let allow_prompt = std::io::stdin().is_terminal();
+        let extra_env = self.credential_env(conn, allow_prompt);
+        let allow_password = !extra_env.is_empty();
+        let argv = Self::build_shell_argv_ext_auth(
+            conn,
+            self.config.transport.host_key_policy(),
+            true,
+            &super::argv::ShellExtras::default(),
+            allow_password,
+        );
         let (cmd_name, args) = argv
             .split_first()
             .ok_or_else(|| TransportError::permanent(anyhow::anyhow!("empty argv")))?;
 
         let Some(recorder) = recorder else {
-            let mut child = prepare_ssh_command(cmd_name, self.config.auth.agent_socket.as_deref())
-                .args(args)
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .map_err(|e| TransportError::permanent(anyhow::Error::from(e)))?;
+            let mut child = prepare_ssh_command_with_env(
+                cmd_name,
+                self.config.auth.agent_socket.as_deref(),
+                &extra_env,
+            )
+            .args(args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| TransportError::permanent(anyhow::Error::from(e)))?;
 
             let status = child
                 .wait()
@@ -359,6 +402,7 @@ impl SshTransport for SubprocessTransport {
             rows,
             cols,
             agent_socket: self.config.auth.agent_socket.as_deref(),
+            extra_env: &extra_env,
         })
         .map_err(|e| TransportError::permanent(anyhow::anyhow!(e)))?;
 

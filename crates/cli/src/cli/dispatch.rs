@@ -25,7 +25,9 @@ impl Cli {
     pub fn is_quiet(&self) -> bool {
         matches!(
             &self.command,
-            Some(Commands::Completions { .. } | Commands::Complete { .. })
+            Some(
+                Commands::Completions { .. } | Commands::Complete { .. } | Commands::Askpass { .. }
+            )
         )
     }
 
@@ -48,6 +50,7 @@ impl Cli {
             None => std::io::stdin().is_terminal(),
             Some(
                 Commands::Connect { .. }
+                | Commands::Credentials { .. }
                 | Commands::Ping { .. }
                 | Commands::Teams { .. }
                 | Commands::Org { .. }
@@ -176,6 +179,12 @@ impl Cli {
             }
             Commands::Show { target } => commands::show::execute(target, config).await,
             Commands::Confirm { target } => commands::confirm::execute(target, config).await,
+            Commands::Credentials { command } => {
+                commands::credentials::execute(command, config).await
+            }
+            Commands::Askpass { prompt } => {
+                commands::credentials::askpass(prompt.as_deref().unwrap_or_default(), config)
+            }
             Commands::Edit {
                 target,
                 name,

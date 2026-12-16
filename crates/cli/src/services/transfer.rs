@@ -602,6 +602,7 @@ impl TransferService {
             remote_path,
         );
         scp_impl::scp_upload(
+            &self.config,
             connection,
             local_path,
             remote_path,
@@ -626,6 +627,7 @@ impl TransferService {
             local_path.display(),
         );
         scp_impl::scp_download(
+            &self.config,
             connection,
             remote_path,
             local_path,

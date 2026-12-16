@@ -2,6 +2,8 @@
 //!
 //! This is the existing behavior extracted behind the `SshTransport` trait.
 
+mod credentials;
+
 use crate::config::HostKeyPolicy;
 use crate::models::Connection;
 use std::path::PathBuf;

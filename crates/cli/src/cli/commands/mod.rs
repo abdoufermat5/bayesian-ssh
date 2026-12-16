@@ -8,6 +8,7 @@ pub mod completions;
 pub mod config;
 pub mod confirm;
 pub mod connect;
+pub mod credentials;
 pub mod desktop;
 pub mod doctor;
 pub mod duplicate;

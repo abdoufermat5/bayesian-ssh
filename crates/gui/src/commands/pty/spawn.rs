@@ -93,6 +93,15 @@ fn spawn_pty_blocking(
         .split_first()
         .ok_or_else(|| "SSH command generation failed".to_string())?;
 
+    let extra_env =
+        match bayesian_ssh::services::credentials::askpass_env(&config, &connection, false) {
+            Ok(env) => env,
+            Err(e) => {
+                eprintln!("Could not prepare stored-credential askpass: {e}");
+                Vec::new()
+            }
+        };
+
     // Spawn inside a fresh PTY via the shared module. It inherits env vars so
     // Kerberos tickets (KRB5CCNAME) and ssh-agent (SSH_AUTH_SOCK) are passed
     // down, and forces TERM=xterm-256color for xterm.js compatibility.
@@ -103,6 +112,7 @@ fn spawn_pty_blocking(
             rows: bayesian_ssh::services::pty::DEFAULT_ROWS,
             cols: bayesian_ssh::services::pty::DEFAULT_COLS,
             agent_socket: config.auth.agent_socket.as_deref(),
+            extra_env: &extra_env,
         })?;
 
     let child = spawned.child;

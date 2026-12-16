@@ -377,8 +377,8 @@ pub async fn copy_ssh_key_to_target(
     target: String,
     key_path: Option<String>,
 ) -> Result<String, CommandError> {
-    let (conn, pub_key_path) = run_blocking(move || {
-        let (database, _config) = open_db_and_config()?;
+    let (conn, pub_key_path, config) = run_blocking(move || {
+        let (database, config) = open_db_and_config()?;
 
         let conn = database
             .connection_or_alias(&target)?
@@ -416,7 +416,7 @@ pub async fn copy_ssh_key_to_target(
             return Err(format!("Public key file not found: {}", pub_key_path.display()).into());
         }
 
-        Ok((conn, pub_key_path))
+        Ok((conn, pub_key_path, config))
     })
     .await?;
 
@@ -453,8 +453,14 @@ pub async fn copy_ssh_key_to_target(
         let (bin, args) = ssh_argv
             .split_first()
             .expect("ssh_argv starts with the ssh binary");
-        let status = Command::new(bin)
-            .args(args)
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        if let Ok(env) =
+            bayesian_ssh::services::credentials::askpass_env(&config, &conn, false)
+        {
+            cmd.envs(env);
+        }
+        let status = cmd
             .status()
             .map_err(|e| CommandError::from(format!("Failed to execute ssh: {e}")))?;
 

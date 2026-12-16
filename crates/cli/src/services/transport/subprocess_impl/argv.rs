@@ -44,10 +44,20 @@ fn proxy_quote(value: &str) -> String {
 ///
 /// `agent` is the configured ssh-agent socket (`auth.agent_socket`); when set it
 /// replaces the inherited `SSH_AUTH_SOCK`.
-pub(super) fn prepare_ssh_command(program: &str, agent: Option<&Path>) -> TokioCommand {
+/// Prepare a spawned `ssh`/`scp`/`sftp` command, plus extra environment
+/// variables (for example the stored-credential askpass bridge). Extra vars
+/// are applied last.
+pub(super) fn prepare_ssh_command_with_env(
+    program: &str,
+    agent: Option<&Path>,
+    extra_env: &[(String, String)],
+) -> TokioCommand {
     let mut cmd = TokioCommand::new(program);
     if let Some(sock) = agent {
         cmd.env(SSH_AUTH_SOCK, sock);
+    }
+    for (key, value) in extra_env {
+        cmd.env(key, value);
     }
     let bad_term = match std::env::var_os("TERM") {
         None => true,
@@ -152,31 +162,54 @@ impl SubprocessTransport {
     /// bastions only.  Interactive bastions (kerberos + bastion) cannot
     /// pass a remote command via the argv — use `run_interactive_exec`
     /// instead.
+    #[cfg(test)]
     pub(crate) fn build_exec_argv(conn: &Connection, command: &str, shkc: &str) -> Vec<String> {
         Self::build_exec_argv_with(conn, command, shkc, &ArgvExtras::default())
     }
 
     /// [`Self::build_exec_argv`] plus the AI/limited-exec switches: `BatchMode`,
     /// `ConnectTimeout`, no forwarding, and a certificate identity.
+    #[cfg(test)]
     pub(crate) fn build_exec_argv_with(
         conn: &Connection,
         command: &str,
         shkc: &str,
         extras: &ArgvExtras,
     ) -> Vec<String> {
+        Self::build_exec_argv_with_auth(conn, command, shkc, extras, false)
+    }
+
+    /// Like [`Self::build_exec_argv_with`], with `allow_password` permitting
+    /// OpenSSH's askpass bridge to answer one password prompt instead of
+    /// setting `BatchMode=yes` (which disables SSH_ASKPASS).
+    pub(crate) fn build_exec_argv_with_auth(
+        conn: &Connection,
+        command: &str,
+        shkc: &str,
+        extras: &ArgvExtras,
+        allow_password: bool,
+    ) -> Vec<String> {
         let mut argv: Vec<String> = vec!["ssh".into()];
         // Non-interactive: no remote PTY. A forced TTY makes ssh print
         // "Connection to <host> closed." and merges remote stderr into stdout.
         argv.push("-T".into());
+        if allow_password {
+            // Answer a single password prompt through SSH_ASKPASS; never retry
+            // a rejected stored password over and over.
+            argv.push("-o".into());
+            argv.push("NumberOfPasswordPrompts=1".into());
+        }
         if extras.non_interactive {
             // An agent run must not hand the user's agent or ports to the host.
             argv.push("-a".into());
             argv.push("-x".into());
             argv.push("-o".into());
             argv.push("ClearAllForwardings=yes".into());
-            // Never prompt for a password, passphrase or host key.
-            argv.push("-o".into());
-            argv.push("BatchMode=yes".into());
+            if !allow_password {
+                // Never prompt for a password, passphrase or host key.
+                argv.push("-o".into());
+                argv.push("BatchMode=yes".into());
+            }
         }
         if let Some(secs) = extras.connect_timeout_secs {
             argv.push("-o".into());
@@ -226,13 +259,18 @@ impl SubprocessTransport {
 
         if conn.bastion.is_some() {
             let hop = HopOptions {
-                non_interactive: extras.non_interactive,
+                non_interactive: extras.non_interactive && !allow_password,
                 connect_timeout_secs: extras.connect_timeout_secs,
             };
             argv.push("-o".into());
+            let hop_leading = if allow_password {
+                " -T -o NumberOfPasswordPrompts=1"
+            } else {
+                " -T"
+            };
             argv.push(format!(
                 "ProxyCommand={}",
-                jump_proxy_command(conn, " -T", shkc, &hop)
+                jump_proxy_command(conn, hop_leading, shkc, &hop)
             ));
         }
         argv.push("-p".into());
@@ -278,6 +316,18 @@ impl SubprocessTransport {
         enforce_target_shkc: bool,
         extras: &ShellExtras,
     ) -> Vec<String> {
+        Self::build_shell_argv_ext_auth(conn, policy, enforce_target_shkc, extras, false)
+    }
+
+    /// Like [`Self::build_shell_argv_ext`], with `allow_password` letting the
+    /// stored-credential askpass bridge work in otherwise non-interactive runs.
+    pub(super) fn build_shell_argv_ext_auth(
+        conn: &Connection,
+        policy: HostKeyPolicy,
+        enforce_target_shkc: bool,
+        extras: &ShellExtras,
+        allow_password: bool,
+    ) -> Vec<String> {
         let mut argv: Vec<String> = vec!["ssh".into()];
         // Force remote TTY allocation even when stdin is not a terminal (e.g. GUI background process)
         argv.push("-tt".into());
@@ -287,6 +337,11 @@ impl SubprocessTransport {
         // the user, so the agent hop must carry the same credentials a human
         // session uses (`-A` when opted in, TGT delegation for GSSAPI targets).
         let interactive_bastion = conn.use_kerberos && conn.bastion.is_some();
+        if allow_password {
+            // One askpass-answered password attempt, never a retry loop.
+            argv.push("-o".into());
+            argv.push("NumberOfPasswordPrompts=1".into());
+        }
         if extras.non_interactive {
             if interactive_bastion && conn.forward_agent {
                 argv.push("-A".into());
@@ -297,9 +352,11 @@ impl SubprocessTransport {
                 argv.push("ClearAllForwardings=yes".into());
             }
             argv.push("-x".into());
-            // Fail instead of waiting for a password/OTP prompt.
-            argv.push("-o".into());
-            argv.push("BatchMode=yes".into());
+            if !allow_password {
+                // Fail instead of waiting for a password/OTP prompt.
+                argv.push("-o".into());
+                argv.push("BatchMode=yes".into());
+            }
             if let Some(secs) = extras.connect_timeout_secs {
                 argv.push("-o".into());
                 argv.push(format!("ConnectTimeout={secs}"));
@@ -354,13 +411,18 @@ impl SubprocessTransport {
             } else {
                 // ProxyCommand with forced TTY allocation on the bastion connection
                 let hop = HopOptions {
-                    non_interactive: extras.non_interactive,
+                    non_interactive: extras.non_interactive && !allow_password,
                     connect_timeout_secs: extras.connect_timeout_secs,
                 };
                 argv.push("-o".into());
+                let hop_leading = if allow_password {
+                    " -tt -o RequestTTY=force -o NumberOfPasswordPrompts=1"
+                } else {
+                    " -tt -o RequestTTY=force"
+                };
                 argv.push(format!(
                     "ProxyCommand={}",
-                    jump_proxy_command(conn, " -tt -o RequestTTY=force", policy.as_str(), &hop)
+                    jump_proxy_command(conn, hop_leading, policy.as_str(), &hop)
                 ));
                 argv.push("-p".into());
                 argv.push(conn.port.to_string());

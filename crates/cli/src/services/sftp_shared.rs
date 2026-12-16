@@ -166,6 +166,7 @@ fn run_interactive_ls(
     argv: &[String],
     path: &str,
     agent: Option<&std::path::Path>,
+    extra_env: &[(String, String)],
 ) -> Result<Output, String> {
     use std::io::{Read, Write};
     use std::process::Stdio;
@@ -187,6 +188,9 @@ fn run_interactive_ls(
     let mut command = std::process::Command::new(cmd_name);
     if let Some(sock) = agent {
         command.env(SSH_AUTH_SOCK, sock);
+    }
+    for (key, value) in extra_env {
+        command.env(key, value);
     }
     let mut child = command
         .args(args)
@@ -626,17 +630,37 @@ pub fn list_remote_directory(
     };
     let conn = resolve_connection(config, connection_name)?;
 
-    let (argv, is_interactive) =
+    let (mut argv, is_interactive) =
         build_ls_argv(&conn, path, &config.transport.strict_host_key_checking);
 
     let agent = config.auth.agent_socket.as_deref();
+    let extra_env = match crate::services::credentials::askpass_env(config, &conn, false) {
+        Ok(env) => env,
+        Err(e) => {
+            tracing::debug!("Could not prepare stored-credential askpass: {e}");
+            Vec::new()
+        }
+    };
+    if !extra_env.is_empty() {
+        // A stored password is answered through SSH_ASKPASS: allow exactly one
+        // password attempt (and no BatchMode, which would disable askpass).
+        if let Some(pos) = argv.iter().position(|arg| arg == "--") {
+            argv.splice(
+                pos..pos,
+                ["-o".to_string(), "NumberOfPasswordPrompts=1".to_string()],
+            );
+        }
+    }
     let output = if is_interactive {
-        run_interactive_ls(&argv, path, agent)?
+        run_interactive_ls(&argv, path, agent, &extra_env)?
     } else {
         let (cmd_name, args) = argv.split_first().ok_or("empty argv")?;
         let mut cmd = Command::new(cmd_name);
         if let Some(sock) = agent {
             cmd.env(SSH_AUTH_SOCK, sock);
+        }
+        for (key, value) in &extra_env {
+            cmd.env(key, value);
         }
         cmd.args(args);
         run_command_with_timeout(&mut cmd, OP_TIMEOUT)?

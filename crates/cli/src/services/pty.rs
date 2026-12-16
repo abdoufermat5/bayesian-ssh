@@ -43,6 +43,9 @@ pub struct PtySpawnOptions<'a> {
     /// The configured ssh-agent socket (`auth.agent_socket`); when set it
     /// replaces the inherited `SSH_AUTH_SOCK`.
     pub agent_socket: Option<&'a std::path::Path>,
+    /// Extra environment variables applied after the inherited environment
+    /// (e.g. the stored-credential `SSH_ASKPASS` bridge).
+    pub extra_env: &'a [(String, String)],
 }
 
 /// Spawn a command inside a fresh PTY.
@@ -61,6 +64,9 @@ pub fn spawn(options: PtySpawnOptions<'_>) -> Result<SpawnedPty, String> {
     }
     if let Some(sock) = options.agent_socket {
         cmd_builder.env(crate::services::auth::SSH_AUTH_SOCK, sock);
+    }
+    for (key, value) in options.extra_env {
+        cmd_builder.env(key, value);
     }
 
     // Ensure TERM is set for xterm.js compatibility — without this,

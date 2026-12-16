@@ -413,6 +413,11 @@ async fn spawn_remote_forward(
     if let Some(sock) = cfg.auth.agent_socket.as_deref() {
         cmd.env(SSH_AUTH_SOCK, sock);
     }
+    if let Ok(extra_env) = bayesian_ssh::services::credentials::askpass_env(cfg, conn, false) {
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+    }
     let mut child = cmd
         .args(args)
         .stdin(Stdio::null())

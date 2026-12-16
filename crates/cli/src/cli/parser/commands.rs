@@ -542,6 +542,30 @@ pub enum Commands {
         shell: clap_complete::Shell,
     },
 
+    /// Manage stored SSH passwords for saved connections
+    #[command(
+        display_order = 412,
+        long_about = "Store SSH passwords encrypted in the active environment.\n\n\
+            Passwords are bound to the connection's route and are never included in\n\
+            export, backup or team sync. Set BSSH_CREDENTIAL_PASSPHRASE for scripts.\n\n\
+            Examples:\n\
+              bssh credentials set web-prod\n\
+              bssh credentials list\n\
+              bssh credentials forget web-prod"
+    )]
+    Credentials {
+        #[command(subcommand)]
+        command: CredentialsCommands,
+    },
+
+    /// Internal: OpenSSH askpass bridge (reads stored credential for bssh)
+    #[command(name = "__askpass", hide = true)]
+    Askpass {
+        /// Prompt supplied by ssh/scp/sftp
+        #[arg(allow_hyphen_values = true)]
+        prompt: Option<String>,
+    },
+
     /// Internal: emit dynamic Bayesian-ranked completion candidates
     #[command(name = "_complete", hide = true)]
     Complete {
@@ -858,6 +882,29 @@ pub enum Commands {
         /// Connection name, alias, or ID
         target: String,
     },
+}
+
+/// Subcommands for `bssh credentials`.
+#[derive(Subcommand)]
+pub enum CredentialsCommands {
+    /// Save an SSH password for a saved connection
+    Set {
+        /// Connection name, alias, or ID
+        target: String,
+        /// Store the bastion/jump-host password instead of the target password
+        #[arg(long)]
+        bastion: bool,
+        /// Read the password from stdin instead of prompting
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Remove the stored credential(s) for a saved connection
+    Forget {
+        /// Connection name, alias, or ID
+        target: String,
+    },
+    /// List connections that have a stored credential
+    List,
 }
 
 fn parse_octal(s: &str) -> Result<u32, String> {

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.19.0] - 2026-12-16
+
+### Added
+- **Stored password credentials for SSH.** Hosts that only accept password authentication now work across native and subprocess transports. Manage per-connection passwords with `bssh credentials set [--bastion] [--password-stdin] <target>`, inspect them with `bssh credentials list`, and remove them with `bssh credentials forget <target>`. Unlock the vault non-interactively with `BSSH_CREDENTIAL_PASSPHRASE`, or enter the passphrase on first use.
+- **Keyboard-interactive password auth.** The native client answers password-style keyboard-interactive prompts with stored or prompted passwords, and offers a passphrase prompt for passphrase-protected SSH keys.
+- **Askpass bridge for OpenSSH subprocesses.** `ssh`, `scp`, `sftp`, PTY sessions, tunnels, `bssh ping`, `bssh key copy`, and the desktop terminal, file browser, key copy and tunnels all obtain stored passwords through the hidden `bssh __askpass` helper without putting passwords in argv or environment variables. Set `BSSH_ASKPASS_BIN` when the CLI helper is not next to the GUI binary or on `PATH`.
+
+### Security
+- **Encrypted, route-bound, local-only credential vault.** Passwords are stored per connection in `<environment>/credentials/<uuid>.enc`, encrypted with Argon2id + AES-256-GCM (0600 file in a 0700 directory), bound to the connection's host/port/user/bastion route, and never written to the SQLite database, exports, team sync payloads or command output. Secrets are zeroized where practical.
+- **Automatic invalidation.** Editing a connection's route, confirming a team-sync route change, or removing a connection deletes its stored credential; a credential whose route no longer matches is never offered. A rejected stored password is not retried in a loop, and OpenSSH password attempts are capped at one per hop.
+- **No secrets in process arguments or environment.** Subprocesses receive an askpass context with routing metadata, not the password; the askpass helper refuses passphrase, OTP, MFA and verification-code prompts.
+
+### Changed
+- Interactive-auth errors now point to `bssh credentials set` (and `--bastion` for bastion hosts) when a key or agent is unavailable.
+
 ## [2.18.4] - 2026-12-11
 
 ### Fixed

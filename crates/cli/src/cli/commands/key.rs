@@ -6,6 +6,7 @@ use crate::ui::{Glyph, KvList, Style, Table, Tone, heading};
 use anyhow::{Result, anyhow};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::IsTerminal;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -259,6 +260,15 @@ pub async fn execute_copy(config: AppConfig, target: String, key: Option<String>
     cmd.arg("--")
         .arg(format!("{}@{}", conn.user, conn.host))
         .arg(remote_cmd);
+    match crate::services::credentials::askpass_env(&config, &conn, std::io::stdin().is_terminal())
+    {
+        Ok(env) => {
+            cmd.envs(env);
+        }
+        Err(e) => {
+            tracing::debug!("stored credential helper unavailable for key copy: {e}");
+        }
+    }
     let status = cmd.status()?;
 
     if status.success() {

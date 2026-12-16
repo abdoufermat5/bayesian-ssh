@@ -2,6 +2,7 @@ pub mod agent;
 pub mod ai;
 pub mod auth;
 pub mod context;
+pub mod credentials;
 pub mod crypto;
 pub mod inventory;
 pub mod kerberos;

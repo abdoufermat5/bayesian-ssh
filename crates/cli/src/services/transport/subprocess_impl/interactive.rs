@@ -6,11 +6,12 @@
 //! This is the existing behavior extracted behind the `SshTransport` trait.
 
 use crate::models::Connection;
+use std::io::IsTerminal;
 use std::process::Stdio;
 use tokio::process::Command as TokioCommand;
 
 use super::SubprocessTransport;
-use super::argv::{ShellExtras, prepare_ssh_command};
+use super::argv::{ShellExtras, prepare_ssh_command_with_env};
 use super::process::classify_ssh_failure;
 use crate::services::transport::types::{ExecOptions, ExecOutput, LimitedOutput, TransportError};
 
@@ -52,8 +53,23 @@ impl SubprocessTransport {
         let marker_start = format!("{marker}_START");
         let marker_end = format!("{marker}_END");
 
-        let mut argv =
-            Self::build_shell_argv_ext(conn, self.config.transport.host_key_policy(), true, extras);
+        let allow_prompt = !extras.non_interactive && std::io::stdin().is_terminal();
+        let extra_env =
+            match crate::services::credentials::askpass_env(&self.config, conn, allow_prompt) {
+                Ok(env) => env,
+                Err(e) => {
+                    tracing::debug!("Could not prepare stored-credential askpass: {e}");
+                    Vec::new()
+                }
+            };
+        let allow_password = !extra_env.is_empty();
+        let mut argv = Self::build_shell_argv_ext_auth(
+            conn,
+            self.config.transport.host_key_policy(),
+            true,
+            extras,
+            allow_password,
+        );
         if let Some(pos) = argv.iter().position(|a| a == "-t" || a == "-tt") {
             argv[pos] = "-tt".into();
         }
@@ -61,15 +77,19 @@ impl SubprocessTransport {
             .split_first()
             .ok_or_else(|| TransportError::permanent(anyhow::anyhow!("empty argv")))?;
 
-        let mut child = prepare_ssh_command(cmd_name, self.config.auth.agent_socket.as_deref())
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // The overall timeout drops this future: the ssh child must die with it.
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| TransportError::permanent(anyhow::Error::from(e)))?;
+        let mut child = prepare_ssh_command_with_env(
+            cmd_name,
+            self.config.auth.agent_socket.as_deref(),
+            &extra_env,
+        )
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // The overall timeout drops this future: the ssh child must die with it.
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| TransportError::permanent(anyhow::Error::from(e)))?;
 
         let mut stdin = match child.stdin.take() {
             Some(s) => s,
@@ -344,7 +364,7 @@ pub(super) fn prompt_error(conn: &Connection, prompt: AuthPrompt) -> TransportEr
     let bastion = conn.bastion.as_deref().unwrap_or(&conn.host);
     TransportError::permanent(anyhow::anyhow!(
         "the bastion {bastion} asks for {}; agents cannot answer prompts. \
-         Use a key, ssh-agent or a Kerberos ticket for the bastion",
+         Use a key, ssh-agent or a Kerberos ticket for the bastion, or store its password with `bssh credentials set --bastion`",
         prompt.describe()
     ))
 }
