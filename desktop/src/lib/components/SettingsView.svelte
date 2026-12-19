@@ -9,6 +9,7 @@
   } from "$lib/stores/settingsNav.svelte";
   import ProfilesSettings from "./settings/ProfilesSettings.svelte";
   import AgentSettings from "./settings/AgentSettings.svelte";
+  import CredentialsSettings from "./settings/CredentialsSettings.svelte";
   import KerberosSettings from "./settings/KerberosSettings.svelte";
   import TerminalSettings from "./settings/TerminalSettings.svelte";
   import LogsSettings from "./settings/LogsSettings.svelte";
@@ -58,7 +59,7 @@
 
   const LEADS: Record<SettingsSectionId, string> = {
     workspace: "Environment profiles, host search and where your data lives.",
-    connection: "SSH agent, Kerberos tickets and the values used when a host doesn't set its own.",
+    connection: "SSH agent, Kerberos tickets, stored passwords and the values used when a host doesn't set its own.",
     terminal: "Typography, cursor and behaviour of terminal sessions, file browsing and optional sections.",
     privacy: "What the app keeps about your sessions, and how much it logs.",
     appearance: "Theme, density and how dates are displayed.",
@@ -133,6 +134,7 @@
             />
           {:else if active === "connection"}
             <AgentSettings bind:settings bind:workspace {onSave} {onSaveWorkspace} />
+            <CredentialsSettings />
             <KerberosSettings bind:settings {onSave} />
           {:else if active === "terminal"}
             <TerminalSettings bind:settings {onSave} />

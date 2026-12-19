@@ -14,6 +14,7 @@ pub mod ai;
 pub mod allowed_paths;
 pub mod app;
 pub mod connections;
+pub mod credentials;
 mod db_pool;
 pub mod dialogs;
 pub mod env;
@@ -35,6 +36,7 @@ pub use agent::*;
 pub use allowed_paths::AllowedPaths;
 pub use app::*;
 pub use connections::*;
+pub use credentials::*;
 pub use db_pool::{open_db_and_config, open_pooled_db};
 pub use dialogs::*;
 pub use env::*;
@@ -97,6 +99,16 @@ struct CachedConfig {
 }
 
 static CONFIG_CACHE: Mutex<Option<CachedConfig>> = Mutex::new(None);
+
+/// Drop the cached `AppConfig` so the next [`load_config`] reads the newly
+/// active profile from disk. The cache also keys on the `active_env` file
+/// stamp; this makes a switch take effect even if that stamp is unchanged.
+pub(crate) fn invalidate_config_cache() {
+    let mut cache = CONFIG_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *cache = None;
+}
 
 /// The active config for connecting: when `config.json` names no ssh-agent
 /// socket, the one the app is using (see [`crate::agent_socket`]) fills in.

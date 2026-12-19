@@ -304,4 +304,25 @@ Object.assign(handlers, {
   get_kerberos_status: () => kerberosStatus(),
   renew_kerberos_ticket: () => kerberosStatus(),
   acquire_kerberos_ticket: () => kerberosStatus(),
+  credentials_vault_status: () => ({
+    locked: true,
+    unlocked: false,
+    hasCredentials: false,
+    envPassphrase: false,
+  }),
+  credentials_unlock: () => ({
+    locked: false,
+    unlocked: true,
+    hasCredentials: false,
+    envPassphrase: false,
+  }),
+  credentials_lock: () => ({
+    locked: true,
+    unlocked: false,
+    hasCredentials: false,
+    envPassphrase: false,
+  }),
+  credentials_list: () => [],
+  credentials_set: () => null,
+  credentials_forget: () => true,
 });
