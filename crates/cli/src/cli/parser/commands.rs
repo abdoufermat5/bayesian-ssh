@@ -1,6 +1,7 @@
 //! The `bssh <command>` subcommand tree.
 
 use super::alias::AliasSubcommand;
+use super::credentials::CredentialsCommands;
 use super::env::EnvCommands;
 use super::key::KeyCommands;
 use super::org::OrgCommands;
@@ -547,9 +548,12 @@ pub enum Commands {
         display_order = 412,
         long_about = "Store SSH passwords encrypted in the active environment.\n\n\
             Passwords are bound to the connection's route and are never included in\n\
-            export, backup or team sync. Set BSSH_CREDENTIAL_PASSPHRASE for scripts.\n\n\
+            export, backup or team sync. Set BSSH_CREDENTIAL_PASSPHRASE for scripts.\n\
+            Unlock caches the vault passphrase in this process; lock clears that cache.\n\n\
             Examples:\n\
               bssh credentials set web-prod\n\
+              bssh credentials unlock\n\
+              bssh credentials lock\n\
               bssh credentials list\n\
               bssh credentials forget web-prod"
     )]
@@ -882,29 +886,6 @@ pub enum Commands {
         /// Connection name, alias, or ID
         target: String,
     },
-}
-
-/// Subcommands for `bssh credentials`.
-#[derive(Subcommand)]
-pub enum CredentialsCommands {
-    /// Save an SSH password for a saved connection
-    Set {
-        /// Connection name, alias, or ID
-        target: String,
-        /// Store the bastion/jump-host password instead of the target password
-        #[arg(long)]
-        bastion: bool,
-        /// Read the password from stdin instead of prompting
-        #[arg(long)]
-        password_stdin: bool,
-    },
-    /// Remove the stored credential(s) for a saved connection
-    Forget {
-        /// Connection name, alias, or ID
-        target: String,
-    },
-    /// List connections that have a stored credential
-    List,
 }
 
 fn parse_octal(s: &str) -> Result<u32, String> {

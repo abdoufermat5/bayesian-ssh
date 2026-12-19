@@ -117,6 +117,28 @@ fn suggestion_for(error: &anyhow::Error) -> Option<&'static str> {
         return Some("run `kinit` to obtain or renew your Kerberos ticket");
     }
 
+    if error_contains(error, "credential vault is locked") {
+        return Some(
+            "run `bssh credentials unlock`, or unlock the vault in the desktop app under Settings → Connection",
+        );
+    }
+
+    if error_contains(error, "no stored password") {
+        return Some(
+            "run `bssh credentials set <host>` (add `--bastion` for a jump-host password)",
+        );
+    }
+
+    if error_contains(error, "stored password") && error_contains(error, "rejected") {
+        return Some("update the saved password with `bssh credentials set <host>`");
+    }
+
+    if error_contains(error, "could not find the bssh cli executable")
+        || error_contains(error, "bssh_askpass_bin")
+    {
+        return Some("install the `bssh` CLI on PATH or set `BSSH_ASKPASS_BIN` to its executable");
+    }
+
     None
 }
 
@@ -164,5 +186,16 @@ mod tests {
     fn silent_exit_is_downcastable_from_anyhow() {
         let err: anyhow::Error = SilentExit.into();
         assert!(err.downcast_ref::<SilentExit>().is_some());
+    }
+
+    #[test]
+    fn locked_vault_error_gets_unlock_hint() {
+        let err =
+            anyhow::anyhow!("credential vault is locked; unlock it with `bssh credentials unlock`");
+        assert!(
+            suggestion_for(&err)
+                .unwrap()
+                .contains("bssh credentials unlock")
+        );
     }
 }

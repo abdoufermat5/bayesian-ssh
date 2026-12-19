@@ -117,8 +117,43 @@ pub async fn execute(command: CredentialsCommands, config: AppConfig) -> Result<
                 println!("No stored credentials in this environment.");
             }
         }
+        CredentialsCommands::Unlock => {
+            let passphrase = vault_passphrase_for_unlock()?;
+            store.unlock(passphrase.as_str())?;
+            println!("✅ Credential vault unlocked for this process.");
+        }
+        CredentialsCommands::Lock => {
+            store.lock();
+            if store.is_unlocked() {
+                println!(
+                    "Cleared the in-process vault cache. {} is still set, so the vault remains unlocked.",
+                    crate::services::credentials::CREDENTIAL_PASSPHRASE_ENV
+                );
+            } else {
+                println!("✅ Credential vault locked.");
+            }
+        }
     }
     Ok(())
+}
+
+fn vault_passphrase_for_unlock() -> Result<Zeroizing<String>> {
+    if let Ok(passphrase) = std::env::var(crate::services::credentials::CREDENTIAL_PASSPHRASE_ENV)
+        && !passphrase.is_empty()
+    {
+        return Ok(Zeroizing::new(passphrase));
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "cannot unlock the credential vault without a terminal; set {}",
+            crate::services::credentials::CREDENTIAL_PASSPHRASE_ENV
+        );
+    }
+    let passphrase = Zeroizing::new(rpassword::prompt_password("Credential vault passphrase: ")?);
+    if passphrase.is_empty() {
+        bail!("credential vault passphrase cannot be empty");
+    }
+    Ok(passphrase)
 }
 
 pub fn askpass(prompt: &str, config: AppConfig) -> Result<()> {

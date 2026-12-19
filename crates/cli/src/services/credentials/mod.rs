@@ -11,11 +11,9 @@
 //! lookup no longer matches and the old password is never sent to the new
 //! target. Removing a connection removes its credential file.
 
-use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -118,6 +116,11 @@ impl CredentialStore {
     /// Whether a credential file exists for this connection id.
     pub fn has_credential(&self, id: Uuid) -> bool {
         self.path_for(id).is_file()
+    }
+
+    /// Whether this environment has at least one stored credential file.
+    pub fn has_any_credentials(&self) -> Result<bool> {
+        Ok(self.any_credential_file()?.is_some())
     }
 
     /// Delete the stored credential for a connection (no unlock needed).
@@ -236,10 +239,7 @@ impl CredentialStore {
             return Ok(None);
         }
         let Some(passphrase) = self.passphrase(allow_prompt)? else {
-            bail!(
-                "the stored credential vault is locked; set {CREDENTIAL_PASSPHRASE_ENV} \
-                 or run interactively"
-            );
+            bail!("{}", vault::VAULT_LOCKED_ERROR);
         };
         let entry = self.decrypt_file(&path, &passphrase)?;
         if &entry.route != expected_route {
@@ -252,13 +252,66 @@ impl CredentialStore {
         Ok(Some(entry.into_record()))
     }
 
+    /// Cache `passphrase` for this credentials directory after verifying it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `passphrase` is empty or cannot decrypt an
+    /// existing credential file.
+    pub fn unlock(&self, passphrase: &str) -> Result<()> {
+        vault::reject_empty_passphrase(passphrase)?;
+        if let Some(path) = self.any_credential_file()? {
+            let secret = Zeroizing::new(passphrase.to_owned());
+            self.decrypt_file(&path, &secret)?;
+        }
+        vault::cache_passphrase(&self.dir, passphrase);
+        Ok(())
+    }
+
+    /// Drop the in-process passphrase cache for this credentials directory.
+    pub fn lock(&self) {
+        vault::clear_cached_passphrase(&self.dir);
+    }
+
+    /// Whether a vault passphrase is available from the environment or cache.
+    #[must_use]
+    pub fn is_unlocked(&self) -> bool {
+        self.known_passphrase().ok().flatten().is_some()
+    }
+
+    /// Whether stored credentials cannot currently be decrypted.
+    #[must_use]
+    pub fn vault_is_locked(&self) -> bool {
+        !self.is_unlocked()
+    }
+
     /// The currently known vault passphrase, from env or process cache.
     /// Never prompts.
     pub(super) fn known_passphrase(&self) -> Result<Option<Zeroizing<String>>> {
-        if let Some(passphrase) = env_passphrase() {
+        if let Some(passphrase) = vault::env_passphrase() {
             return Ok(Some(passphrase));
         }
-        Ok(cached_passphrase(&self.dir))
+        Ok(vault::cached_passphrase(&self.dir))
+    }
+
+    fn any_credential_file(&self) -> Result<Option<PathBuf>> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("list credentials '{}'", self.dir.display()));
+            }
+        };
+        for entry in entries {
+            let path = entry
+                .with_context(|| format!("list credentials '{}'", self.dir.display()))?
+                .path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("enc") && path.is_file() {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
     }
 
     fn passphrase(&self, allow_prompt: bool) -> Result<Option<Zeroizing<String>>> {
@@ -271,7 +324,7 @@ impl CredentialStore {
             if passphrase.is_empty() {
                 bail!("credential vault passphrase cannot be empty");
             }
-            cache_passphrase(&self.dir, passphrase.as_str());
+            vault::cache_passphrase(&self.dir, passphrase.as_str());
             return Ok(Some(passphrase));
         }
         Ok(None)
@@ -304,7 +357,7 @@ impl CredentialStore {
                 bail!("credential vault passphrases did not match");
             }
         }
-        cache_passphrase(&self.dir, first.as_str());
+        vault::cache_passphrase(&self.dir, first.as_str());
         Ok(first)
     }
 
@@ -352,37 +405,22 @@ impl CredentialStore {
     }
 }
 
-fn env_passphrase() -> Option<Zeroizing<String>> {
-    std::env::var(CREDENTIAL_PASSPHRASE_ENV)
-        .ok()
-        .filter(|p| !p.is_empty())
-        .map(Zeroizing::new)
-}
-
-fn passphrase_cache() -> &'static Mutex<HashMap<PathBuf, Zeroizing<String>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Zeroizing<String>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cached_passphrase(dir: &Path) -> Option<Zeroizing<String>> {
-    passphrase_cache().lock().ok().and_then(|cache| {
-        cache
-            .get(dir)
-            .map(|p| Zeroizing::new(p.as_str().to_owned()))
-    })
-}
-
-fn cache_passphrase(dir: &Path, passphrase: &str) {
-    if let Ok(mut cache) = passphrase_cache().lock() {
-        cache.insert(dir.to_path_buf(), Zeroizing::new(passphrase.to_owned()));
-    }
-}
-
 mod askpass;
-pub use askpass::{askpass, askpass_env, askpass_wrapper_path, data_dir, ensure_askpass_wrapper};
+mod discovery;
+mod vault;
+
+pub use askpass::{
+    add_single_password_prompt, askpass, askpass_env, askpass_wrapper_path, data_dir,
+    ensure_askpass_wrapper,
+};
+pub use discovery::ASKPASS_BIN_ENV;
+pub use vault::{
+    MISSING_STORED_PASSWORD_ERROR, VAULT_LOCKED_ERROR, is_unlocked, lock, unlock, vault_is_locked,
+};
 
 #[cfg(test)]
 mod tests {
+    use super::vault::cache_passphrase;
     use super::*;
 
     #[test]
@@ -437,5 +475,48 @@ mod tests {
         assert!(store.remove(conn.id).unwrap());
         assert!(!store.remove(conn.id).unwrap());
         assert!(store.password_for(&moved, false).unwrap().is_none());
+    }
+
+    fn env_passphrase_is_set() -> bool {
+        vault::env_passphrase().is_some()
+    }
+
+    #[test]
+    fn credentials_locked_vault_is_distinct_from_missing_credential() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore {
+            dir: temp.path().join("credentials"),
+        };
+        let conn = Connection::new("web".into(), "web.example".into(), "alice".into(), 22);
+
+        assert!(store.password_for(&conn, false).unwrap().is_none());
+        assert!(!store.has_credential(conn.id));
+
+        cache_passphrase(&store.dir, "vault-pass");
+        store
+            .set_password(&conn, Zeroizing::new("s3cret-target".into()))
+            .unwrap();
+        store.lock();
+
+        if env_passphrase_is_set() {
+            assert!(store.is_unlocked());
+            return;
+        }
+
+        assert!(store.vault_is_locked());
+        let err = store.password_for(&conn, false).unwrap_err().to_string();
+        assert_eq!(err, VAULT_LOCKED_ERROR);
+
+        store.unlock("vault-pass").unwrap();
+        assert!(store.is_unlocked());
+        assert_eq!(
+            store.password_for(&conn, false).unwrap().unwrap().as_str(),
+            "s3cret-target"
+        );
+
+        store.lock();
+        assert!(store.vault_is_locked());
+        assert!(store.unlock("wrong-pass").is_err());
+        assert!(store.vault_is_locked());
     }
 }

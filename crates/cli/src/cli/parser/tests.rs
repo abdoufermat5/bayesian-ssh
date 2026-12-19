@@ -519,3 +519,22 @@ fn snippet_commands_parse() {
     assert!(Cli::try_parse_from(["bssh", "snippet", "export", "-o", "out.json"]).is_ok());
     assert!(Cli::try_parse_from(["bssh", "snippet", "import", "out.json", "--overwrite"]).is_ok());
 }
+
+#[test]
+fn credentials_unlock_and_lock_parse() {
+    let unlock = Cli::try_parse_from(["bssh", "credentials", "unlock"]).unwrap();
+    match unlock.command {
+        Some(Commands::Credentials {
+            command: CredentialsCommands::Unlock,
+        }) => {}
+        _ => panic!("expected `credentials unlock`"),
+    }
+
+    let lock = Cli::try_parse_from(["bssh", "credentials", "lock"]).unwrap();
+    match lock.command {
+        Some(Commands::Credentials {
+            command: CredentialsCommands::Lock,
+        }) => {}
+        _ => panic!("expected `credentials lock`"),
+    }
+}

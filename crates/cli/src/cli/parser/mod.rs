@@ -3,6 +3,7 @@
 mod alias;
 mod cli;
 mod commands;
+mod credentials;
 mod env;
 mod key;
 mod org;
@@ -16,7 +17,8 @@ mod workspace;
 
 pub use alias::AliasSubcommand;
 pub use cli::Cli;
-pub use commands::{Commands, CredentialsCommands};
+pub use commands::Commands;
+pub use credentials::CredentialsCommands;
 pub use env::EnvCommands;
 pub use key::KeyCommands;
 pub use org::{OrgCommands, OrgOwnerCommands};

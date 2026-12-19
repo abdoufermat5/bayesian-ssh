@@ -1,6 +1,6 @@
 //! OpenSSH askpass bridge backed by the route-bound credential store.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use super::{
     ASKPASS_CONTEXT_ENV, ASKPASS_WRAPPER_NAME, AskpassContext, CREDENTIAL_PASSPHRASE_ENV,
-    CredentialRecord, CredentialStore,
+    CredentialRecord, CredentialStore, MISSING_STORED_PASSWORD_ERROR, VAULT_LOCKED_ERROR,
 };
 use crate::config::{AppConfig, atomic_write, enforce_secure_file, ensure_secure_dir};
 use crate::models::{Connection, RouteValues, split_bastion};
@@ -20,20 +20,42 @@ use crate::models::{Connection, RouteValues, split_bastion};
 /// credential (so normal key/agent auth and normal TTY prompting keep
 /// working unchanged). The password itself is never placed in the
 /// environment; only the wrapper path and non-secret routing context are.
+///
+/// # Errors
+///
+/// Returns [`VAULT_LOCKED_ERROR`] when a credential file exists for this
+/// connection and the vault passphrase is not available.
 pub fn askpass_env(
     config: &AppConfig,
     connection: &Connection,
     allow_prompt: bool,
 ) -> Result<Vec<(String, String)>> {
-    let Some(context) = askpass_context_for(config, connection, allow_prompt)? else {
+    let store = CredentialStore::new(config);
+    askpass_env_for_store(&store, config, connection, allow_prompt)
+}
+
+fn askpass_env_for_store(
+    store: &CredentialStore,
+    config: &AppConfig,
+    connection: &Connection,
+    allow_prompt: bool,
+) -> Result<Vec<(String, String)>> {
+    let Some(context) = askpass_context_for(store, config, connection, allow_prompt)? else {
         return Ok(Vec::new());
     };
-    let store = CredentialStore::new(config);
     let Some(passphrase) = store.known_passphrase()? else {
-        return Ok(Vec::new());
+        bail!("{VAULT_LOCKED_ERROR}");
     };
     let wrapper = ensure_askpass_wrapper()?;
-    let context_json = serde_json::to_string(&context).context("serialize askpass context")?;
+    askpass_env_from_context(&wrapper, &context, passphrase.as_str())
+}
+
+fn askpass_env_from_context(
+    wrapper: &Path,
+    context: &AskpassContext,
+    passphrase: &str,
+) -> Result<Vec<(String, String)>> {
+    let context_json = serde_json::to_string(context).context("serialize askpass context")?;
     let mut env = vec![
         (
             "SSH_ASKPASS".to_string(),
@@ -41,10 +63,7 @@ pub fn askpass_env(
         ),
         ("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string()),
         (ASKPASS_CONTEXT_ENV.to_string(), context_json),
-        (
-            CREDENTIAL_PASSPHRASE_ENV.to_string(),
-            passphrase.as_str().to_owned(),
-        ),
+        (CREDENTIAL_PASSPHRASE_ENV.to_string(), passphrase.to_owned()),
     ];
     if std::env::var_os("DISPLAY").is_none() {
         env.push(("DISPLAY".to_string(), "bssh:0".to_string()));
@@ -53,13 +72,16 @@ pub fn askpass_env(
 }
 
 fn askpass_context_for(
+    store: &CredentialStore,
     config: &AppConfig,
     connection: &Connection,
     allow_prompt: bool,
 ) -> Result<Option<AskpassContext>> {
-    let store = CredentialStore::new(config);
     if !store.has_credential(connection.id) {
         return Ok(None);
+    }
+    if store.known_passphrase()?.is_none() && !(allow_prompt && std::io::stdin().is_terminal()) {
+        bail!("{VAULT_LOCKED_ERROR}");
     }
     let route = RouteValues::of(connection);
     let Some(record) = store.load_for_route(connection.id, &route, allow_prompt)? else {
@@ -73,6 +95,25 @@ fn askpass_context_for(
         connection_id: connection.id,
         route,
     }))
+}
+
+/// Splice `-o NumberOfPasswordPrompts=1` into OpenSSH argv when `enabled`.
+///
+/// Inserts before `--` when that separator is present, and skips the option
+/// when it is already in `argv`.
+pub fn add_single_password_prompt(argv: &mut Vec<String>, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    const OPT: &str = "NumberOfPasswordPrompts=1";
+    if argv.iter().any(|a| a == OPT) {
+        return;
+    }
+    let mut insert_at = argv.len();
+    if let Some(pos) = argv.iter().position(|a| a == "--") {
+        insert_at = pos;
+    }
+    argv.splice(insert_at..insert_at, ["-o".into(), OPT.into()]);
 }
 
 /// Resolve a prompt from OpenSSH's askpass helper using the stored credential.
@@ -137,7 +178,7 @@ fn password_for_prompt(
             .password
             .as_ref()
             .map(|p| Zeroizing::new(p.as_str().to_owned()))
-            .context("no stored password for this connection; run `bssh credentials set`")
+            .context(MISSING_STORED_PASSWORD_ERROR)
     }
 }
 
@@ -184,82 +225,10 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Environment variable overriding the CLI executable used by the askpass
-/// wrapper (useful for development builds and unusual GUI installs).
-pub const ASKPASS_BIN_ENV: &str = "BSSH_ASKPASS_BIN";
-
-fn is_cli_executable_name(name: &str) -> bool {
-    matches!(name, "bayesian-ssh" | "bssh")
-}
-
-/// Pick an executable that understands the hidden `__askpass` subcommand.
-///
-/// The desktop app has its own executable (`bayesian-ssh-gui`) that does not
-/// implement `__askpass`, so it must point the wrapper at the CLI binary.
-fn select_askpass_binary(
-    current_exe: &Path,
-    override_bin: Option<&Path>,
-    path_env: Option<&std::ffi::OsStr>,
-) -> Result<PathBuf> {
-    if let Some(bin) = override_bin.filter(|p| !p.as_os_str().is_empty()) {
-        if bin.is_file() {
-            return Ok(bin.to_path_buf());
-        }
-        bail!(
-            "{} points at '{}', which is not an executable file",
-            ASKPASS_BIN_ENV,
-            bin.display()
-        );
-    }
-
-    let name = current_exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    if is_cli_executable_name(name) {
-        return Ok(current_exe.to_path_buf());
-    }
-
-    if let Some(parent) = current_exe.parent() {
-        for candidate in ["bayesian-ssh", "bssh"] {
-            let path = parent.join(candidate);
-            if path.is_file() {
-                return Ok(path);
-            }
-        }
-    }
-    if let Some(path_env) = path_env {
-        for dir in std::env::split_paths(path_env) {
-            for candidate in ["bayesian-ssh", "bssh"] {
-                let path = dir.join(candidate);
-                if path.is_file() {
-                    return Ok(path);
-                }
-            }
-        }
-    }
-
-    if name.contains("gui") {
-        bail!(
-            "could not find the bssh CLI executable for stored-password askpass; \
-             install it on PATH or set {}",
-            ASKPASS_BIN_ENV
-        );
-    }
-    Ok(current_exe.to_path_buf())
-}
-
-fn askpass_binary() -> Result<PathBuf> {
-    let current = std::env::current_exe().context("locate current bssh executable")?;
-    let override_bin = std::env::var_os(ASKPASS_BIN_ENV).map(PathBuf::from);
-    let path_env = std::env::var_os("PATH");
-    select_askpass_binary(&current, override_bin.as_deref(), path_env.as_deref())
-}
-
 /// Generate (if needed) and return the executable wrapper that forwards
 /// OpenSSH's askpass prompt to `bssh __askpass`.
 pub fn ensure_askpass_wrapper() -> Result<PathBuf> {
-    let exe = askpass_binary()?;
+    let exe = super::discovery::askpass_binary()?;
     let content = format!(
         "#!/bin/sh\nexec {} __askpass \"$@\"\n",
         shell_single_quote(&exe.to_string_lossy())
@@ -358,29 +327,89 @@ mod tests {
     }
 
     #[test]
-    fn askpass_binary_prefers_sibling_cli_for_gui_executable() {
-        let dir = tempfile::tempdir().unwrap();
-        let gui = dir.path().join("bayesian-ssh-gui");
-        let cli = dir.path().join("bayesian-ssh");
-        std::fs::write(&gui, b"").unwrap();
-        std::fs::write(&cli, b"").unwrap();
-        assert_eq!(super::select_askpass_binary(&gui, None, None).unwrap(), cli);
-        assert_eq!(super::select_askpass_binary(&cli, None, None).unwrap(), cli);
+    fn credentials_askpass_missing_password_uses_frozen_message() {
+        let mut rec = record(None);
+        rec.password = None;
+        let err = password_for_prompt("alice@web.example's password:", &rec.route, &rec)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, MISSING_STORED_PASSWORD_ERROR);
     }
 
     #[test]
-    fn askpass_binary_honors_override_and_reports_missing_cli() {
-        let dir = tempfile::tempdir().unwrap();
-        let gui = dir.path().join("bayesian-ssh-gui");
-        let custom = dir.path().join("custom-bssh");
-        std::fs::write(&gui, b"").unwrap();
-        std::fs::write(&custom, b"").unwrap();
+    fn credentials_add_single_password_prompt_splices_before_separator() {
+        let mut argv = vec!["ssh".into(), "alice@web".into(), "--".into(), "true".into()];
+        add_single_password_prompt(&mut argv, true);
         assert_eq!(
-            super::select_askpass_binary(&gui, Some(&custom), None).unwrap(),
-            custom
+            argv,
+            vec![
+                "ssh",
+                "alice@web",
+                "-o",
+                "NumberOfPasswordPrompts=1",
+                "--",
+                "true"
+            ]
         );
-        let missing = dir.path().join("missing");
-        assert!(super::select_askpass_binary(&gui, Some(&missing), None).is_err());
-        assert!(super::select_askpass_binary(&gui, None, None).is_err());
+        add_single_password_prompt(&mut argv, true);
+        assert_eq!(
+            argv.iter()
+                .filter(|a| *a == "NumberOfPasswordPrompts=1")
+                .count(),
+            1
+        );
+        let mut unchanged = vec!["ssh".into(), "host".into()];
+        add_single_password_prompt(&mut unchanged, false);
+        assert_eq!(unchanged, vec!["ssh", "host"]);
+    }
+
+    #[test]
+    fn credentials_askpass_env_distinguishes_locked_and_missing() {
+        use crate::config::AppConfig;
+        use crate::models::Connection;
+        use crate::services::credentials::CredentialStore;
+        use zeroize::Zeroizing;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore {
+            dir: temp.path().join("credentials"),
+        };
+        let config = AppConfig::default();
+        let conn = Connection::new("web".into(), "web.example".into(), "alice".into(), 22);
+
+        let missing = askpass_context_for(&store, &config, &conn, false).unwrap();
+        assert!(missing.is_none());
+
+        super::super::vault::cache_passphrase(&store.dir, "vault-pass");
+        store
+            .set_password(&conn, Zeroizing::new("s3cret-target".into()))
+            .unwrap();
+        store.lock();
+
+        if super::super::vault::env_passphrase().is_some() {
+            return;
+        }
+
+        let err = askpass_context_for(&store, &config, &conn, false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, VAULT_LOCKED_ERROR);
+
+        store.unlock("vault-pass").unwrap();
+        let context = askpass_context_for(&store, &config, &conn, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(context.connection_id, conn.id);
+        let env =
+            askpass_env_from_context(Path::new("/tmp/askpass.sh"), &context, "vault-pass").unwrap();
+        assert!(env.iter().any(|(k, _)| k == "SSH_ASKPASS"));
+        assert!(
+            env.iter()
+                .all(|(k, v)| k != "SSH_PASSWORD" && v != "s3cret-target")
+        );
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == CREDENTIAL_PASSPHRASE_ENV && v == "vault-pass")
+        );
     }
 }

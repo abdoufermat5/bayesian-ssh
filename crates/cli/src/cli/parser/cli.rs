@@ -70,7 +70,7 @@ Security, Diagnostics & Setup:
   doctor       Diagnose local bssh configuration, database, and SSH prerequisites
   audit        Audit security configuration, host keys, key permissions, and connection health
   key          Manage SSH keys (list, generate, copy public keys to remote servers)
-  credentials  Manage stored SSH passwords (set, list, forget)
+  credentials  Manage stored SSH passwords (set, list, forget, unlock, lock)
   config       View or update global application settings
   env          Manage multi-environment profiles (separate connection databases)
   desktop      Launch the Tauri desktop GUI (runs detached in the background) [alias: gui]
