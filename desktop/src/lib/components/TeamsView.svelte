@@ -22,7 +22,13 @@
     takeTeamFocusTab,
     TEAM_ATTENTION,
   } from "$lib/stores/attention.svelte";
-  import { TEAMS_CHANGED_EVENT } from "$lib/stores/teamsAttention.svelte";
+  import {
+    TEAMS_ATTENTION_EVENT,
+    TEAMS_CHANGED_EVENT,
+    getLastTeamsAttention,
+    refreshTeamsAttention,
+  } from "$lib/stores/teamsAttention.svelte";
+  import { isUiHidden } from "$lib/stores/poll";
   import TeamsSetup from "./teams/TeamsSetup.svelte";
   import TeamsUnlock from "./teams/TeamsUnlock.svelte";
   import TeamsHome from "./teams/TeamsHome.svelte";
@@ -36,9 +42,6 @@
     connections,
     onConnectionsChanged,
   }: { connections: Connection[]; onConnectionsChanged: () => void } = $props();
-
-  /** How often `teams_attention` runs while this view is open and unlocked. */
-  const ATTENTION_POLL_MS = 30_000;
 
   let status = $state.raw<TeamsStatus | null>(null);
   let loading = $state(true);
@@ -147,12 +150,18 @@
   }
 
   async function checkAttention() {
-    if (!status?.unlocked || document.visibilityState === "hidden") return;
+    if (!status?.unlocked || isUiHidden()) return;
     try {
-      applyAttention((await invoke<TeamAttention[] | null>("teams_attention")) ?? []);
+      await refreshTeamsAttention(true);
+      applyAttention(getLastTeamsAttention());
     } catch {
       // Offline or an older backend: keep the last answer; the next poll retries.
     }
+  }
+
+  function onSharedAttention(event: Event) {
+    const detail = (event as CustomEvent<TeamAttention[]>).detail;
+    if (Array.isArray(detail)) applyAttention(detail);
   }
 
   /** Sync results carry security events: they become persistent attention items. */
@@ -298,12 +307,15 @@
     if (status?.unlocked) untrack(() => void loadOrgs());
   });
 
-  // Poll while the view is open and unlocked (the view unmounts when hidden).
+  // Reuse the app-level Teams poller instead of a second interval.
   $effect(() => {
     if (!status?.unlocked) return;
-    untrack(() => void checkAttention());
-    const timer = setInterval(() => void checkAttention(), ATTENTION_POLL_MS);
-    return () => clearInterval(timer);
+    untrack(() => {
+      applyAttention(getLastTeamsAttention());
+      void checkAttention();
+    });
+    window.addEventListener(TEAMS_ATTENTION_EVENT, onSharedAttention);
+    return () => window.removeEventListener(TEAMS_ATTENTION_EVENT, onSharedAttention);
   });
 
   // Focus requests from attention actions elsewhere in the app.

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { isUiHidden } from "$lib/stores/poll";
 import type { EnvCertExpiryNotice } from "$lib/types";
 import {
   CERT_ATTENTION,
@@ -99,6 +100,7 @@ export async function refreshCertExpiryAttention(): Promise<void> {
     return;
   }
   if (busy) return;
+  if (isUiHidden()) return;
   busy = true;
   try {
     const notices = (await invoke<EnvCertExpiryNotice[]>("check_env_cert_expiry")) ?? [];
@@ -121,10 +123,16 @@ export function startCertExpiryMonitoring(options?: { shouldWarn?: () => boolean
   if (!running) {
     running = true;
     pollTimer = window.setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (isUiHidden()) return;
       void refreshCertExpiryAttention();
     }, POLL_MS);
+    document.addEventListener("visibilitychange", onCertVisibility);
   }
+  void refreshCertExpiryAttention();
+}
+
+function onCertVisibility() {
+  if (!running || isUiHidden()) return;
   void refreshCertExpiryAttention();
 }
 
@@ -132,4 +140,5 @@ export function stopCertExpiryMonitoring() {
   running = false;
   window.clearInterval(pollTimer);
   pollTimer = undefined;
+  document.removeEventListener("visibilitychange", onCertVisibility);
 }

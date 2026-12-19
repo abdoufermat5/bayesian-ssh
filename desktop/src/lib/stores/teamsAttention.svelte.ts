@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { TeamAttention, TeamsStatus } from "$lib/types";
+import { isUiHidden } from "$lib/stores/poll";
 import {
   TEAM_ATTENTION,
   raiseAttention,
@@ -15,6 +16,14 @@ const STATUS_INTERVAL_MS = 10_000;
 
 /** Views dispatch this on `window` after unlock, sync, grant or remove to refresh right away. */
 export const TEAMS_CHANGED_EVENT = "bssh:teams-changed";
+/** Fired after a successful `teams_attention` poll so open views can reuse it. */
+export const TEAMS_ATTENTION_EVENT = "bssh:teams-attention";
+
+let lastAttention: TeamAttention[] = [];
+
+export function getLastTeamsAttention(): TeamAttention[] {
+  return lastAttention;
+}
 
 let statusTimer: number | undefined;
 let lastAttentionAt = 0;
@@ -71,10 +80,12 @@ const raisedTeams = new Set<string>();
 /** One poll round. Never throws; failures go to the console as warnings. */
 export async function refreshTeamsAttention(force = false): Promise<void> {
   if (busy) return;
+  if (!force && isUiHidden()) return;
   busy = true;
   try {
     const status = await invoke<TeamsStatus>("teams_status");
     if (!status?.unlocked) {
+      lastAttention = [];
       if (wasUnlocked || raisedTeams.size > 0) {
         resolveAttentionPrefix("teams:");
         raisedTeams.clear();
@@ -89,6 +100,10 @@ export async function refreshTeamsAttention(force = false): Promise<void> {
 
     lastAttentionAt = Date.now();
     const attention = await invoke<TeamAttention[]>("teams_attention");
+    lastAttention = attention;
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(TEAMS_ATTENTION_EVENT, { detail: attention }));
+    }
     const names = new Map(status.teams.map((t) => [t.team_id, t.name]));
     apply(attention, names);
     const ids = new Set(status.teams.map((t) => t.team_id));
@@ -117,15 +132,22 @@ export function startTeamsAttentionPoller(): boolean {
   running = true;
   void refreshTeamsAttention();
   statusTimer = window.setInterval(() => {
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    if (isUiHidden()) return;
     void refreshTeamsAttention();
   }, STATUS_INTERVAL_MS);
   window.addEventListener(TEAMS_CHANGED_EVENT, onTeamsChanged);
+  document.addEventListener("visibilitychange", onTeamsVisibility);
   return true;
+}
+
+function onTeamsVisibility() {
+  if (!running || isUiHidden()) return;
+  void refreshTeamsAttention();
 }
 
 export function stopTeamsAttentionPoller() {
   running = false;
   window.clearInterval(statusTimer);
   window.removeEventListener(TEAMS_CHANGED_EVENT, onTeamsChanged);
+  document.removeEventListener("visibilitychange", onTeamsVisibility);
 }

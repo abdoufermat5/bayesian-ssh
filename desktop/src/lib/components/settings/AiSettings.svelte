@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
+  import { appState } from "$lib/stores/appState.svelte";
   import { invoke } from "@tauri-apps/api/core";
   import {
     AlertTriangle,
@@ -18,35 +19,8 @@
   import AiPolicyModal from "./AiPolicyModal.svelte";
   import { notify } from "$lib/stores/notifications.svelte";
   import { copyTextWithFallback } from "$lib/utils/clipboard";
-  import type { AiClientInstallResult, AiClientStatus, AiPolicy, AiSettingsView, AiTier } from "$lib/types";
-
-  const TIER_LABEL: Record<AiTier, string> = {
-    "in-client": "In the agent's client",
-    "out-of-band": "This app or bssh ai approve",
-    "two-person": "Two approvals",
-  };
-
-  const PROFILE_LABEL: Record<AiPolicy["profile"], string> = {
-    observe: "Observe",
-    operate: "Operate",
-    oncall: "On-call",
-    yolo: "YOLO",
-  };
-
-  const PROFILE_DESC: Record<AiPolicy["profile"], string> = {
-    observe: "Read-only tools",
-    operate: "Changes need approval",
-    oncall: "Unattended with remote approval",
-    yolo: "Autonomous (no approval prompts; hard denies still active)",
-  };
-
-  const TIMEOUT_PRESETS = [
-    { label: "1 min", secs: 60 },
-    { label: "5 min", secs: 300 },
-    { label: "10 min", secs: 600 },
-    { label: "15 min", secs: 900 },
-    { label: "30 min", secs: 1800 },
-  ];
+  import type { AiClientInstallResult, AiClientStatus, AiPolicy, AiSettingsView } from "$lib/types";
+  import { PROFILE_DESC, PROFILE_LABEL, TIMEOUT_PRESETS, TIER_LABEL } from "$lib/utils/ai-settings-labels";
 
   function fallbackPolicy(profile: AiPolicy["profile"]): AiPolicy {
     return {
@@ -116,12 +90,26 @@
     }
   }
 
-  onMount(async () => {
+  async function loadSettings() {
+    loadError = null;
     try {
       syncFromView(await invoke<AiSettingsView>("ai_settings"));
     } catch (err) {
       loadError = String(err);
     }
+  }
+
+  onMount(() => {
+    void loadSettings();
+  });
+
+  let loadedEnv: string | null = null;
+  $effect(() => {
+    const env = appState.activeEnv;
+    if (loadedEnv !== null && env !== loadedEnv) {
+      untrack(() => void loadSettings());
+    }
+    loadedEnv = env;
   });
 
   const names = $derived(view ? Object.keys(view.policies).sort() : []);

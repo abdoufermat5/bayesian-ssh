@@ -14,6 +14,7 @@
     openApproval,
     pendingAiReportTarget,
     pendingApprovals,
+    reloadAi,
     resumeAiRun,
     revokeAiGrant,
     setAiMode,
@@ -22,6 +23,7 @@
     stopAllAiRuns,
     takeOverHandoff,
   } from "$lib/stores/ai.svelte";
+  import { appState } from "$lib/stores/appState.svelte";
   import { notify } from "$lib/stores/notifications.svelte";
   import { copyTextWithFallback } from "$lib/utils/clipboard";
   import RunReport from "./ai/RunReport.svelte";
@@ -40,6 +42,7 @@
     stepHosts,
     toolLabel,
   } from "$lib/utils/ai";
+  import { FORMATS, INSTALL_CMD, runStatus as status } from "$lib/utils/ai-view";
 
   interface Props {
     timezone: string;
@@ -51,7 +54,8 @@
   let now = $state(Date.now());
   let stopping = $state(false);
   let resuming = $state(false);
-  // Shared with the sidebar's "AI reports" entry, the palette and the 9 key.
+  // Shared with the sidebar's "AI reports" entry and the palette. View digit 3
+  // stays on AI agents even when Files (SFTP) is hidden.
   const mode = $derived(getAiMode());
 
   let reports = $state.raw<AiReportSummary[]>([]);
@@ -73,8 +77,6 @@
   /** Cleanup dialog: closed (null), or open with an optional preselected run. */
   let cleanup = $state<{ runId: string | null } | null>(null);
   let copiedInstall = $state(false);
-  const INSTALL_CMD = "bssh ai install claude-code";
-
   function copyInstallCmd() {
     copyTextWithFallback(INSTALL_CMD);
     copiedInstall = true;
@@ -83,15 +85,6 @@
       copiedInstall = false;
     }, 2000);
   }
-
-  const FORMATS: { id: AiReportFormat; label: string }[] = [
-    { id: "txt", label: "Text (.txt)" },
-    { id: "md", label: "Markdown (.md)" },
-    { id: "html", label: "HTML (.html)" },
-    { id: "pdf", label: "PDF (.pdf)" },
-    { id: "json", label: "JSON (.json)" },
-  ];
-
   const runs = $derived(getAiRuns());
   const handoffs = $derived(getAiHandoffs());
   const liveIds = $derived(new Set(runs.filter((r) => r.connected && r.ended === null).map((r) => r.run_id)));
@@ -110,6 +103,18 @@
   onMount(() => {
     const timer = setInterval(() => (now = Date.now()), 30_000);
     return () => clearInterval(timer);
+  });
+
+  let lastAiEnv: string | null = null;
+  $effect(() => {
+    const env = appState.activeEnv;
+    if (lastAiEnv !== null && env !== lastAiEnv) {
+      reportCache = {};
+      reports = [];
+      void reloadAi();
+      if (mode === "reports") untrack(() => void loadReports());
+    }
+    lastAiEnv = env;
   });
 
   // Fetch the chosen run's report once; Refresh clears the cache.
@@ -233,13 +238,6 @@
       e.stopPropagation();
       downloadMenuOpen = false;
     }
-  }
-
-  function status(run: AiRun): { label: string; live: boolean; title: string } {
-    if (run.ended !== null) return { label: "Ended", live: false, title: run.ended };
-    if (!run.connected) return { label: "Disconnected", live: false, title: "The run's process closed its socket" };
-    if (run.paused) return { label: "Paused", live: false, title: run.pause_reason ?? "Paused by the circuit breaker" };
-    return { label: "Active", live: true, title: "Connected" };
   }
 
   let stoppingAll = $state(false);
@@ -690,6 +688,8 @@
         <div class="empty-state-title">No agent is connected</div>
         <p class="empty-state-desc">
           Install the bssh hook in your agent and restart it to watch runs live here.
+          Teams gateway approvals that are not on a local run socket stay on
+          <span class="font-mono">bssh teams agent pending</span>.
         </p>
         {@render installCommandBlock()}
         <div class="empty-state-action">
