@@ -228,28 +228,29 @@ async fn run_host(
         host: conn.host.clone(),
     });
 
-    let via_scp = !transfer.has_sftp(&conn);
+    let mut via_scp = !transfer.has_sftp(&conn);
     let mut remote_path = req.remote.clone();
     let mut files = 0u64;
     let mut bytes = 0u64;
     let outcome: Result<(), String>;
 
-    if via_scp {
-        match transfer
-            .scp_upload(&conn, &req.local, &req.remote, req.recursive)
-            .await
-        {
-            Ok(()) => {
-                files = file_count;
-                bytes = total_bytes;
-                outcome = Ok(());
+    if !via_scp {
+        match transfer.open_sftp_or_password_fallback(&conn).await {
+            Err(e) => outcome = Err(format!("{e:#}")),
+            Ok(None) => {
+                via_scp = true;
+                outcome = scp_host_upload(
+                    &transfer,
+                    &conn,
+                    &req,
+                    file_count,
+                    total_bytes,
+                    &mut files,
+                    &mut bytes,
+                )
+                .await;
             }
-            Err(e) => outcome = Err(format!("{e:#}")),
-        }
-    } else {
-        match transfer.open_sftp(&conn).await {
-            Err(e) => outcome = Err(format!("{e:#}")),
-            Ok(sftp) => {
+            Ok(Some(sftp)) => {
                 let dest = resolve_dest(&*sftp, &req.remote, local_is_dir, &local_name).await;
                 remote_path = dest.clone();
                 let progress = make_progress(&conn, on_event.as_ref());
@@ -297,6 +298,17 @@ async fn run_host(
                 }
             }
         }
+    } else {
+        outcome = scp_host_upload(
+            &transfer,
+            &conn,
+            &req,
+            file_count,
+            total_bytes,
+            &mut files,
+            &mut bytes,
+        )
+        .await;
     }
 
     let result = HostUploadResult {
@@ -326,6 +338,28 @@ async fn run_host(
         result: result.clone(),
     });
     result
+}
+
+async fn scp_host_upload(
+    transfer: &TransferService,
+    conn: &Connection,
+    req: &UploadRequest,
+    file_count: u64,
+    total_bytes: u64,
+    files: &mut u64,
+    bytes: &mut u64,
+) -> Result<(), String> {
+    match transfer
+        .scp_upload(conn, &req.local, &req.remote, req.recursive)
+        .await
+    {
+        Ok(()) => {
+            *files = file_count;
+            *bytes = total_bytes;
+            Ok(())
+        }
+        Err(e) => Err(format!("{e:#}")),
+    }
 }
 
 /// Resolve the remote destination, appending the local basename when the

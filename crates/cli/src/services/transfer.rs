@@ -5,6 +5,7 @@
 //! on each chunk; pass `None` to skip progress reporting.
 
 use std::future::Future;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
@@ -85,16 +86,28 @@ impl TransferService {
         mode: u32,
         progress: Option<ProgressFn>,
     ) -> Result<u64> {
-        let sftp = self.open_sftp(connection).await?;
-        self.upload_on(
-            &*sftp,
-            connection,
-            local_path,
-            remote_path,
-            UploadWriteOptions { offset, mode },
-            progress,
-        )
-        .await
+        match self.open_sftp_or_password_fallback(connection).await? {
+            Some(sftp) => {
+                self.upload_on(
+                    &*sftp,
+                    connection,
+                    local_path,
+                    remote_path,
+                    UploadWriteOptions { offset, mode },
+                    progress,
+                )
+                .await
+            }
+            None => {
+                self.scp_upload(connection, local_path, remote_path, false)
+                    .await?;
+                let written = fs::metadata(local_path)
+                    .await
+                    .map(|m| m.len().saturating_sub(offset))
+                    .unwrap_or(0);
+                Ok(written)
+            }
+        }
     }
 
     /// Upload over an already-open SFTP session.
@@ -211,9 +224,21 @@ impl TransferService {
         // caller can still be surprised).
         reject_traversal(remote_path).map_err(|e| anyhow::anyhow!("invalid remote path: {e}"))?;
 
-        let sftp = self.open_sftp(connection).await?;
-        self.download_on(sftp, connection, remote_path, local_path, progress)
-            .await
+        match self.open_sftp_or_password_fallback(connection).await? {
+            Some(sftp) => {
+                self.download_on(sftp, connection, remote_path, local_path, progress)
+                    .await
+            }
+            None => {
+                self.scp_download(connection, remote_path, local_path, false)
+                    .await?;
+                let bytes = fs::metadata(local_path).await.map(|m| m.len()).unwrap_or(0);
+                if let Some(cb) = progress {
+                    cb(bytes, Some(bytes));
+                }
+                Ok(bytes)
+            }
+        }
     }
 
     /// Download over an already-open SFTP session.
@@ -327,10 +352,19 @@ impl TransferService {
         mode: u32,
         progress: Option<ProgressFn>,
     ) -> Result<(u64, u64)> {
-        let sftp = self.open_sftp(connection).await?;
         let expected = dir_total_bytes(local_dir).await?;
-        self.upload_recursive_on(&*sftp, local_dir, remote_dir, mode, progress, expected)
-            .await
+        match self.open_sftp_or_password_fallback(connection).await? {
+            Some(sftp) => {
+                self.upload_recursive_on(&*sftp, local_dir, remote_dir, mode, progress, expected)
+                    .await
+            }
+            None => {
+                self.scp_upload(connection, local_dir, remote_dir, true)
+                    .await?;
+                let files = dir_file_count(local_dir).await.unwrap_or(0);
+                Ok((files, expected))
+            }
+        }
     }
 
     /// Recursively upload over an already-open SFTP session.
@@ -458,19 +492,29 @@ impl TransferService {
         local_dir: &Path,
         progress: Option<&ProgressFn>,
     ) -> Result<(u64, u64)> {
-        let sftp = self.open_sftp(connection).await?;
-        let mut file_count = 0u64;
-        let mut total_bytes = 0u64;
-        Self::download_dir_inner(
-            &*sftp,
-            remote_dir,
-            local_dir,
-            progress,
-            &mut file_count,
-            &mut total_bytes,
-        )
-        .await?;
-        Ok((file_count, total_bytes))
+        match self.open_sftp_or_password_fallback(connection).await? {
+            Some(sftp) => {
+                let mut file_count = 0u64;
+                let mut total_bytes = 0u64;
+                Self::download_dir_inner(
+                    &*sftp,
+                    remote_dir,
+                    local_dir,
+                    progress,
+                    &mut file_count,
+                    &mut total_bytes,
+                )
+                .await?;
+                Ok((file_count, total_bytes))
+            }
+            None => {
+                self.scp_download(connection, remote_dir, local_dir, true)
+                    .await?;
+                let files = dir_file_count(local_dir).await.unwrap_or(0);
+                let total_bytes = dir_total_bytes(local_dir).await.unwrap_or(0);
+                Ok((files, total_bytes))
+            }
+        }
     }
 
     fn download_dir_inner<'a>(
@@ -648,17 +692,44 @@ impl TransferService {
     // Internal: resolve transport and open SFTP session
     // ──────────────────────────────────────────────────────────────────────
 
-    pub(crate) async fn open_sftp(
+    async fn open_sftp_transport(
         &self,
         connection: &Connection,
-    ) -> Result<Box<dyn crate::services::transport::types::SftpSession>> {
+    ) -> std::result::Result<Box<dyn crate::services::transport::types::SftpSession>, TransportError>
+    {
         let conn = connection.clone();
         crate::services::transport::execute_with_fallback(connection, &self.config, |transport| {
             let conn_clone = conn.clone();
             Box::pin(async move { transport.open_sftp(&conn_clone).await })
         })
         .await
-        .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Open native SFTP, or return `None` when the caller should use SCP.
+    ///
+    /// SCP is used when SFTP is unavailable, and also when a password host's
+    /// native auth fails (`Permanent`) so the unlocked vault can answer via
+    /// askpass. A locked vault is returned as an error before either path runs.
+    pub(crate) async fn open_sftp_or_password_fallback(
+        &self,
+        connection: &Connection,
+    ) -> Result<Option<Box<dyn crate::services::transport::types::SftpSession>>> {
+        let allow_prompt = std::io::stdin().is_terminal();
+        let password_in_use =
+            !crate::services::credentials::askpass_env(&self.config, connection, allow_prompt)?
+                .is_empty();
+        if !self.has_sftp(connection) {
+            return Ok(None);
+        }
+        match self.open_sftp_transport(connection).await {
+            Ok(sftp) => Ok(Some(sftp)),
+            Err(TransportError::Fallback(_)) => Ok(None),
+            Err(e @ TransportError::Permanent(_)) if password_in_use => {
+                debug!("native SFTP failed on a password host ({e}); falling back to SCP");
+                Ok(None)
+            }
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        }
     }
 
     /// Open a native SFTP session with non-interactive / timeout limits
@@ -674,83 +745,11 @@ impl TransferService {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Path-traversal guard + symlink-safe local open
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Total size in bytes of every regular file under `dir`, recursively.
-///
-/// Symlinks and special files are skipped (they are not uploaded either), so
-/// the result is exactly what `upload_dir_inner` will transfer and can be
-/// reported as the progress total.
-fn dir_total_bytes(dir: &Path) -> BoxFuture<'_, Result<u64>> {
-    Box::pin(async move {
-        let mut total = 0u64;
-        let mut entries = fs::read_dir(dir)
-            .await
-            .with_context(|| format!("read local dir {}", dir.display()))?;
-        while let Some(entry) = entries.next_entry().await? {
-            let file_type = entry.file_type().await?;
-            if file_type.is_dir() {
-                total += dir_total_bytes(&entry.path()).await?;
-            } else if file_type.is_file() {
-                total += entry.metadata().await?.len();
-            }
-        }
-        Ok(total)
-    })
-}
-
-/// Reject paths whose segments include `..`. We don't try to canonicalize
-/// the path (which would defeat relative paths) — we only forbid the
-/// obvious escape sequences.
-fn reject_traversal(p: &str) -> std::result::Result<(), &'static str> {
-    for segment in p.split(['/', '\\']) {
-        if segment == ".." {
-            return Err("path contains '..' segment");
-        }
-    }
-    Ok(())
-}
-
-/// True when `name` is a single, plain path component (no separators, not
-/// absolute, not `.`/`..`, no NUL) and is therefore safe to `join` onto a
-/// local directory.
-fn is_plain_file_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
-}
-
-/// Sibling temp path for an in-progress download: `<dest>.<pid>.<n>.bssh-partial`.
-/// The per-process counter keeps concurrent downloads to the same target
-/// from sharing (and corrupting) one temp file.
-fn partial_path(dest: &Path) -> std::path::PathBuf {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut s = dest.as_os_str().to_owned();
-    s.push(format!(".{}.{n}.bssh-partial", std::process::id()));
-    s.into()
-}
-
-/// Create a fresh local file for writing without ever following a
-/// symlink. A stale entry left by a crashed run is unlinked first (unlink
-/// removes a symlink itself, not its target), then the file is created with
-/// `O_CREAT|O_EXCL`, which fails rather than follow anything planted in
-/// between. This avoids hard-coding the per-architecture `O_NOFOLLOW` value.
-async fn open_no_follow_create(path: &Path) -> Result<tokio::fs::File> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(anyhow::Error::from(e).context(format!("remove stale {}", path.display())));
-        }
-    }
-    tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await
-        .with_context(|| format!("create {} for writing", path.display()))
-}
+mod local;
+use local::{
+    dir_file_count, dir_total_bytes, is_plain_file_name, open_no_follow_create, partial_path,
+    reject_traversal,
+};
 
 #[cfg(test)]
 mod tests;

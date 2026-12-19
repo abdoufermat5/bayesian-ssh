@@ -3,6 +3,7 @@
 //! This is the existing behavior extracted behind the `SshTransport` trait.
 
 mod credentials;
+mod stderr;
 
 use crate::config::HostKeyPolicy;
 use crate::models::Connection;
@@ -855,6 +856,7 @@ fn remote_forward_argv_direct_includes_exit_on_forward_failure_and_spec() {
         "127.0.0.1",
         3000,
         "strict",
+        false,
     );
     assert_eq!(argv[0], "ssh");
     assert!(argv.contains(&"-N".to_string()));
@@ -877,6 +879,7 @@ fn remote_forward_argv_omits_empty_bind_and_brackets_ipv6() {
         "localhost",
         3000,
         "accept-new",
+        false,
     );
     let r = empty_bind.iter().position(|a| a == "-R").unwrap();
     assert_eq!(empty_bind[r + 1], "9090:localhost:3000");
@@ -888,6 +891,7 @@ fn remote_forward_argv_omits_empty_bind_and_brackets_ipv6() {
         "::1",
         3000,
         "accept-new",
+        false,
     );
     let r = ipv6.iter().position(|a| a == "-R").unwrap();
     assert_eq!(ipv6[r + 1], "[::1]:9090:[::1]:3000");
@@ -905,6 +909,7 @@ fn remote_forward_argv_routes_jump_kerberos_and_cloud_proxy_command() {
         "127.0.0.1",
         8000,
         "accept-new",
+        false,
     );
     let j = jump_argv
         .iter()
@@ -921,6 +926,7 @@ fn remote_forward_argv_routes_jump_kerberos_and_cloud_proxy_command() {
         "127.0.0.1",
         8000,
         "accept-new",
+        false,
     );
     assert!(krb_argv.contains(&"-K".to_string()));
     let proxy = krb_argv
@@ -945,6 +951,7 @@ fn remote_forward_argv_routes_jump_kerberos_and_cloud_proxy_command() {
             "127.0.0.1",
             3000,
             "accept-new",
+            false,
         );
         assert!(!argv.contains(&"-J".to_string()), "{uri}: {argv:?}");
         assert!(
@@ -952,16 +959,4 @@ fn remote_forward_argv_routes_jump_kerberos_and_cloud_proxy_command() {
             "{uri}: {argv:?}"
         );
     }
-}
-
-#[test]
-fn summarize_ssh_stderr_joins_non_empty_lines_and_bounds_length() {
-    use super::ssh_transport::summarize_ssh_stderr;
-    let text = "\n  Warning: Permanently added 'host'  \n\nError: remote port forwarding failed\n";
-    assert_eq!(
-        summarize_ssh_stderr(text),
-        "Warning: Permanently added 'host' | Error: remote port forwarding failed"
-    );
-    let huge = "x".repeat(5000);
-    assert!(summarize_ssh_stderr(&huge).len() <= 1024);
 }

@@ -164,7 +164,7 @@ pub async fn scp_upload(
     // The caller owns the terminal (progress bars): silence scp's own meter
     // and capture its diagnostics instead of letting them scribble over it.
     quiet_scp_argv(&mut argv);
-    let extra_env = credential_env(config, conn);
+    let extra_env = credential_env(config, conn)?;
     add_single_password_prompt(&mut argv, !extra_env.is_empty());
     run_scp(&argv, true, agent, &extra_env).await
 }
@@ -180,34 +180,17 @@ pub async fn scp_download(
 ) -> Result<()> {
     let (mut argv, _wrapper_guard) =
         build_scp_argv(conn, local, remote_path, recursive, Direction::Download)?;
-    let extra_env = credential_env(config, conn);
+    let extra_env = credential_env(config, conn)?;
     add_single_password_prompt(&mut argv, !extra_env.is_empty());
     run_scp(&argv, false, agent, &extra_env).await
 }
 
-fn credential_env(config: &AppConfig, conn: &Connection) -> Vec<(String, String)> {
-    match crate::services::credentials::askpass_env(config, conn, std::io::stdin().is_terminal()) {
-        Ok(env) => env,
-        Err(e) => {
-            debug!("Could not prepare stored-credential askpass: {e}");
-            Vec::new()
-        }
-    }
+fn credential_env(config: &AppConfig, conn: &Connection) -> Result<Vec<(String, String)>> {
+    crate::services::credentials::askpass_env(config, conn, std::io::stdin().is_terminal())
 }
 
 fn add_single_password_prompt(argv: &mut Vec<String>, enabled: bool) {
-    if !enabled {
-        return;
-    }
-    const OPT: &str = "NumberOfPasswordPrompts=1";
-    if argv.iter().any(|a| a == OPT) {
-        return;
-    }
-    let mut insert_at = argv.len();
-    if let Some(pos) = argv.iter().position(|a| a == "--") {
-        insert_at = pos;
-    }
-    argv.splice(insert_at..insert_at, ["-o".into(), OPT.into()]);
+    crate::services::credentials::add_single_password_prompt(argv, enabled);
 }
 
 // ──────────────────────────────────────────────────────────────────────────

@@ -11,6 +11,7 @@ use crate::config::AppConfig;
 use crate::database::Database;
 use crate::models::Connection;
 use crate::services::auth::SSH_AUTH_SOCK;
+use crate::services::credentials::add_single_password_prompt;
 use crate::services::transfer::TransferService;
 use crate::services::transport::subprocess_impl::{
     HopOptions, jump_proxy_command, ssh_strict_host_key_value,
@@ -37,10 +38,29 @@ pub struct RemoteFileEntry {
     pub modified: String,
 }
 
+/// Askpass environment for GUI/non-interactive file operations.
+///
+/// A locked vault is an error (never swallowed into an empty env). An empty
+/// vector means this connection has no stored credential.
+fn gui_askpass_env(config: &AppConfig, conn: &Connection) -> Result<Vec<(String, String)>, String> {
+    crate::services::credentials::askpass_env(config, conn, false).map_err(|e| e.to_string())
+}
+
+/// True when native SFTP should fall back to SCP/askpass.
+fn sftp_should_fallback(err: &TransportError, password_in_use: bool) -> bool {
+    matches!(err, TransportError::Fallback(_))
+        || (password_in_use && matches!(err, TransportError::Permanent(_)))
+}
+
 /// Build the SSH argv for listing a remote directory.
 /// Returns the argv and a bool indicating whether this is an interactive
 /// bastion session (kerberos + bastion) that needs stdin/stdout piping.
-fn build_ls_argv(conn: &Connection, path: &str, shkc: &str) -> (Vec<String>, bool) {
+fn build_ls_argv(
+    conn: &Connection,
+    path: &str,
+    shkc: &str,
+    allow_password: bool,
+) -> (Vec<String>, bool) {
     let is_interactive_bastion = conn.use_kerberos && conn.bastion.is_some();
 
     let mut argv: Vec<String> = vec!["ssh".into()];
@@ -85,9 +105,18 @@ fn build_ls_argv(conn: &Connection, path: &str, shkc: &str) -> (Vec<String>, boo
             // executed through `sh -c`, so unquoted connection fields would
             // be a command-injection vector).
             argv.push("-o".into());
+            let hop = HopOptions {
+                non_interactive: !allow_password,
+                connect_timeout_secs: Some(15),
+            };
+            let hop_leading = if allow_password {
+                " -o NumberOfPasswordPrompts=1"
+            } else {
+                ""
+            };
             argv.push(format!(
                 "ProxyCommand={}",
-                jump_proxy_command(conn, "", shkc, &HopOptions::default())
+                jump_proxy_command(conn, hop_leading, shkc, &hop)
             ));
             argv.push("-p".into());
             argv.push(conn.port.to_string());
@@ -105,6 +134,12 @@ fn build_ls_argv(conn: &Connection, path: &str, shkc: &str) -> (Vec<String>, boo
         argv.push(format!("{}@{}", conn.user, conn.host));
         let ls_cmd = build_ls_command(path);
         argv.push(ls_cmd);
+    }
+
+    if allow_password {
+        add_single_password_prompt(&mut argv, true);
+    } else if let Some(pos) = argv.iter().position(|arg| arg == "--") {
+        argv.splice(pos..pos, ["-o".to_string(), "BatchMode=yes".to_string()]);
     }
 
     (argv, is_interactive_bastion)
@@ -629,28 +664,17 @@ pub fn list_remote_directory(
         validate_remote_path(remote_path, true)?
     };
     let conn = resolve_connection(config, connection_name)?;
+    let extra_env = gui_askpass_env(config, &conn)?;
+    let allow_password = !extra_env.is_empty();
 
-    let (mut argv, is_interactive) =
-        build_ls_argv(&conn, path, &config.transport.strict_host_key_checking);
+    let (argv, is_interactive) = build_ls_argv(
+        &conn,
+        path,
+        &config.transport.strict_host_key_checking,
+        allow_password,
+    );
 
     let agent = config.auth.agent_socket.as_deref();
-    let extra_env = match crate::services::credentials::askpass_env(config, &conn, false) {
-        Ok(env) => env,
-        Err(e) => {
-            tracing::debug!("Could not prepare stored-credential askpass: {e}");
-            Vec::new()
-        }
-    };
-    if !extra_env.is_empty() {
-        // A stored password is answered through SSH_ASKPASS: allow exactly one
-        // password attempt (and no BatchMode, which would disable askpass).
-        if let Some(pos) = argv.iter().position(|arg| arg == "--") {
-            argv.splice(
-                pos..pos,
-                ["-o".to_string(), "NumberOfPasswordPrompts=1".to_string()],
-            );
-        }
-    }
     let output = if is_interactive {
         run_interactive_ls(&argv, path, agent, &extra_env)?
     } else {
@@ -681,6 +705,7 @@ pub async fn download_remote_file(
 ) -> Result<u64, String> {
     let path = validate_remote_path(remote_path, false)?;
     let conn = resolve_connection(config, connection_name)?;
+    let password_in_use = !gui_askpass_env(config, &conn)?.is_empty();
     let transfer = TransferService::new(config.clone()).map_err(|e| e.to_string())?;
 
     if transfer.has_sftp(&conn) {
@@ -692,8 +717,8 @@ pub async fn download_remote_file(
                     .await
                     .map_err(|e| e.to_string());
             }
-            Err(TransportError::Fallback(_)) => {
-                // Fall through to SCP below.
+            Err(e) if sftp_should_fallback(&e, password_in_use) => {
+                // Native SFTP unavailable, or password-host auth failed: SCP/askpass.
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -722,6 +747,7 @@ pub async fn create_remote_directory(
 ) -> Result<(), String> {
     let path = validate_remote_path(remote_path, false)?;
     let conn = resolve_connection(config, connection_name)?;
+    let password_in_use = !gui_askpass_env(config, &conn)?.is_empty();
     let transfer = TransferService::new(config.clone()).map_err(|e| e.to_string())?;
 
     if transfer.has_sftp(&conn) {
@@ -733,7 +759,7 @@ pub async fn create_remote_directory(
                     .map_err(|_| "Remote mkdir timed out.".to_string())?
                     .map_err(|e| e.to_string());
             }
-            Err(TransportError::Fallback(_)) => {}
+            Err(e) if sftp_should_fallback(&e, password_in_use) => {}
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -758,6 +784,7 @@ pub async fn rename_remote_entry(
         return Ok(());
     }
     let conn = resolve_connection(config, connection_name)?;
+    let password_in_use = !gui_askpass_env(config, &conn)?.is_empty();
     let transfer = TransferService::new(config.clone()).map_err(|e| e.to_string())?;
 
     if transfer.has_sftp(&conn) {
@@ -769,7 +796,7 @@ pub async fn rename_remote_entry(
                     .map_err(|_| "Remote rename timed out.".to_string())?
                     .map_err(|e| e.to_string());
             }
-            Err(TransportError::Fallback(_)) => {}
+            Err(e) if sftp_should_fallback(&e, password_in_use) => {}
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -794,6 +821,7 @@ pub async fn delete_remote_entry(
 ) -> Result<(), String> {
     let path = validate_remote_path(remote_path, false)?;
     let conn = resolve_connection(config, connection_name)?;
+    let password_in_use = !gui_askpass_env(config, &conn)?.is_empty();
     let transfer = TransferService::new(config.clone()).map_err(|e| e.to_string())?;
 
     if transfer.has_sftp(&conn) {
@@ -805,7 +833,7 @@ pub async fn delete_remote_entry(
                     .map_err(|_| "Remote delete timed out.".to_string())?
                     .map_err(|e| e.to_string());
             }
-            Err(TransportError::Fallback(_)) => {}
+            Err(e) if sftp_should_fallback(&e, password_in_use) => {}
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -819,152 +847,4 @@ pub async fn delete_remote_entry(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{build_ls_argv, parse_sftp_output};
-    use crate::models::Connection;
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::{ExitStatus, Output};
-
-    fn conn(kerberos: bool, bastion: Option<&str>) -> Connection {
-        Connection {
-            bastion: bastion.map(Into::into),
-            bastion_user: Some("jump".into()),
-            use_kerberos: kerberos,
-            ..Connection::new("web".into(), "web.internal".into(), "alice".into(), 2222)
-        }
-    }
-
-    #[test]
-    fn listing_forwards_the_agent_only_when_opted_in() {
-        let (argv, _) = build_ls_argv(&conn(true, None), "/", "accept-new");
-        assert!(argv.contains(&"-K".to_string()));
-        assert!(!argv.contains(&"-A".to_string()));
-
-        let mut forwarded = conn(true, None);
-        forwarded.forward_agent = true;
-        let (argv, _) = build_ls_argv(&forwarded, "/", "accept-new");
-        assert!(argv.contains(&"-A".to_string()) && argv.contains(&"-K".to_string()));
-    }
-
-    #[test]
-    fn listing_uses_the_bastion_port_only_when_stored() {
-        let (argv, interactive) =
-            build_ls_argv(&conn(true, Some("bastion.example")), "/", "accept-new");
-        assert!(interactive);
-        assert!(!argv.contains(&"22".to_string()), "{argv:?}");
-        assert!(argv.contains(&"jump@bastion.example".to_string()));
-
-        let (argv, _) = build_ls_argv(&conn(true, Some("bastion.example:2222")), "/", "accept-new");
-        let port = argv.iter().position(|a| a == "-p").expect("-p present");
-        assert_eq!(argv[port + 1], "2222");
-        assert!(
-            argv.contains(&"jump@bastion.example".to_string()),
-            "{argv:?}"
-        );
-    }
-
-    fn ok_output(stdout: &str) -> Output {
-        Output {
-            status: ExitStatus::from_raw(0),
-            stdout: stdout.as_bytes().to_vec(),
-            stderr: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn colored_long_iso_listing_parses_clean_names_and_dates() {
-        let out = ok_output(
-            "total 64\n\
-             drwxr-xr-x  18 root root 4096 2026-10-01 12:00 \x1b[01;34m.\x1b[0m\n\
-             drwxr-xr-x  18 root root 4096 2026-10-01 12:00 \x1b[01;34m..\x1b[0m\n\
-             drwxr-xr-x   4 root root 4096 2026-09-30 08:15 \x1b[01;34mboot\x1b[0m\n\
-             -rw-r--r--   1 root root  120 2026-09-29 07:00 \x1b[00mmy file.txt\x1b[0m\x1b(B\n",
-        );
-        let entries = parse_sftp_output(&out, "/").expect("parses");
-        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["boot", "my file.txt"]);
-        assert_eq!(entries[0].path, "/boot");
-        assert!(entries[0].is_dir);
-        assert_eq!(entries[0].modified, "2026-09-30 08:15");
-        assert_eq!(entries[1].size, 120);
-    }
-
-    #[test]
-    fn classic_date_format_still_parses() {
-        let out = ok_output("-rw-r--r-- 1 me me 42 Oct  1 12:00 notes.md\n");
-        let entries = parse_sftp_output(&out, "/home/me").expect("parses");
-        assert_eq!(entries[0].name, "notes.md");
-        assert_eq!(entries[0].modified, "Oct 1 12:00");
-        assert_eq!(entries[0].path, "/home/me/notes.md");
-    }
-
-    #[test]
-    fn validate_remote_path_rejects_dangerous_and_malformed_inputs() {
-        use super::validate_remote_path;
-
-        for bad in [
-            "",
-            "   ",
-            "\t",
-            "/tmp/a\0b",
-            "/tmp/a\nb",
-            "/tmp/a\rb",
-            "/tmp/a\n",
-            "/",
-            "///",
-            "~",
-            "~/",
-            ".",
-            "./",
-            "..",
-            "../",
-            "/var/www/.",
-            "/var/www/./",
-            "/var/www/..",
-            "/var/www/../",
-        ] {
-            assert!(
-                validate_remote_path(bad, false).is_err(),
-                "expected Err for {bad:?}"
-            );
-        }
-
-        // Root is allowed only when `allow_root` is true, while control chars
-        // and empty paths remain rejected.
-        assert_eq!(validate_remote_path("/", true), Ok("/"));
-        assert!(validate_remote_path("", true).is_err());
-        assert!(validate_remote_path("/\0", true).is_err());
-        assert!(validate_remote_path("/\n", true).is_err());
-    }
-
-    #[test]
-    fn validate_remote_path_accepts_normal_paths() {
-        use super::validate_remote_path;
-
-        for good in [
-            "/var/www/app.log",
-            "~/notes.txt",
-            "/tmp/my file.txt",
-            "/tmp/.env",
-            "/tmp/..hidden",
-            "relative/file.tar.gz",
-        ] {
-            assert_eq!(validate_remote_path(good, false), Ok(good));
-        }
-    }
-
-    #[test]
-    fn quote_remote_path_escapes_single_quotes_and_preserves_tilde() {
-        use super::{build_ls_command, quote_remote_path};
-        for (input, expected) in [
-            ("~", "~"),
-            ("/tmp/my file.txt", "'/tmp/my file.txt'"),
-            ("/tmp/it's;rm -rf /", "'/tmp/it'\"'\"'s;rm -rf /'"),
-            ("~/my 'notes'.txt", "~/'my '\"'\"'notes'\"'\"'.txt'"),
-        ] {
-            assert_eq!(quote_remote_path(input), expected);
-        }
-        assert!(build_ls_command("~").contains(" -- ~ "));
-        assert!(build_ls_command("~/docs").contains(" -- ~/'docs' "));
-    }
-}
+mod tests;

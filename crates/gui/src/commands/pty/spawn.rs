@@ -83,24 +83,23 @@ fn spawn_pty_blocking(
     updated_conn.update_last_used();
     let _ = db.touch_connection(&updated_conn);
 
-    // Build the SSH command arguments. The configured host-key policy covers
-    // the bastion hop; the target's prompt stays the user's ssh's.
-    let argv = bayesian_ssh::services::transport::SubprocessTransport::build_shell_argv(
+    // Same password argv as CLI connect: askpass when a stored credential is
+    // available, and never swallow a locked vault into an empty environment.
+    let extra_env = bayesian_ssh::services::credentials::askpass_env(&config, &connection, false)
+        .map_err(|e| CommandError::from(e.to_string()))?;
+    let allow_password = !extra_env.is_empty();
+    // The configured host-key policy covers the bastion hop; the target's
+    // prompt stays the user's ssh's.
+    let argv = bayesian_ssh::services::transport::SubprocessTransport::build_shell_argv_ext_auth(
         &connection,
         config.transport.host_key_policy(),
+        false,
+        &bayesian_ssh::services::transport::subprocess_impl::ShellExtras::default(),
+        allow_password,
     );
     let (cmd_name, args) = argv
         .split_first()
         .ok_or_else(|| "SSH command generation failed".to_string())?;
-
-    let extra_env =
-        match bayesian_ssh::services::credentials::askpass_env(&config, &connection, false) {
-            Ok(env) => env,
-            Err(e) => {
-                eprintln!("Could not prepare stored-credential askpass: {e}");
-                Vec::new()
-            }
-        };
 
     // Spawn inside a fresh PTY via the shared module. It inherits env vars so
     // Kerberos tickets (KRB5CCNAME) and ssh-agent (SSH_AUTH_SOCK) are passed

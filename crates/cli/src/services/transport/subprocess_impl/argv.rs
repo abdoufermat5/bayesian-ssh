@@ -135,9 +135,15 @@ pub(crate) fn jump_proxy_command(
     )
 }
 
+/// Insert `-o NumberOfPasswordPrompts=1` before `--` when stored-password
+/// askpass is answering prompts. No-op when the option is already present.
+pub(crate) fn apply_single_password_prompt(argv: &mut Vec<String>, allow_password: bool) {
+    crate::services::credentials::add_single_password_prompt(argv, allow_password);
+}
+
 /// Switches for a shell-style (PTY) connection driven by an agent run.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct ShellExtras {
+pub struct ShellExtras {
     /// Never prompt on any hop; no agent or port forwarding.
     pub non_interactive: bool,
     pub connect_timeout_secs: Option<u64>,
@@ -321,7 +327,7 @@ impl SubprocessTransport {
 
     /// Like [`Self::build_shell_argv_ext`], with `allow_password` letting the
     /// stored-credential askpass bridge work in otherwise non-interactive runs.
-    pub(super) fn build_shell_argv_ext_auth(
+    pub fn build_shell_argv_ext_auth(
         conn: &Connection,
         policy: HostKeyPolicy,
         enforce_target_shkc: bool,
@@ -446,6 +452,7 @@ impl SubprocessTransport {
         remote_host: &str,
         remote_port: u16,
         shkc: &str,
+        allow_password: bool,
     ) -> Vec<String> {
         let mut argv: Vec<String> = vec!["ssh".into()];
         if conn.use_kerberos {
@@ -462,7 +469,7 @@ impl SubprocessTransport {
         ));
         argv.push("-o".into());
         argv.push("ExitOnForwardFailure=yes".into());
-        push_forward_bastion_args(&mut argv, conn, shkc);
+        push_forward_bastion_args(&mut argv, conn, shkc, allow_password);
         argv.push("-p".into());
         argv.push(conn.port.to_string());
         argv.push("-L".into());
@@ -476,6 +483,7 @@ impl SubprocessTransport {
         argv.push("-N".into());
         argv.push("--".into());
         argv.push(format!("{}@{}", conn.user, conn.host));
+        apply_single_password_prompt(&mut argv, allow_password);
         argv
     }
 
@@ -488,6 +496,7 @@ impl SubprocessTransport {
         local_host: &str,
         local_port: u16,
         shkc: &str,
+        allow_password: bool,
     ) -> Vec<String> {
         let mut argv: Vec<String> = vec!["ssh".into()];
         if conn.use_kerberos {
@@ -504,7 +513,7 @@ impl SubprocessTransport {
         ));
         argv.push("-o".into());
         argv.push("ExitOnForwardFailure=yes".into());
-        push_forward_bastion_args(&mut argv, conn, shkc);
+        push_forward_bastion_args(&mut argv, conn, shkc, allow_password);
         argv.push("-p".into());
         argv.push(conn.port.to_string());
         argv.push("-R".into());
@@ -517,6 +526,7 @@ impl SubprocessTransport {
         argv.push("-N".into());
         argv.push("--".into());
         argv.push(format!("{}@{}", conn.user, conn.host));
+        apply_single_password_prompt(&mut argv, allow_password);
         argv
     }
 
@@ -526,6 +536,7 @@ impl SubprocessTransport {
         bind_host: &str,
         bind_port: u16,
         shkc: &str,
+        allow_password: bool,
     ) -> Vec<String> {
         let mut argv: Vec<String> = vec!["ssh".into()];
         if conn.use_kerberos {
@@ -542,7 +553,7 @@ impl SubprocessTransport {
         ));
         argv.push("-o".into());
         argv.push("ExitOnForwardFailure=yes".into());
-        push_forward_bastion_args(&mut argv, conn, shkc);
+        push_forward_bastion_args(&mut argv, conn, shkc, allow_password);
         argv.push("-p".into());
         argv.push(conn.port.to_string());
         argv.push("-D".into());
@@ -555,57 +566,10 @@ impl SubprocessTransport {
         argv.push("-N".into());
         argv.push("--".into());
         argv.push(format!("{}@{}", conn.user, conn.host));
+        apply_single_password_prompt(&mut argv, allow_password);
         argv
     }
 }
 
-/// Bracket raw IPv6 addresses for OpenSSH `-L`/`-R`/`-D` specs without double-bracketing.
-fn format_forward_host(host: &str) -> String {
-    let trimmed = host.trim();
-    if trimmed.contains(':') && !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
-        format!("[{trimmed}]")
-    } else {
-        trimmed.to_string()
-    }
-}
-
-/// Format an OpenSSH `-R [bind:]remote_port:local_host:local_port` specification.
-fn format_remote_forward_spec(
-    remote_bind_host: &str,
-    remote_bind_port: u16,
-    local_host: &str,
-    local_port: u16,
-) -> String {
-    let bind = format_forward_host(remote_bind_host);
-    let local = format_forward_host(local_host);
-    if bind.is_empty() {
-        format!("{remote_bind_port}:{local}:{local_port}")
-    } else {
-        format!("{bind}:{remote_bind_port}:{local}:{local_port}")
-    }
-}
-
-/// Append jump-host / Kerberos bastion / cloud `ProxyCommand` routing flags for forwarding.
-fn push_forward_bastion_args(argv: &mut Vec<String>, conn: &Connection, shkc: &str) {
-    let Some(bastion) = &conn.bastion else {
-        return;
-    };
-    if let Some(cloud) = crate::services::transport::cloud::CloudTransport::parse(bastion) {
-        argv.push("-o".into());
-        argv.push(format!(
-            "ProxyCommand={}",
-            cloud.proxy_command(&conn.host, conn.port)
-        ));
-    } else if conn.use_kerberos {
-        // Propagate `-K` onto the jump hop; OpenSSH `-J` does not forward `-K` flags.
-        argv.push("-o".into());
-        argv.push(format!(
-            "ProxyCommand={}",
-            jump_proxy_command(conn, " -K -T", shkc, &HopOptions::default())
-        ));
-    } else {
-        let bu = conn.bastion_user.as_deref().unwrap_or(&conn.user);
-        argv.push("-J".into());
-        argv.push(format!("{bu}@{bastion}"));
-    }
-}
+mod forward;
+use forward::{format_forward_host, format_remote_forward_spec, push_forward_bastion_args};

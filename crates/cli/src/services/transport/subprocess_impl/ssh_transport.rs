@@ -120,14 +120,13 @@ fn spawn_forward_child(
 }
 
 impl SubprocessTransport {
-    fn credential_env(&self, conn: &Connection, allow_prompt: bool) -> Vec<(String, String)> {
-        match crate::services::credentials::askpass_env(&self.config, conn, allow_prompt) {
-            Ok(env) => env,
-            Err(e) => {
-                tracing::debug!("Could not prepare stored-credential askpass: {e}");
-                Vec::new()
-            }
-        }
+    fn credential_env(
+        &self,
+        conn: &Connection,
+        allow_prompt: bool,
+    ) -> Result<Vec<(String, String)>, TransportError> {
+        crate::services::credentials::askpass_env(&self.config, conn, allow_prompt)
+            .map_err(TransportError::permanent)
     }
 }
 
@@ -153,7 +152,7 @@ impl SshTransport for SubprocessTransport {
         }
 
         let allow_prompt = std::io::stdin().is_terminal();
-        let extra_env = self.credential_env(conn, allow_prompt);
+        let extra_env = self.credential_env(conn, allow_prompt)?;
         let allow_password = !extra_env.is_empty();
         let argv = Self::build_exec_argv_with_auth(
             conn,
@@ -243,7 +242,7 @@ impl SshTransport for SubprocessTransport {
             control_dir: opts.control_dir.clone(),
         };
         let allow_prompt = !opts.non_interactive && std::io::stdin().is_terminal();
-        let extra_env = self.credential_env(conn, allow_prompt);
+        let extra_env = self.credential_env(conn, allow_prompt)?;
         let allow_password = !extra_env.is_empty();
         let argv = Self::build_exec_argv_with_auth(
             conn,
@@ -290,6 +289,7 @@ impl SshTransport for SubprocessTransport {
         remote_host: &str,
         remote_port: u16,
     ) -> Result<ForwardHandle, TransportError> {
+        let extra_env = self.credential_env(conn, std::io::stdin().is_terminal())?;
         let argv = Self::build_forward_argv(
             conn,
             bind_host,
@@ -297,8 +297,8 @@ impl SshTransport for SubprocessTransport {
             remote_host,
             remote_port,
             &self.config.transport.strict_host_key_checking,
+            !extra_env.is_empty(),
         );
-        let extra_env = self.credential_env(conn, std::io::stdin().is_terminal());
         spawn_forward_child(&argv, self.config.auth.agent_socket.as_deref(), &extra_env)
     }
 
@@ -310,6 +310,7 @@ impl SshTransport for SubprocessTransport {
         local_host: &str,
         local_port: u16,
     ) -> Result<ForwardHandle, TransportError> {
+        let extra_env = self.credential_env(conn, std::io::stdin().is_terminal())?;
         let argv = Self::build_remote_forward_argv(
             conn,
             remote_bind_host,
@@ -317,8 +318,8 @@ impl SshTransport for SubprocessTransport {
             local_host,
             local_port,
             &self.config.transport.strict_host_key_checking,
+            !extra_env.is_empty(),
         );
-        let extra_env = self.credential_env(conn, std::io::stdin().is_terminal());
         spawn_forward_child(&argv, self.config.auth.agent_socket.as_deref(), &extra_env)
     }
 
@@ -328,13 +329,14 @@ impl SshTransport for SubprocessTransport {
         bind_host: &str,
         bind_port: u16,
     ) -> Result<ForwardHandle, TransportError> {
+        let extra_env = self.credential_env(conn, std::io::stdin().is_terminal())?;
         let argv = Self::build_dynamic_argv(
             conn,
             bind_host,
             bind_port,
             &self.config.transport.strict_host_key_checking,
+            !extra_env.is_empty(),
         );
-        let extra_env = self.credential_env(conn, std::io::stdin().is_terminal());
         spawn_forward_child(&argv, self.config.auth.agent_socket.as_deref(), &extra_env)
     }
 
@@ -344,7 +346,7 @@ impl SshTransport for SubprocessTransport {
         recorder: Option<crate::services::recording::SharedRecorder>,
     ) -> Result<i32, TransportError> {
         let allow_prompt = std::io::stdin().is_terminal();
-        let extra_env = self.credential_env(conn, allow_prompt);
+        let extra_env = self.credential_env(conn, allow_prompt)?;
         let allow_password = !extra_env.is_empty();
         let argv = Self::build_shell_argv_ext_auth(
             conn,

@@ -55,3 +55,58 @@ fn allow_password_shell_argv_uses_askpass_without_batch_mode() {
     assert!(proxy.contains("NumberOfPasswordPrompts=1"), "{proxy}");
     assert!(!proxy.contains("BatchMode=yes"), "{proxy}");
 }
+
+#[test]
+fn allow_password_forward_argv_caps_prompts_including_kerberos_hop() {
+    let conn = c(false, None, None);
+    let argv = SubprocessTransport::build_forward_argv(
+        &conn,
+        "127.0.0.1",
+        8080,
+        "db.internal",
+        5432,
+        "accept-new",
+        true,
+    );
+    assert!(
+        argv.iter().any(|a| a == "NumberOfPasswordPrompts=1"),
+        "{argv:?}"
+    );
+
+    let dyn_argv =
+        SubprocessTransport::build_dynamic_argv(&conn, "127.0.0.1", 1080, "accept-new", true);
+    assert!(
+        dyn_argv.iter().any(|a| a == "NumberOfPasswordPrompts=1"),
+        "{dyn_argv:?}"
+    );
+
+    let remote = SubprocessTransport::build_remote_forward_argv(
+        &conn,
+        "127.0.0.1",
+        8080,
+        "127.0.0.1",
+        3000,
+        "accept-new",
+        true,
+    );
+    assert!(
+        remote.iter().any(|a| a == "NumberOfPasswordPrompts=1"),
+        "{remote:?}"
+    );
+
+    let krb = c(true, Some("kjump.example"), None);
+    let krb_argv = SubprocessTransport::build_forward_argv(
+        &krb,
+        "127.0.0.1",
+        8080,
+        "db.internal",
+        5432,
+        "accept-new",
+        true,
+    );
+    let proxy = krb_argv
+        .iter()
+        .find(|a| a.starts_with("ProxyCommand="))
+        .expect("ProxyCommand");
+    assert!(proxy.contains("NumberOfPasswordPrompts=1"), "{proxy}");
+}
