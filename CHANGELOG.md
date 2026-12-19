@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.19.1] - 2026-12-19
+
+### Added
+- **Desktop password vault.** Settings → Connection can unlock or lock the credential vault and set, replace, or forget stored host and bastion passwords. Vault state is visible; passwords are never written to logs.
+- **Vault unlock and lock commands.** `bssh credentials unlock` and `bssh credentials lock` cache or drop the in-process vault passphrase.
+
+### Fixed
+- **Locked vault is no longer treated as a missing password.** Console, Files, tunnels, key copy, and AI runs surface a locked-vault error and tell you to unlock.
+- **Password hosts can fall back to SCP.** Multi-host upload and recursive transfers use stored passwords through askpass when native SFTP authentication fails, and recursive SCP fallbacks report a real file count.
+- **Profile switch reloads scoped state.** Switching environments reloads snippets, tunnels, workspaces, and AI runs, labels leftover sessions, and asks before switching while sessions or tunnels are still live.
+- **Clearer credential errors.** Locked vault, missing stored password, rejected stored password, and a missing askpass helper each include a next step.
+
 ## [2.19.0] - 2026-12-16
 
 ### Added
