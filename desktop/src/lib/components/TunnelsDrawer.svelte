@@ -11,7 +11,7 @@
     Trash2,
     X,
   } from "lucide-svelte";
-  import type { Connection, Tunnel, TunnelKind, TunnelRuntimeState } from "$lib/types";
+  import type { Connection, Tunnel, TunnelKind } from "$lib/types";
   import ModalShell from "$lib/components/ui/ModalShell.svelte";
   import { notify } from "$lib/stores/notifications.svelte";
   import {
@@ -20,8 +20,10 @@
     deleteTunnel,
     getActiveTunnelCount,
     getTunnelState,
+    getLeftoverTunnels,
     getTunnels,
     getTunnelsFilterConnectionId,
+    tunnelOpenedIn,
     isNonLoopbackHost,
     isTunnelLive,
     isTunnelsLoading,
@@ -33,6 +35,7 @@
     tunnelEndpoint,
     tunnelRouteSummary,
   } from "$lib/stores/tunnels.svelte";
+  import { emptyTunnelForm, kindBadgeLabel, lampClass, statusText, tunnelToForm, validateTunnelDraft } from "$lib/utils/tunnels-form";
 
   interface Props {
     connections: Connection[];
@@ -41,6 +44,7 @@
   let { connections }: Props = $props();
 
   const allTunnels = $derived(getTunnels());
+  const leftoverTunnels = $derived(getLeftoverTunnels());
   const filterConnId = $derived(getTunnelsFilterConnectionId());
   const activeCount = $derived(getActiveTunnelCount());
   const loading = $derived(isTunnelsLoading());
@@ -86,34 +90,27 @@
     formKind === "remote" || isNonLoopbackHost(formBindHost),
   );
 
+  function applyForm(form: ReturnType<typeof emptyTunnelForm>) {
+    editingId = form.editingId;
+    formName = form.name;
+    formConnectionId = form.connectionId;
+    formKind = form.kind;
+    formBindHost = form.bindHost;
+    formBindPort = form.bindPort;
+    formRemoteHost = form.remoteHost;
+    formRemotePort = form.remotePort;
+    formAutoReconnect = form.autoReconnect;
+    formDescription = form.description;
+    formError = form.error;
+    showForm = form.show;
+  }
+
   function openCreateForm() {
-    editingId = null;
-    formName = "";
-    formConnectionId = filterConnId ?? connections[0]?.id ?? "";
-    formKind = "local";
-    formBindHost = "127.0.0.1";
-    formBindPort = "5432";
-    formRemoteHost = "127.0.0.1";
-    formRemotePort = "5432";
-    formAutoReconnect = true;
-    formDescription = "";
-    formError = null;
-    showForm = true;
+    applyForm(emptyTunnelForm(filterConnId ?? connections[0]?.id ?? ""));
   }
 
   function openEditForm(tunnel: Tunnel) {
-    editingId = tunnel.id;
-    formName = tunnel.name;
-    formConnectionId = tunnel.connection_id;
-    formKind = tunnel.kind;
-    formBindHost = tunnel.bind_host;
-    formBindPort = String(tunnel.bind_port);
-    formRemoteHost = tunnel.remote_host ?? "127.0.0.1";
-    formRemotePort = tunnel.remote_port != null ? String(tunnel.remote_port) : "";
-    formAutoReconnect = tunnel.auto_reconnect;
-    formDescription = tunnel.description ?? "";
-    formError = null;
-    showForm = true;
+    applyForm(tunnelToForm(tunnel));
   }
 
   function closeForm() {
@@ -122,54 +119,24 @@
     formError = null;
   }
 
-  function parsePort(raw: string | number | null | undefined): number | null {
-    const str = String(raw ?? "").trim();
-    if (!str) return null;
-    const n = Number(str);
-    if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
-    return n;
-  }
-
   async function handleSave(e: SubmitEvent) {
     e.preventDefault();
     formError = null;
 
-    const name = formName.trim();
-    if (!name) {
-      formError = "Tunnel name is required.";
+    const draft = validateTunnelDraft({
+      name: formName,
+      connectionId: formConnectionId,
+      bindHost: formBindHost,
+      bindPort: formBindPort,
+      kind: formKind,
+      remoteHost: formRemoteHost,
+      remotePort: formRemotePort,
+    });
+    if (!draft.ok) {
+      formError = draft.error;
       return;
     }
-    if (!formConnectionId) {
-      formError = "Select a host connection.";
-      return;
-    }
-    const bindHost = formBindHost.trim();
-    if (!bindHost) {
-      formError = "Bind host is required.";
-      return;
-    }
-    const bindPort = parsePort(formBindPort);
-    if (bindPort === null) {
-      formError = "Bind port must be an integer between 1 and 65535.";
-      return;
-    }
-
-    let remoteHost: string | null = null;
-    let remotePort: number | null = null;
-    if (formKind !== "dynamic") {
-      const rh = formRemoteHost.trim();
-      if (!rh) {
-        formError = formKind === "remote" ? "Local target host is required." : "Remote target host is required.";
-        return;
-      }
-      const rp = parsePort(formRemotePort);
-      if (rp === null) {
-        formError = "Target port must be an integer between 1 and 65535.";
-        return;
-      }
-      remoteHost = rh;
-      remotePort = rp;
-    }
+    const { name, bindHost, bindPort, remoteHost, remotePort } = draft;
 
     saving = true;
     try {
@@ -251,43 +218,6 @@
     copyTimer = setTimeout(() => {
       copiedTunnelId = null;
     }, 1500);
-  }
-
-  function kindBadgeLabel(kind: TunnelKind): string {
-    if (kind === "local") return "LOCAL -L";
-    if (kind === "remote") return "REMOTE -R";
-    return "SOCKS5 -D";
-  }
-
-  function lampClass(state: TunnelRuntimeState): string {
-    switch (state.state) {
-      case "active":
-        return "lamp lamp-live";
-      case "starting":
-      case "reconnecting":
-        return "lamp lamp-connecting";
-      case "failed":
-        return "lamp lamp-error";
-      default:
-        return "lamp";
-    }
-  }
-
-  function statusText(state: TunnelRuntimeState): string {
-    switch (state.state) {
-      case "active":
-        return state.active_conns > 0
-          ? `Active (${state.active_conns} conn${state.active_conns === 1 ? "" : "s"})`
-          : "Active";
-      case "starting":
-        return "Starting…";
-      case "reconnecting":
-        return `Reconnecting (attempt ${state.attempt})`;
-      case "failed":
-        return `Failed: ${state.reason}`;
-      default:
-        return "Stopped";
-    }
   }
 
   function exposureBadgeText(tunnel: Tunnel): string {
@@ -508,11 +438,65 @@
       </form>
     {/if}
 
-    {#if loading && visibleTunnels.length === 0}
+    {#if leftoverTunnels.length > 0}
+      <ul class="mb-3 flex flex-col gap-2" aria-label="Tunnels from another profile">
+        {#each leftoverTunnels as tunnel (tunnel.id)}
+          {@const runtime = getTunnelState(tunnel.id)}
+          {@const busy = busyTunnelId === tunnel.id || runtime.state === "starting"}
+          {@const endpoint = tunnelEndpoint(tunnel)}
+          {@const openedEnv = tunnelOpenedIn(tunnel.id)}
+          <li
+            class="flex flex-col gap-2 rounded-lg border border-border bg-surface p-3"
+            data-tunnel-id={tunnel.id}
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div class="flex min-w-0 items-center gap-2">
+                <span class={lampClass(runtime)} title={statusText(runtime)}></span>
+                <span class="sr-only">{statusText(runtime)}</span>
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="truncate text-sm font-medium text-primary">{tunnel.name}</span>
+                    <span class="tag">{kindBadgeLabel(tunnel.kind)}</span>
+                    {#if openedEnv}
+                      <span class="badge badge-neutral" title={`Opened in profile ${openedEnv}`}>{openedEnv}</span>
+                    {:else}
+                      <span class="badge badge-neutral" title="Opened in another profile">Other profile</span>
+                    {/if}
+                  </div>
+                  <div class="type-meta truncate">
+                    Still running from another profile. Stop it here, or switch back to manage it.
+                  </div>
+                </div>
+              </div>
+              <div class="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  disabled={busy}
+                  onclick={() => void handleStop(tunnel)}
+                  aria-label={`Stop tunnel ${tunnel.name}`}
+                >
+                  <Square size={11} aria-hidden="true" />
+                  Stop
+                </button>
+              </div>
+            </div>
+            <div class="flex items-center justify-between gap-2 rounded-md border border-border bg-panel px-2 py-1.5">
+              <span class="min-w-0 truncate font-mono text-xs text-secondary" title={tunnelRouteSummary(tunnel)}>
+                {tunnelRouteSummary(tunnel)}
+              </span>
+              <span class="font-mono text-xs text-muted">{endpoint}</span>
+            </div>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+
+    {#if loading && visibleTunnels.length === 0 && leftoverTunnels.length === 0}
       <div class="flex items-center justify-center py-10 text-xs text-muted">
         Loading tunnels…
       </div>
-    {:else if visibleTunnels.length === 0}
+    {:else if visibleTunnels.length === 0 && leftoverTunnels.length === 0}
       <div class="empty-state py-10">
         <div class="empty-state-icon">
           <ArrowLeftRight size={18} aria-hidden="true" />

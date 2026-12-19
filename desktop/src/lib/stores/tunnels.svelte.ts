@@ -8,6 +8,11 @@ import type {
 } from "$lib/types";
 import { notify } from "$lib/stores/notifications.svelte";
 import { copyTextWithFallback } from "$lib/utils/clipboard";
+import {
+  getSessionActiveEnv,
+  isLeftoverEnv,
+  leftoverEnvMessage,
+} from "$lib/stores/session-env.svelte";
 
 const STOPPED_STATE: TunnelRuntimeState = { state: "stopped" };
 
@@ -16,6 +21,10 @@ let statuses = $state.raw<Record<string, TunnelRuntimeState>>({});
 let loading = $state(false);
 let drawerOpen = $state(false);
 let filterConnectionId = $state<string | null>(null);
+/** Profile that owned each tunnel when it was last seen or started. */
+let tunnelOpenedEnv = $state.raw<Record<string, string>>({});
+/** Live tunnels from a previous profile, kept visible after a switch. */
+let leftoverTunnels = $state.raw<Tunnel[]>([]);
 
 let unlisten: UnlistenFn | null = null;
 let starting: Promise<void> | null = null;
@@ -87,6 +96,40 @@ export function getTunnels(): Tunnel[] {
   return tunnels;
 }
 
+export function getLeftoverTunnels(): Tunnel[] {
+  return leftoverTunnels;
+}
+
+/** Live tunnels in this profile plus leftovers still running from another. */
+export function countLiveTunnels(): number {
+  const liveIds = new Set<string>();
+  for (const [id, state] of Object.entries(statuses)) {
+    if (isTunnelLive(state)) liveIds.add(id);
+  }
+  for (const tunnel of leftoverTunnels) liveIds.add(tunnel.id);
+  return liveIds.size;
+}
+
+export function tunnelOpenedIn(id: string): string | undefined {
+  return tunnelOpenedEnv[id];
+}
+
+export function isLeftoverTunnel(id: string): boolean {
+  return leftoverTunnels.some((t) => t.id === id) || isLeftoverEnv(tunnelOpenedEnv[id]);
+}
+
+function stampTunnelEnv(id: string, env = getSessionActiveEnv()) {
+  if (tunnelOpenedEnv[id] === env) return;
+  tunnelOpenedEnv = { ...tunnelOpenedEnv, [id]: env };
+}
+
+function refuseLeftoverTunnel(id: string, action: string): boolean {
+  const env = tunnelOpenedEnv[id];
+  if (!isLeftoverEnv(env) || !env) return false;
+  notify(leftoverEnvMessage(env, action), "error");
+  return true;
+}
+
 export function isTunnelsLoading(): boolean {
   return loading;
 }
@@ -137,6 +180,7 @@ export function toggleTunnelsDrawer() {
 
 function applyStatus(tunnelId: string, state: TunnelRuntimeState) {
   if (state.state === "stopped") {
+    leftoverTunnels = leftoverTunnels.filter((t) => t.id !== tunnelId);
     if (!(tunnelId in statuses)) return;
     const next = { ...statuses };
     delete next[tunnelId];
@@ -149,6 +193,7 @@ function applyStatus(tunnelId: string, state: TunnelRuntimeState) {
 export async function refreshTunnels(): Promise<void> {
   loading = true;
   try {
+    const previous = [...tunnels, ...leftoverTunnels];
     const [saved, active] = await Promise.all([
       invoke<Tunnel[]>("list_tunnels"),
       invoke<TunnelStatusEvent[]>("list_active_tunnels"),
@@ -163,6 +208,22 @@ export async function refreshTunnels(): Promise<void> {
       }
     }
     statuses = nextStatuses;
+    const currentEnv = getSessionActiveEnv();
+    const savedIds = new Set(tunnels.map((t) => t.id));
+    for (const tunnel of tunnels) {
+      if (!tunnelOpenedEnv[tunnel.id]) stampTunnelEnv(tunnel.id, currentEnv);
+    }
+    const leftoverById = new Map<string, Tunnel>();
+    for (const tunnel of previous) {
+      if (savedIds.has(tunnel.id)) continue;
+      const live = nextStatuses[tunnel.id];
+      if (!live || !isTunnelLive(live)) continue;
+      leftoverById.set(tunnel.id, tunnel);
+    }
+    leftoverTunnels = [...leftoverById.values()];
+    if (filterConnectionId && !tunnels.some((t) => t.connection_id === filterConnectionId)) {
+      filterConnectionId = null;
+    }
   } catch (err) {
     console.error("Failed to load tunnels", err);
   } finally {
@@ -202,7 +263,11 @@ export function stopTunnelListeners() {
 }
 
 export async function saveTunnel(payload: SaveTunnelPayload): Promise<Tunnel> {
+  if (payload.id && refuseLeftoverTunnel(payload.id, "tunnel")) {
+    throw new Error(leftoverEnvMessage(tunnelOpenedEnv[payload.id] ?? "", "tunnel"));
+  }
   const saved = await invoke<Tunnel>("save_tunnel", { payload });
+  stampTunnelEnv(saved.id);
   const exists = tunnels.some((t) => t.id === saved.id);
   tunnels = exists
     ? tunnels
@@ -214,6 +279,9 @@ export async function saveTunnel(payload: SaveTunnelPayload): Promise<Tunnel> {
 }
 
 export async function deleteTunnel(id: string): Promise<void> {
+  if (refuseLeftoverTunnel(id, "tunnel")) {
+    throw new Error(leftoverEnvMessage(tunnelOpenedEnv[id] ?? "", "tunnel"));
+  }
   const existing = tunnels.find((t) => t.id === id);
   await invoke("delete_tunnel", { id });
   tunnels = tunnels.filter((t) => t.id !== id);
@@ -222,6 +290,10 @@ export async function deleteTunnel(id: string): Promise<void> {
 }
 
 export async function startTunnel(id: string): Promise<TunnelStatusEvent> {
+  if (refuseLeftoverTunnel(id, "tunnel")) {
+    throw new Error(leftoverEnvMessage(tunnelOpenedEnv[id] ?? "", "tunnel"));
+  }
+  stampTunnelEnv(id);
   const res = await invoke<TunnelStatusEvent>("start_tunnel", { id });
   if (res?.state) {
     applyStatus(res.tunnel_id, res.state);
@@ -232,6 +304,7 @@ export async function startTunnel(id: string): Promise<TunnelStatusEvent> {
 export async function stopTunnel(id: string): Promise<TunnelStatusEvent> {
   const res = await invoke<TunnelStatusEvent>("stop_tunnel", { id });
   applyStatus(id, res?.state ?? STOPPED_STATE);
+  leftoverTunnels = leftoverTunnels.filter((t) => t.id !== id);
   return res;
 }
 

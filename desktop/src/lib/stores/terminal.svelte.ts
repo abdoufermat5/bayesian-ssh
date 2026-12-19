@@ -26,6 +26,7 @@ export {
   fitActiveTerminal,
   flushPendingTabOutput,
   focusActiveTerminal,
+  resetTerminalInventoryForEnvSwitch,
   sanitizeNonExecutingCommand,
   setActiveTab,
   setTerminalsVisible,

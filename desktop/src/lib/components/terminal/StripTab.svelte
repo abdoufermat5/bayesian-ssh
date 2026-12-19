@@ -4,6 +4,7 @@
   import { disconnectTab, getTerminalState, type TerminalTab } from "$lib/stores/terminal.svelte";
   import { tabGroupColorVar, type TabGroup } from "$lib/utils/tab-groups";
   import { statusLabel } from "$lib/utils/terminal-status";
+  import { isLeftoverEnv } from "$lib/stores/session-env.svelte";
 
   interface Props {
     tab: TerminalTab;
@@ -31,8 +32,13 @@
   }
 
   const label = $derived(tab.remoteTitle?.trim() ? tab.remoteTitle : tab.name);
+  const leftover = $derived(isLeftoverEnv(tab.openedEnv));
   const tooltip = $derived(
-    tab.remoteTitle?.trim() && tab.remoteTitle.trim() !== tab.name ? `${tab.name} — ${tab.remoteTitle.trim()}` : tab.name,
+    leftover
+      ? `${tab.name} — still running from profile ${tab.openedEnv}`
+      : tab.remoteTitle?.trim() && tab.remoteTitle.trim() !== tab.name
+        ? `${tab.name} — ${tab.remoteTitle.trim()}`
+        : tab.name,
   );
 
   /** OSC 9;4 progress: width in %, and colour by state (2 error, 4 paused). */
@@ -48,7 +54,8 @@
 
 <div
   data-tab-id={tab.id}
-  class="group relative flex h-full max-w-48 shrink-0 cursor-pointer items-center gap-2 overflow-hidden border-r border-border-subtle pl-2.5 pr-1 text-xs transition-colors duration-fast
+  class="group relative flex h-full shrink-0 cursor-pointer items-center gap-2 overflow-hidden border-r border-border-subtle pl-2.5 pr-1 text-xs transition-colors duration-fast
+    {leftover ? 'max-w-64' : 'max-w-48'}
     {active ? 'bg-surface-terminal text-primary' : 'text-muted hover:bg-surface-hover hover:text-primary'}"
   class:tab-dragging-out={poppingOut}
   use:tabDrag={drag}
@@ -82,6 +89,10 @@
   {/if}
   <span class="lamp {lampClass(tab.status)}" title={statusLabel(tab.status)} aria-hidden="true"></span>
   <span class="min-w-0 truncate font-medium">{label}</span>
+  {#if leftover}
+    <span class="badge badge-neutral shrink-0" title={`Opened in profile ${tab.openedEnv}`}>{tab.openedEnv}</span>
+    <span class="sr-only">Opened in profile {tab.openedEnv}</span>
+  {/if}
   {#if inSplit}
     <Columns2 size={12} class="shrink-0 text-muted" aria-hidden="true" />
     <span class="sr-only">(split view)</span>

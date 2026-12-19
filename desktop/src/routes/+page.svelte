@@ -10,9 +10,9 @@
   import AttentionBanner from "$lib/components/AttentionBanner.svelte";
   import AppLoader from "$lib/components/AppLoader.svelte";
   import Toast from "$lib/components/Toast.svelte";
+  import ConfirmModal from "$lib/components/modals/ConfirmModal.svelte";
   import { approvalDialogOpen, startAi, stopAiListeners } from "$lib/stores/ai.svelte";
   import { isTunnelsDrawerOpen, openTunnelsDrawer, startTunnels, stopTunnelListeners, toggleTunnelsDrawer } from "$lib/stores/tunnels.svelte";
-
   import { notify } from "$lib/stores/notifications.svelte";
   import {
     getTerminalState,
@@ -647,7 +647,7 @@
       onAcquire={appState.handleKerberosAcquire}
     />
   {/if}
-
+  <ConfirmModal />
   {#if appState.showDeleteConfirm && appState.deleteTarget && loaded.deleteConfirm}
     {@const DeleteConfirm = loaded.deleteConfirm}
     <DeleteConfirm

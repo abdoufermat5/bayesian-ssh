@@ -6,6 +6,9 @@
   import { notify } from "$lib/stores/notifications.svelte";
   import { copyTextWithFallback } from "$lib/utils/clipboard";
   import { handleDefaultsSave, handleWorkspaceSave } from "./helpers";
+  import { appState } from "$lib/stores/appState.svelte";
+  import { reloadEnvScopedStores } from "$lib/stores/env-reload";
+  import { setSessionActiveEnv } from "$lib/stores/session-env.svelte";
 
   interface Props {
     settings: DesktopSettings;
@@ -88,11 +91,19 @@
     try {
       const path = await invoke<string | null>("pick_backup_file");
       if (!path) return;
+      const previousEnv = appState.activeEnv;
       const count = await invoke<number>("import_connections_payload", {
         filePath: path,
         passphrase: backupPassphrase || null,
         noBastion: false,
       });
+      await appState.loadData();
+      setSessionActiveEnv(appState.activeEnv);
+      if (appState.activeEnv !== previousEnv) {
+        await reloadEnvScopedStores();
+      } else {
+        await appState.loadConnections();
+      }
       notify(`Imported ${count} connection(s)`, "success");
     } catch (err) {
       notify(`Import backup failed: ${err}`, "error");

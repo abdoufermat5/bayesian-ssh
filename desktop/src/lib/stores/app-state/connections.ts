@@ -9,6 +9,10 @@ import {
 } from "$lib/stores/certAttention.svelte";
 import type { AppStateStore } from "../appState.svelte";
 import { refreshTray } from "./defaults";
+import { reloadEnvScopedStores } from "$lib/stores/env-reload";
+import { setSessionActiveEnv } from "$lib/stores/session-env.svelte";
+import { confirmAction } from "$lib/stores/confirm.svelte";
+import { countLiveTunnels } from "$lib/stores/tunnels.svelte";
 
 export interface ConnectionsRequestTracker {
   // Bumped on every connections fetch so a slow, older response (e.g. for a
@@ -176,10 +180,33 @@ export function copyToClipboard(store: AppStateStore, text: string, id: string) 
 
 export async function switchEnv(store: AppStateStore, envName: string) {
   try {
+    const liveSessions = await invoke<number>("count_active_sessions").catch(() => 0);
+    const liveTunnels = countLiveTunnels();
+    if (liveSessions > 0 || liveTunnels > 0) {
+      const parts = [];
+      if (liveSessions > 0) {
+        parts.push(`${liveSessions} live session${liveSessions === 1 ? "" : "s"}`);
+      }
+      if (liveTunnels > 0) {
+        parts.push(`${liveTunnels} tunnel${liveTunnels === 1 ? "" : "s"}`);
+      }
+      const ok = await confirmAction(
+        "Switch profile?",
+        `${parts.join(" and ")} will keep running from the current profile. Switch to '${envName}' anyway?`,
+        "Switch profile",
+      );
+      if (!ok) return;
+    }
     resetKerberosWarnings();
     resetCertExpiryAttention();
     await invoke("set_active_env", { name: envName });
+    setSessionActiveEnv(envName);
+    store.searchQuery = "";
+    store.selectedTag = null;
+    store.selectedHostIndex = 0;
     await store.loadData();
+    setSessionActiveEnv(store.activeEnv);
+    await reloadEnvScopedStores();
     notify(`Switched to profile '${envName}'`, "success");
   } catch (e: unknown) {
     notify(String(e), "error");

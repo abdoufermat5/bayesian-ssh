@@ -20,6 +20,11 @@ import {
   setBlinkSuspended,
 } from "$lib/stores/terminal-runtime";
 import { expandTabGroup } from "$lib/stores/tab-groups.svelte";
+import {
+  getSessionActiveEnv,
+  rememberSessionEnv,
+  sessionOpenedEnv,
+} from "$lib/stores/session-env.svelte";
 
 export type TerminalTabStatus = "connecting" | "connected" | "exited" | "error";
 export type BroadcastMode = "off" | "splits" | "group";
@@ -57,6 +62,8 @@ export interface TerminalTab {
   status: TerminalTabStatus;
   /** Host this tab connects to; absent for re-attached sessions. */
   readonly conn: Connection | undefined;
+  /** Profile that was active when this session was opened. */
+  readonly openedEnv: string;
   /** Tab group this tab belongs to, if any. */
   readonly groupId: string | null;
   /** When the current connection attempt started (ms since epoch). */
@@ -88,6 +95,7 @@ export interface DetachedSession {
   id: string;
   name: string;
   connectionName: string;
+  openedEnv: string;
 }
 
 export interface PopoutSession {
@@ -95,6 +103,7 @@ export interface PopoutSession {
   name: string;
   connectionName: string;
   windowLabel: string;
+  openedEnv: string;
 }
 
 export interface ConnectOptions {
@@ -121,6 +130,7 @@ export class TabState implements TerminalTab {
   status = $state<TerminalTabStatus>("connecting");
   ready = $state(false);
   readonly conn: Connection | undefined;
+  readonly openedEnv: string;
   connectStartedAt = $state(Date.now());
   failure = $state.raw<ConnectFailure | null>(null);
   remoteTitle = $state<string | null>(null);
@@ -140,12 +150,15 @@ export class TabState implements TerminalTab {
     connectionName: string,
     status: TerminalTabStatus,
     conn?: Connection,
+    openedEnv?: string,
   ) {
     this.id = id;
     this.name = name;
     this.connectionName = connectionName;
     this.status = status;
     this.conn = conn;
+    this.openedEnv = openedEnv ?? sessionOpenedEnv(id) ?? getSessionActiveEnv();
+    rememberSessionEnv(id, this.openedEnv);
   }
 
   get remoteCwd(): string | null {
@@ -221,6 +234,12 @@ export function loadXtermModule(): Promise<TerminalXtermModule> {
 /** Strip CR/LF so handoff commands can never auto-execute on a remote shell. */
 export function sanitizeNonExecutingCommand(raw: string): string {
   return raw.replace(/[\r\n]+/g, " ").trim();
+}
+
+/** Drop inventory-scoped terminal UI that must not survive a profile switch. */
+export function resetTerminalInventoryForEnvSwitch(): void {
+  termStore.closedTabs.length = 0;
+  termStore.pendingChange = null;
 }
 
 export function findTab(tabId: string): TabState | undefined {
@@ -383,6 +402,7 @@ export async function syncPopoutSessions() {
       name: session.connection_name,
       connectionName: session.connection_name,
       windowLabel: session.window_label,
+      openedEnv: sessionOpenedEnv(session.session_id) ?? getSessionActiveEnv(),
     }));
   } catch {
     // Non-fatal if backend is unavailable during startup.
@@ -402,6 +422,7 @@ export async function syncDetachedSessions() {
       id: session.session_id,
       name: session.connection_name,
       connectionName: session.connection_name,
+      openedEnv: sessionOpenedEnv(session.session_id) ?? getSessionActiveEnv(),
     }));
   } catch {
     // Non-fatal if backend is unavailable during startup.

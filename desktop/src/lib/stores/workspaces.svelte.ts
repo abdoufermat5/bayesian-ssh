@@ -83,6 +83,7 @@ let loading = $state(false);
 let loaded = $state(false);
 let showSaveModal = $state(false);
 let loadInFlight: Promise<readonly SavedWorkspace[]> | null = null;
+let loadGeneration = 0;
 
 export function getWorkspacesState() {
   return {
@@ -117,16 +118,18 @@ export function closeSaveWorkspaceModal(): void {
 
 export function loadWorkspaces(force = false): Promise<readonly SavedWorkspace[]> {
   if (loadInFlight && !force) return loadInFlight;
+  const gen = ++loadGeneration;
   const req = (async () => {
     loading = true;
     try {
       const items = await invoke<SavedWorkspace[]>("list_workspaces");
+      if (gen !== loadGeneration) return untrack(() => workspaces);
       workspaces = Array.isArray(items) ? items : [];
       loaded = true;
     } catch (e: unknown) {
       console.error("Failed to load workspaces:", e);
     } finally {
-      loading = false;
+      if (gen === loadGeneration) loading = false;
     }
     return untrack(() => workspaces);
   })();
@@ -476,6 +479,7 @@ export async function openWorkspace(
     const reusable = liveTabs.find(
       (t) =>
         t.conn?.id === conn.id &&
+        t.openedEnv === appState.activeEnv &&
         (t.status === "connected" || t.status === "connecting") &&
         !claimedTabIds.has(t.id),
     );

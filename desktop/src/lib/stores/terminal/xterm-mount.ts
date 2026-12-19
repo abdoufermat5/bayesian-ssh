@@ -341,7 +341,12 @@ export async function mountReattachedSession(info: ReattachSessionPayload): Prom
     return;
   }
 
-  const tab = new TabState(info.session_id, info.connection_name, info.connection_name, "connected");
+  const tab = new TabState(
+    info.session_id,
+    info.connection_name,
+    info.connection_name,
+    "connected",
+  );
   const groupId = termStore.awayGroups.get(info.session_id);
   termStore.awayGroups.delete(info.session_id);
   if (findGroup(groupId ?? null)) tab.groupId = groupId!;

@@ -18,6 +18,7 @@ import {
   type BroadcastMode,
   type TerminalHandoffContext,
 } from "./state.svelte";
+import { isLeftoverEnv } from "$lib/stores/session-env.svelte";
 
 export function toggleTerminalSearch(tabId?: string) {
   const id = tabId ?? termStore.activeTabId;
@@ -142,6 +143,13 @@ export async function writeToActiveTerminal(data: string): Promise<boolean> {
 export function browseFilesForTab(tabId: string): boolean {
   const tab = findTab(tabId);
   if (!tab?.conn) return false;
+  if (isLeftoverEnv(tab.openedEnv)) {
+    notify(
+      `This session belongs to profile '${tab.openedEnv}'. Switch back to that profile to browse files.`,
+      "error",
+    );
+    return false;
+  }
   openFilesAt(tab.conn.id, tab.lastCwd);
   return true;
 }

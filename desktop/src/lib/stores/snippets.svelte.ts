@@ -13,6 +13,7 @@ let loaded = $state(false);
 let error = $state<string | null>(null);
 let drawerOpen = $state(false);
 let inFlightLoad: Promise<SnippetItem[]> | null = null;
+let loadGeneration = 0;
 
 const PLACEHOLDER_RE = /\{\{\s*([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}/g;
 
@@ -175,23 +176,35 @@ export function rankSnippets(
   return scored.map((entry) => entry.item);
 }
 
+/** Drop cached snippets so a profile switch cannot keep showing the previous env. */
+export function resetSnippetsForEnvSwitch(): void {
+  loadGeneration += 1;
+  items = [];
+  loaded = false;
+  error = null;
+  inFlightLoad = null;
+}
+
 export function loadSnippets(force = false): Promise<SnippetItem[]> {
   if (inFlightLoad && !force) return inFlightLoad;
   loading = true;
   error = null;
+  const gen = ++loadGeneration;
   const req = invoke<SnippetItem[]>("list_snippets")
     .then((fetched) => {
+      if (gen !== loadGeneration) return items;
       items = Array.isArray(fetched) ? fetched : [];
       loaded = true;
       return items;
     })
     .catch((err) => {
+      if (gen !== loadGeneration) return items;
       error = String(err);
       throw err;
     })
     .finally(() => {
       if (inFlightLoad === req) inFlightLoad = null;
-      loading = false;
+      if (gen === loadGeneration) loading = false;
     });
   inFlightLoad = req;
   return req;

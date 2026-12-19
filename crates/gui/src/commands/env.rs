@@ -1,5 +1,5 @@
 use super::history::reset_stale_session_sweep;
-use super::{CommandError, EnvInfo, bayesian_config_root, run_blocking};
+use super::{CommandError, EnvInfo, bayesian_config_root, invalidate_config_cache, run_blocking};
 use bayesian_ssh::config::AppConfig;
 
 #[tauri::command]
@@ -18,6 +18,7 @@ pub(crate) fn set_active_env_blocking(name: String) -> Result<(), CommandError> 
 
     AppConfig::set_active_env(&name).map_err(CommandError::from)?;
     reset_stale_session_sweep();
+    invalidate_config_cache();
     Ok(())
 }
 

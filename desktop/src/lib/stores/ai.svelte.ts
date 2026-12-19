@@ -225,10 +225,14 @@ function setRuns(next: AiRun[]) {
     if (!nextIds.has(id)) loadedEventRuns.delete(id);
   }
   runs = next;
-  // Auto-clear handoffs belonging to runs that have explicitly ended or disconnected.
+  // Keep handoffs across a brief disconnect; drop them when the run ended or vanished.
+  const liveIds = new Set(next.map((r) => r.run_id));
   const closedRunIds = new Set(
-    next.filter((r) => !r.connected || r.ended !== null).map((r) => r.run_id),
+    next.filter((r) => r.ended !== null).map((r) => r.run_id),
   );
+  if (handoffs.some((h) => !liveIds.has(h.run_id))) {
+    setHandoffs(handoffs.filter((h) => liveIds.has(h.run_id) && !closedRunIds.has(h.run_id)));
+  }
   if (closedRunIds.size > 0 && handoffs.some((h) => closedRunIds.has(h.run_id))) {
     setHandoffs(handoffs.filter((h) => !closedRunIds.has(h.run_id)));
   }
@@ -289,6 +293,38 @@ export function startAi(): Promise<void> {
   });
   starting = run;
   return starting;
+}
+
+let aiSettingsReloadSeq = $state(0);
+
+/** Bumped on profile switch so AI settings panels reload the new env's policy. */
+export function requestAiSettingsReload(): void {
+  aiSettingsReloadSeq += 1;
+}
+
+export function getAiSettingsReloadSeq(): number {
+  return aiSettingsReloadSeq;
+}
+
+/** Reload runs and handoffs after an environment switch. Safe to call from switchEnv. */
+export async function reloadAi(): Promise<void> {
+  events = {};
+  loadedEventRuns.clear();
+  loadingEventRuns.clear();
+  answered = new Set();
+  dialogOpen = false;
+  dialogRequestId = null;
+  try {
+    const [initial, initialHandoffs] = await Promise.all([
+      invoke<AiRun[]>("ai_list_runs"),
+      invoke<AiHandoff[]>("ai_list_handoffs").catch(() => [] as AiHandoff[]),
+    ]);
+    setRuns(initial);
+    setHandoffs(Array.isArray(initialHandoffs) ? initialHandoffs : []);
+    if (pendingApprovals().length > 0) openApproval();
+  } catch (err) {
+    console.error("Failed to reload AI runs", err);
+  }
 }
 
 export function stopAiListeners() {

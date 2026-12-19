@@ -93,8 +93,11 @@ pub async fn needs_onboarding() -> Result<bool, CommandError> {
 }
 
 #[tauri::command]
-pub async fn complete_onboarding(payload: OnboardingPayload) -> Result<usize, CommandError> {
-    run_blocking(move || {
+pub async fn complete_onboarding(
+    payload: OnboardingPayload,
+    teams: tauri::State<'_, super::teams::TeamsState>,
+) -> Result<usize, CommandError> {
+    let imported = run_blocking(move || {
         let profile = payload.profile_name.trim().to_string();
         if profile.is_empty() {
             return Err("Profile name is required.".into());
@@ -158,7 +161,11 @@ pub async fn complete_onboarding(payload: OnboardingPayload) -> Result<usize, Co
 
         Ok(imported)
     })
-    .await
+    .await;
+    // Onboarding writes `active_env` through `set_active_env_blocking`; drop
+    // Teams RAM even when a later onboarding step fails after that write.
+    teams.clear();
+    imported
 }
 
 fn load_desktop_settings_blocking() -> Result<DesktopSettings, CommandError> {

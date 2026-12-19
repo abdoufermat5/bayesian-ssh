@@ -32,7 +32,8 @@ export interface Shortcut {
 }
 
 /** Sidebar order; digit n opens the nth view (outside inputs and terminals).
- *  "terminals" is deliberately absent: the Console (connections) covers it. */
+ *  "terminals" is deliberately absent: the Console (connections) covers it.
+ *  Digits follow this list even when Files (SFTP) is hidden, so AI agents stays 3. */
 export const VIEW_ORDER: AppTab[] = [
   "connections",
   "sftp",

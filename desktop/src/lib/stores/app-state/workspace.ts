@@ -17,11 +17,14 @@ import {
 } from "$lib/stores/kerberos.svelte";
 import type { AppStateStore } from "../appState.svelte";
 import { parseLoadedSettings, refreshTray } from "./defaults";
+import { setSessionActiveEnv } from "$lib/stores/session-env.svelte";
+import { reloadEnvScopedStores } from "$lib/stores/env-reload";
 
 export async function loadWorkspace(store: AppStateStore) {
   try {
     store.workspace = await invoke<WorkspaceInfo>("get_workspace_info");
     store.activeEnv = store.workspace.active_env;
+    setSessionActiveEnv(store.activeEnv);
   } catch (e) {
     console.error("Failed to load workspace info", e);
   }
@@ -99,6 +102,7 @@ export async function completeOnboarding(
     const imported = await invoke<number>("complete_onboarding", { payload });
     store.showOnboarding = false;
     await store.loadData();
+    await reloadEnvScopedStores();
     applyTheme(store.settings.theme);
     applyDensity(store.settings.density);
     if (imported > 0) {

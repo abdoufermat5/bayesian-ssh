@@ -30,8 +30,18 @@ import {
   type ReattachSessionPayload,
 } from "./state.svelte";
 import { deliverPtyOutput, mountReattachedSession, mountTerminalTab } from "./xterm-mount";
+import {
+  getSessionActiveEnv,
+  isLeftoverEnv,
+  leftoverEnvMessage,
+} from "$lib/stores/session-env.svelte";
+import { clarifyCredentialError } from "$lib/errors";
 
 export async function startSession(tab: TabState, conn: Connection): Promise<void> {
+  if (isLeftoverEnv(tab.openedEnv)) {
+    notify(leftoverEnvMessage(tab.openedEnv, "session"), "error");
+    return;
+  }
   tab.failure = null;
   tab.status = "connecting";
   tab.connectStartedAt = Date.now();
@@ -79,7 +89,7 @@ export async function startSession(tab: TabState, conn: Connection): Promise<voi
       });
       return;
     }
-    const message = String(e);
+    const message = clarifyCredentialError(e);
     failConnect(tab, {
       title: `Couldn't start the session to ${conn.name}`,
       hint: "The app couldn't start ssh for this host:",
@@ -119,7 +129,10 @@ export async function connectSSH(
 ): Promise<string | null> {
   if (!options.newTab && !options.split) {
     const open = termStore.tabs.find(
-      (t) => t.conn?.id === conn.id && (t.status === "connected" || t.status === "connecting"),
+      (t) =>
+        t.conn?.id === conn.id &&
+        t.openedEnv === getSessionActiveEnv() &&
+        (t.status === "connected" || t.status === "connecting"),
     );
     if (open) {
       setActiveTab(open.id);
@@ -155,6 +168,10 @@ export async function connectSSH(
 export async function retryConnect(tabId: string): Promise<void> {
   const tab = findTab(tabId);
   if (!tab?.conn || (tab.status !== "error" && tab.status !== "exited")) return;
+  if (isLeftoverEnv(tab.openedEnv)) {
+    notify(leftoverEnvMessage(tab.openedEnv, "session"), "error");
+    return;
+  }
   const allowed = await ensureKerberosForConnection(tab.conn);
   if (!allowed) return;
   tab.disconnectedUnexpectedly = false;
@@ -263,6 +280,7 @@ export async function detachTab(tabId: string): Promise<void> {
       id: tab.id,
       name: tab.name,
       connectionName: tab.connectionName,
+      openedEnv: tab.openedEnv,
     },
   ];
   notify(`"${tab.name}" is running in the background — your program is still active`, "info");
