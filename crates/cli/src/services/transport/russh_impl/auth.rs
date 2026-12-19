@@ -119,6 +119,7 @@ impl RusshTransport {
         // non-interactive mode.
         let store = CredentialStore::new(&self.config);
         let lookup_conn = conn.clone();
+        let has_credential = store.has_credential(conn.id);
         let stored_password =
             tokio::task::spawn_blocking(move || store.password_for(&lookup_conn, allow_prompt))
                 .await
@@ -159,6 +160,12 @@ impl RusshTransport {
         }
 
         if non_interactive {
+            if has_credential {
+                return Err(TransportError::Permanent(anyhow!(
+                    "{}",
+                    crate::services::credentials::MISSING_STORED_PASSWORD_ERROR
+                )));
+            }
             return Err(TransportError::Permanent(anyhow!(
                 "needs interactive auth; use a key or ssh-agent \
                  (tried {tried_keys} key file(s) and {tried_agent} agent identity(ies) \

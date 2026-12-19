@@ -59,8 +59,7 @@ pub async fn execute(
             &config,
             connection,
             std::io::stdin().is_terminal(),
-        )
-        .unwrap_or_default();
+        )?;
         let probe = ping_single_host(
             connection,
             timeout_secs,
@@ -101,8 +100,7 @@ pub async fn execute(
     for conn in targets {
         let semaphore = Arc::clone(&semaphore);
         let agent = config.auth.agent_socket.clone();
-        let extra_env =
-            crate::services::credentials::askpass_env(&config, &conn, false).unwrap_or_default();
+        let extra_env = crate::services::credentials::askpass_env(&config, &conn, false)?;
         set.spawn(async move {
             // The semaphore is never closed, so acquire cannot fail.
             let _permit = semaphore.acquire_owned().await.ok();
@@ -354,6 +352,10 @@ mod tests {
         assert!(!args.contains(&"-p".to_string()));
         assert!(args.contains(&"BatchMode=yes".to_string()));
         assert!(!args.contains(&"-J".to_string()));
+
+        let password_args = ping_args_with_password(&conn(None), 5, true);
+        assert!(password_args.contains(&"NumberOfPasswordPrompts=1".to_string()));
+        assert!(!password_args.contains(&"BatchMode=yes".to_string()));
 
         let args = ping_args(&kerberos_conn(Some("bastion.corp:2200")), 5);
         let p = args.iter().position(|a| a == "-p").expect("-p present");

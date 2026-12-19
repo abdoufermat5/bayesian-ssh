@@ -255,20 +255,17 @@ pub async fn execute_copy(config: AppConfig, target: String, key: Option<String>
         let bu = conn.bastion_user.as_deref().unwrap_or(&conn.user);
         cmd.arg("-J").arg(format!("{}@{}", bu, bastion));
     }
+    let extra_env =
+        crate::services::credentials::askpass_env(&config, &conn, std::io::stdin().is_terminal())?;
+    if !extra_env.is_empty() {
+        cmd.arg("-o").arg("NumberOfPasswordPrompts=1");
+        cmd.envs(extra_env);
+    }
     // `--` ends option parsing so a stored user/host beginning with `-`
     // cannot be interpreted as an ssh option (e.g. `-oProxyCommand=...`).
     cmd.arg("--")
         .arg(format!("{}@{}", conn.user, conn.host))
         .arg(remote_cmd);
-    match crate::services::credentials::askpass_env(&config, &conn, std::io::stdin().is_terminal())
-    {
-        Ok(env) => {
-            cmd.envs(env);
-        }
-        Err(e) => {
-            tracing::debug!("stored credential helper unavailable for key copy: {e}");
-        }
-    }
     let status = cmd.status()?;
 
     if status.success() {

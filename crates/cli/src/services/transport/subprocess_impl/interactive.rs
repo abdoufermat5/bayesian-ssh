@@ -54,14 +54,8 @@ impl SubprocessTransport {
         let marker_end = format!("{marker}_END");
 
         let allow_prompt = !extras.non_interactive && std::io::stdin().is_terminal();
-        let extra_env =
-            match crate::services::credentials::askpass_env(&self.config, conn, allow_prompt) {
-                Ok(env) => env,
-                Err(e) => {
-                    tracing::debug!("Could not prepare stored-credential askpass: {e}");
-                    Vec::new()
-                }
-            };
+        let extra_env = crate::services::credentials::askpass_env(&self.config, conn, allow_prompt)
+            .map_err(TransportError::permanent)?;
         let allow_password = !extra_env.is_empty();
         let mut argv = Self::build_shell_argv_ext_auth(
             conn,
