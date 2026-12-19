@@ -21,8 +21,9 @@ impl RunContext {
         self.events.clone()
     }
 
-    /// True when at least one IPC client (Desktop app or `bssh ai watch`) or local listener
-    /// is currently subscribed to the run's live event stream.
+    /// True when a desktop or watcher has sent `Subscribe` on the control socket
+    /// (or a test holds a live `subscribe()` receiver). A Hello-only control
+    /// connection such as `bssh ai approve` does not count.
     pub fn has_event_subscribers(&self) -> bool {
         self.events.receiver_count() > 0
     }

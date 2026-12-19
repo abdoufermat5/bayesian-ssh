@@ -66,7 +66,8 @@ pub(super) async fn handoff_session(ctx: &Arc<RunContext>, a: HandoffSessionArgs
         args,
     );
 
-    // Check before authorize/emit whether Desktop or `bssh ai watch` is subscribed to IPC.
+    // `sent` only when a desktop or watcher has subscribed to the event stream.
+    // A Hello-only control connection (`bssh ai approve`, `status`, `stop`) is not enough.
     let delivered = ctx.has_event_subscribers();
     // Enforces host scope, writes the signed `AiEvent::Call` audit entry, and broadcasts
     // over the AI IPC control socket (`ServerMsg::Event`) to connected subscribers.
@@ -83,9 +84,9 @@ pub(super) async fn handoff_session(ctx: &Arc<RunContext>, a: HandoffSessionArgs
 
     let status = if delivered { "sent" } else { "logged" };
     let note = if delivered {
-        "Handoff delivered to the connected bssh Desktop app / watcher. The suggested command is pre-filled for the operator and is never auto-executed."
+        "Handoff delivered to the subscribed bssh Desktop app / watcher. The suggested command is pre-filled for the operator and is never auto-executed."
     } else {
-        "Handoff recorded in the signed audit log (no live Desktop app or watcher is currently connected). Tell the operator the summary and suggested command."
+        "Handoff recorded in the signed audit log (no subscribed Desktop app or watcher). Tell the operator the summary and suggested command."
     };
 
     to_value(HandoffOut {

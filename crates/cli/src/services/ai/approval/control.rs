@@ -56,7 +56,7 @@ pub async fn serve_control(
                             stream,
                             run.clone(),
                             broker.clone(),
-                            events.subscribe(),
+                            events.clone(),
                             client_stop_tx.clone(),
                             done_rx.clone(),
                             resume.clone(),
@@ -112,7 +112,7 @@ async fn handle_conn(
     stream: tokio::net::UnixStream,
     run: RunInfo,
     broker: Arc<LocalBroker>,
-    mut events: broadcast::Receiver<AiEvent>,
+    events: broadcast::Sender<AiEvent>,
     client_stop: Arc<tokio::sync::watch::Sender<Option<String>>>,
     mut done: tokio::sync::watch::Receiver<bool>,
     resume: ResumeFn,
@@ -169,6 +169,7 @@ async fn handle_conn(
     }
 
     let mut subscribed = false;
+    let mut event_rx: Option<broadcast::Receiver<AiEvent>> = None;
     let mut new_requests = broker.subscribe_requests();
     loop {
         let reply: Option<ServerMsg> = tokio::select! {
@@ -181,11 +182,18 @@ async fn handle_conn(
                     continue;
                 }
                 match serde_json::from_str::<ClientMsg>(&line) {
+                    Ok(ClientMsg::Subscribe) => {
+                        subscribed = true;
+                        if event_rx.is_none() {
+                            event_rx = Some(events.subscribe());
+                        }
+                        Some(ServerMsg::Ok)
+                    }
                     Ok(msg) => handle_msg(msg, &broker, &client_stop, &resume, &mut subscribed),
                     Err(e) => Some(ServerMsg::Error { message: format!("bad message: {e}") }),
                 }
             }
-            ev = events.recv(), if subscribed => match ev {
+            ev = recv_event(&mut event_rx), if subscribed => match ev {
                 Ok(event) => Some(ServerMsg::Event { event }),
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::debug!("control client missed {n} events");
@@ -204,6 +212,16 @@ async fn handle_conn(
         {
             break;
         }
+    }
+}
+
+#[cfg(unix)]
+async fn recv_event(
+    rx: &mut Option<broadcast::Receiver<AiEvent>>,
+) -> Result<AiEvent, broadcast::error::RecvError> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 
