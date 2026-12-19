@@ -7,8 +7,8 @@ use anyhow::Result;
 use chrono::Utc;
 
 impl Database {
-    /// Score and sort all non-stale connections without hydrating tags/aliases.
-    /// Callers hydrate tags/aliases only for the subset they actually return.
+    /// Score all non-stale connections without hydrating tags/aliases.
+    /// Callers sort or keep the top-K subset they actually return.
     fn rank_active_connections(
         &self,
         ctx: &RankContext,
@@ -42,7 +42,7 @@ impl Database {
 
         let mut name_buf = String::new();
         let mut host_buf = String::new();
-        let mut predictions: Vec<Prediction> = connections
+        let predictions: Vec<Prediction> = connections
             .into_iter()
             .map(|conn| {
                 // Skip lowercasing name/host when the query is empty (`likelihood`
@@ -74,13 +74,16 @@ impl Database {
             })
             .collect();
 
-        predictions.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.connection.name.cmp(&b.connection.name))
-        });
+        Ok(predictions)
+    }
 
+    fn rank_and_sort_active_connections(
+        &self,
+        ctx: &RankContext,
+        query: Option<&str>,
+    ) -> Result<Vec<Prediction>> {
+        let mut predictions = self.rank_active_connections(ctx, query)?;
+        sort_predictions(&mut predictions);
         Ok(predictions)
     }
 
@@ -93,7 +96,7 @@ impl Database {
         if predictions.is_empty() {
             return Ok(predictions);
         }
-        predictions.truncate(limit);
+        keep_top_predictions(&mut predictions, limit);
 
         let ids: Vec<String> = predictions
             .iter()
@@ -131,7 +134,7 @@ impl Database {
     ) -> Result<(Prediction, usize, usize)> {
         let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
         // Rank all active connections WITHOUT fetching tags/aliases for all N hosts.
-        let mut all = self.rank_active_connections(ctx, trimmed_query)?;
+        let mut all = self.rank_and_sort_active_connections(ctx, trimmed_query)?;
         if let Some(idx) = all.iter().position(|p| p.connection.id == connection.id) {
             let total = all.len();
             let mut pred = all.swap_remove(idx);
@@ -243,4 +246,28 @@ impl Database {
 
         *connections = scored.into_iter().map(|(_, c)| c).collect();
     }
+}
+
+fn prediction_order(a: &Prediction, b: &Prediction) -> std::cmp::Ordering {
+    b.score
+        .partial_cmp(&a.score)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.connection.name.cmp(&b.connection.name))
+}
+
+fn sort_predictions(predictions: &mut [Prediction]) {
+    predictions.sort_by(prediction_order);
+}
+
+/// Keep the `limit` highest-ranked predictions without fully sorting the rest.
+fn keep_top_predictions(predictions: &mut Vec<Prediction>, limit: usize) {
+    if limit == 0 {
+        predictions.clear();
+        return;
+    }
+    if predictions.len() > limit {
+        predictions.select_nth_unstable_by(limit - 1, prediction_order);
+        predictions.truncate(limit);
+    }
+    sort_predictions(predictions);
 }

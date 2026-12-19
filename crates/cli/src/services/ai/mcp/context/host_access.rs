@@ -72,7 +72,7 @@ impl RunContext {
 
     pub async fn visible_hosts(&self) -> Result<Vec<Connection>, ToolError> {
         let all = self.deps.hosts.list().await?;
-        Ok(all.into_iter().filter(|c| self.in_scope(c)).collect())
+        Ok(all.iter().filter(|c| self.in_scope(c)).cloned().collect())
     }
 
     /// Host by name or alias, only when in scope. Unknown and out-of-scope look the same to
@@ -80,8 +80,9 @@ impl RunContext {
     pub async fn resolve_host(&self, name: &str) -> Result<Connection, ToolError> {
         let all = self.deps.hosts.list().await?;
         let found = all
-            .into_iter()
-            .find(|c| c.name == name || c.aliases.iter().any(|a| a == name));
+            .iter()
+            .find(|c| c.name == name || c.aliases.iter().any(|a| a == name))
+            .cloned();
         match found {
             Some(c) if self.in_scope(&c) => Ok(c),
             _ => Err(ToolError::Invalid(format!(

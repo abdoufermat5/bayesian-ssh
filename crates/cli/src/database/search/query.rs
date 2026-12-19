@@ -131,6 +131,24 @@ pub(super) fn tag_contains_lower(tag: &str, query_lower: &str) -> bool {
     }
 }
 
+/// Cheap reject before the full fuzzy matcher: every successful pattern needs
+/// the first query character to appear in the candidate name.
+fn cheap_fuzzy_prefilter(query: &PreparedQuery, name_lower: &str) -> bool {
+    let needle = if query.normalized.is_empty() {
+        query.lower.as_str()
+    } else {
+        query.normalized.as_str()
+    };
+    let Some(first) = needle.chars().next() else {
+        return true;
+    };
+    name_lower.contains(first)
+        || name_lower
+            .chars()
+            .filter(is_not_sep as fn(&char) -> bool)
+            .any(|c| c == first)
+}
+
 /// Borrow `s` directly when already lowercase ASCII, otherwise lowercase into `buf`.
 pub(super) fn as_lowercase<'a>(s: &'a str, buf: &'a mut String) -> &'a str {
     if s.is_ascii() && !s.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -279,7 +297,9 @@ impl Database {
             while let Some(row) = rows.next()? {
                 let name = row.get_ref(1)?.as_str()?;
                 let name_lower = as_lowercase(name, &mut lower_buf);
-                if self.matches_prepared_patterns(&prepared, name_lower) {
+                if cheap_fuzzy_prefilter(&prepared, name_lower)
+                    && self.matches_prepared_patterns(&prepared, name_lower)
+                {
                     matched_ids.push(row.get::<_, String>(0)?);
                     if matched_ids.len() >= limit {
                         break;

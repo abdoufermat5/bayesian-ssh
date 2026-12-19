@@ -188,13 +188,20 @@ impl<'a, T: TeamsTransport + ?Sized, C: VaultCodec + ?Sized> SyncEngine<'a, T, C
     ) -> Result<Vec<EncryptedEntry>> {
         let mut sorted: Vec<&EncryptedEntry> = entries.iter().collect();
         sorted.sort_by_key(|e| e.revision);
+        let ids: Vec<Uuid> = {
+            let mut ids: Vec<Uuid> = entries.iter().map(|e| e.entry_id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+        let stored_by_id = self.store.entries_by_ids(self.team_id, &ids)?;
         let mut held: HashMap<Uuid, u64> = HashMap::new();
         let mut ok = Vec::new();
         for e in sorted {
-            let stored = self.store.entry(self.team_id, e.entry_id)?;
+            let stored = stored_by_id.get(&e.entry_id);
             let have = match held.get(&e.entry_id) {
                 Some(h) => *h,
-                None => stored.as_ref().map_or(0, |s| s.revision),
+                None => stored.map_or(0, |s| s.revision),
             };
             let reason = if !self.codec.knows_author(e.author_device_id) {
                 Some(format!("unknown author device {}", e.author_device_id))
@@ -202,7 +209,7 @@ impl<'a, T: TeamsTransport + ?Sized, C: VaultCodec + ?Sized> SyncEngine<'a, T, C
                 Some(format!("invalid entry signature: {err}"))
             } else if have > 0 && e.revision == have {
                 // Re-delivery of what we hold (e.g. our own accepted push).
-                match &stored {
+                match stored {
                     Some(s) if same_content(s, e) => continue,
                     _ => Some(format!("revision {have} redefined with different content")),
                 }

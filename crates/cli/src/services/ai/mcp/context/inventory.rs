@@ -10,10 +10,14 @@ use async_trait::async_trait;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+/// Shared host snapshot. Cloning is cheap; callers that need owned rows clone
+/// only the connections they keep.
+pub type HostSnapshot = Arc<[Connection]>;
+
 /// Where the inventory comes from (the bssh database). A trait so tests use a fixed list.
 #[async_trait]
 pub trait HostSource: Send + Sync {
-    async fn list(&self) -> Result<Vec<Connection>>;
+    async fn list(&self) -> Result<HostSnapshot>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +52,7 @@ struct CachedDb {
     db: Database,
     file_id: Option<FileIdentity>,
     data_version: i64,
-    snapshot: Vec<Connection>,
+    snapshot: HostSnapshot,
 }
 
 /// The real inventory, keeping one SQLite handle open and reusing a snapshot
@@ -74,7 +78,7 @@ impl DbHosts {
         }
     }
 
-    fn list_sync(&self) -> Result<Vec<Connection>> {
+    fn list_sync(&self) -> Result<HostSnapshot> {
         let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let current_id = file_identity(&self.config.database_path);
         let need_reopen = match guard.as_ref() {
@@ -91,12 +95,12 @@ impl DbHosts {
             #[cfg(test)]
             self.queries
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let snapshot = db.list_connections(None, false)?;
+            let snapshot: HostSnapshot = db.list_connections(None, false)?.into();
             *guard = Some(CachedDb {
                 db,
                 file_id,
                 data_version: ver,
-                snapshot: snapshot.clone(),
+                snapshot: Arc::clone(&snapshot),
             });
             return Ok(snapshot);
         }
@@ -107,16 +111,16 @@ impl DbHosts {
             #[cfg(test)]
             self.queries
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            cached.snapshot = cached.db.list_connections(None, false)?;
+            cached.snapshot = cached.db.list_connections(None, false)?.into();
             cached.data_version = ver;
         }
-        Ok(cached.snapshot.clone())
+        Ok(Arc::clone(&cached.snapshot))
     }
 }
 
 #[async_trait]
 impl HostSource for DbHosts {
-    async fn list(&self) -> Result<Vec<Connection>> {
+    async fn list(&self) -> Result<HostSnapshot> {
         // Plain sync database read (Database is not Sync, so keep the guard out of awaits).
         self.list_sync()
     }
@@ -127,8 +131,8 @@ pub struct StaticHosts(pub Vec<Connection>);
 
 #[async_trait]
 impl HostSource for StaticHosts {
-    async fn list(&self) -> Result<Vec<Connection>> {
-        Ok(self.0.clone())
+    async fn list(&self) -> Result<HostSnapshot> {
+        Ok(self.0.clone().into())
     }
 }
 
@@ -162,6 +166,7 @@ mod tests {
         // Repeated reads reuse both the open DB and cached snapshot.
         let second = hosts.list().await.unwrap();
         assert_eq!(second.len(), 1);
+        assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(hosts.opens.load(Ordering::Relaxed), 1);
         assert_eq!(hosts.queries.load(Ordering::Relaxed), 1);
 
