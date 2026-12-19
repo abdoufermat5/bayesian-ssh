@@ -1,18 +1,17 @@
 use super::hub::{
     AiHub, MAX_CLOSED_RUNS, MAX_GRANT_MINUTES, MAX_PENDING_HANDOFFS, RunHello, build_grant,
 };
-use super::sink::{HubSink, handoff_notification_body, notification_body};
+use super::sink::{handoff_notification_body, notification_body};
 use super::socket::Discovery;
-use super::types::{AiPolicyDto, HandoffRequest, RunSummary, StoredEvent};
+use super::types::{AiPolicyDto, HandoffRequest};
 use bayesian_ssh::services::ai::ipc::IPC_VERSION;
 use bayesian_ssh::services::ai::ipc::ServerMsg;
 use bayesian_ssh::services::ai::types::{
-    AiEvent, ApprovalOutcome, ApprovalRequest, ApprovalSubject, Decision, RiskTag, ToolName,
+    AiEvent, ApprovalOutcome, ApprovalSubject, Decision, RiskTag, ToolName,
 };
-use bayesian_ssh::services::ai::types::{Analysis, ToolCall};
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -20,87 +19,9 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 
-#[derive(Default)]
-struct Recorder {
-    runs: Mutex<Vec<Vec<RunSummary>>>,
-    events: Mutex<Vec<(String, u64)>>,
-    requests: Mutex<Vec<String>>,
-    handoffs: Mutex<Vec<HandoffRequest>>,
-    handoff_snapshots: Mutex<Vec<Vec<HandoffRequest>>>,
-    errors: Mutex<Vec<String>>,
-    notified: AtomicUsize,
-}
-
-impl HubSink for Recorder {
-    fn runs_changed(&self, runs: &[RunSummary]) {
-        self.runs.lock().unwrap().push(runs.to_vec());
-    }
-    fn event(&self, run_id: &str, event: &StoredEvent) {
-        self.events.lock().unwrap().push((run_id.into(), event.seq));
-    }
-    fn request(&self, _run_id: &str, _client: &str, request: &ApprovalRequest) {
-        self.notified.fetch_add(1, Ordering::SeqCst);
-        self.requests
-            .lock()
-            .unwrap()
-            .push(request.request_id.clone());
-    }
-    fn handoff(&self, handoff: &HandoffRequest) {
-        self.handoffs.lock().unwrap().push(handoff.clone());
-    }
-    fn handoffs_changed(&self, handoffs: &[HandoffRequest]) {
-        self.handoff_snapshots
-            .lock()
-            .unwrap()
-            .push(handoffs.to_vec());
-    }
-    fn error(&self, _run_id: &str, message: &str) {
-        self.errors.lock().unwrap().push(message.into());
-    }
-}
-
-fn call(tool: ToolName, host: Option<&str>, command: Option<&str>) -> ToolCall {
-    ToolCall {
-        run_id: "run-1".into(),
-        call_id: "call-1".into(),
-        tool,
-        host: host.map(Into::into),
-        command: command.map(Into::into),
-        path: None,
-        args: serde_json::Value::Null,
-    }
-}
-
-fn analysis(tags: &[RiskTag], unknown: Option<&str>) -> Analysis {
-    Analysis {
-        commands: Vec::new(),
-        tags: tags.iter().copied().collect::<BTreeSet<_>>(),
-        unknown_reason: unknown.map(Into::into),
-    }
-}
-
-fn request(id: &str, subject: ApprovalSubject) -> ApprovalRequest {
-    ApprovalRequest {
-        request_id: id.into(),
-        run_id: "run-1".into(),
-        client: "Claude Code 2.0".into(),
-        tier: bayesian_ssh::services::ai::types::Tier::OutOfBand,
-        subject,
-        created_at: "2026-10-24T10:00:00Z".into(),
-        expires_at: "2026-10-24T10:05:00Z".into(),
-        reason: String::new(),
-    }
-}
-
-fn call_request(id: &str, tool: ToolName, host: &str, tags: &[RiskTag]) -> ApprovalRequest {
-    request(
-        id,
-        ApprovalSubject::Call {
-            call: call(tool, Some(host), Some("systemctl reload nginx")),
-            analysis: Some(analysis(tags, None)),
-        },
-    )
-}
+#[path = "test_support.rs"]
+mod support;
+use support::{Recorder, analysis, call, call_request, request};
 
 // -- grants
 
@@ -615,6 +536,37 @@ fn result_and_change_events_do_not_rebroadcast_run_summaries() {
 }
 
 #[test]
+fn detach_keeps_pending_until_the_run_socket_is_gone() {
+    let hub = AiHub::new(Arc::new(Recorder::default()));
+    let (tx, _rx) = unbounded_channel();
+    let conn = hub.attach(
+        RunHello {
+            run_id: "run-1".into(),
+            client: "c".into(),
+            policy: "default".into(),
+            started_at: "2026-10-24T10:00:00Z".into(),
+        },
+        tx,
+    );
+    hub.on_message(
+        "run-1",
+        ServerMsg::NewRequest {
+            request: call_request("req-1", ToolName::Service, "web-2", &[]),
+        },
+    );
+    assert_eq!(hub.list_runs()[0].pending.len(), 1);
+    hub.detach("run-1", conn);
+    assert!(!hub.list_runs()[0].connected);
+    assert_eq!(
+        hub.list_runs()[0].pending.len(),
+        1,
+        "brief detach must keep pending so reconnect can restore it"
+    );
+    hub.forget_absent(&HashSet::new());
+    assert!(hub.list_runs()[0].pending.is_empty());
+}
+
+#[test]
 fn older_connection_closing_does_not_detach_the_newer_one() {
     let hub = AiHub::new(Arc::new(Recorder::default()));
     let hello = || RunHello {
@@ -731,9 +683,11 @@ fn handoffs_auto_clear_when_run_ends_or_disconnects() {
     assert_eq!(after_end.len(), 1);
     assert_eq!(after_end[0].run_id, "run-2");
 
-    // Detaching run-2 clears its remaining handoffs.
+    // Brief detach keeps handoffs so a reconnect can still show them.
     hub.detach("run-1", conn1);
     hub.detach("run-2", conn2);
+    assert_eq!(hub.list_handoffs().len(), 1);
+    hub.forget_absent(&HashSet::new());
     assert!(hub.list_handoffs().is_empty());
 }
 

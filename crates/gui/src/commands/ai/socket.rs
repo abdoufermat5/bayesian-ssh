@@ -19,8 +19,8 @@ use uuid::Uuid;
 
 /// How the desktop introduces itself in `ClientMsg::Hello`.
 const CLIENT_NAME: &str = "bssh-desktop";
-/// How often `<ai_dir>/runs` is listed.
-const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+/// Fallback poll when directory notifications are unavailable.
+const SCAN_INTERVAL: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum size of a single JSONL IPC line accepted from a run socket (1 MiB).
 const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
@@ -39,47 +39,88 @@ pub struct Discovery {
 }
 
 impl Discovery {
+    /// Drop every session. Used when the active environment changes.
+    pub fn reset(&mut self) {
+        for (_, slot) in self.slots.drain() {
+            if let Slot::Live(handle) = slot {
+                handle.abort();
+            }
+        }
+    }
+
     /// One pass over `<ai_dir>/runs`: connects to sockets without a session.
     pub async fn scan(&mut self, hub: &Arc<AiHub>, runs_dir: &Path) {
         let dir = runs_dir.to_path_buf();
-        let found: Vec<(PathBuf, Option<SystemTime>)> = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
-            let my_uid = current_euid();
-            // Verify runs_dir itself is a real directory owned by us with no group/world write.
-            let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
-                return out;
-            };
-            if !dir_meta.file_type().is_dir() || !owned_by_and_private(&dir_meta, my_uid, true) {
-                return out;
-            }
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().is_some_and(|e| e == "sock") {
-                        use std::os::unix::fs::FileTypeExt;
-                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                            continue;
-                        };
-                        if !meta.file_type().is_socket()
-                            || !owned_by_and_private(&meta, my_uid, false)
-                        {
-                            continue;
+        let listed: Option<Vec<(PathBuf, Option<SystemTime>)>> =
+            tokio::task::spawn_blocking(move || {
+                let mut out = Vec::new();
+                let my_uid = current_euid();
+                // Verify runs_dir itself is a real directory owned by us with no group/world write.
+                let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+                    return None;
+                };
+                if !dir_meta.file_type().is_dir() || !owned_by_and_private(&dir_meta, my_uid, true)
+                {
+                    return None;
+                }
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().is_some_and(|e| e == "sock") {
+                            use std::os::unix::fs::FileTypeExt;
+                            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                                continue;
+                            };
+                            if !meta.file_type().is_socket()
+                                || !owned_by_and_private(&meta, my_uid, false)
+                            {
+                                continue;
+                            }
+                            let seen = meta.modified().ok();
+                            out.push((path, seen));
                         }
-                        let seen = meta.modified().ok();
-                        out.push((path, seen));
                     }
                 }
-            }
-            out
-        })
-        .await
-        .unwrap_or_default();
+                Some(out)
+            })
+            .await
+            .ok()
+            .flatten();
+        let Some(found) = listed else {
+            self.slots.retain(|path, slot| {
+                if path.parent() == Some(runs_dir) {
+                    return true;
+                }
+                if let Slot::Live(handle) = slot {
+                    handle.abort();
+                }
+                false
+            });
+            return;
+        };
 
         let found_set: HashSet<PathBuf> = found.iter().map(|(p, _)| p.clone()).collect();
-        self.slots.retain(|path, slot| match slot {
-            Slot::Live(handle) => !handle.is_finished() || found_set.contains(path),
-            Slot::Dead(_) => found_set.contains(path),
+        self.slots.retain(|path, slot| {
+            let under_active = path.parent() == Some(runs_dir);
+            if !under_active {
+                if let Slot::Live(handle) = slot {
+                    handle.abort();
+                }
+                return false;
+            }
+            match slot {
+                Slot::Live(handle) => !handle.is_finished() || found_set.contains(path),
+                Slot::Dead(_) => found_set.contains(path),
+            }
         });
+        let live_ids: HashSet<String> = found
+            .iter()
+            .filter_map(|(path, _)| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .collect();
         for (path, seen_mtime) in found {
             match self.slots.get(&path) {
                 Some(Slot::Live(handle)) if !handle.is_finished() => continue,
@@ -107,6 +148,8 @@ impl Discovery {
                 }
             }
         }
+
+        hub.forget_absent(&live_ids);
     }
 }
 
@@ -360,13 +403,92 @@ impl RunsDirResolver {
 }
 
 /// Lists the runs directory forever, connecting to new sockets.
+///
+/// Gateway / `bssh ai serve` runs appear here only when they already bind a
+/// local `<ai_dir>/runs/<run_id>.sock`. Approvals for gateway agents stay on
+/// `bssh teams agent pending`; this loop does not invent a relay protocol.
 pub async fn discovery_loop(hub: Arc<AiHub>) {
     let mut resolver = RunsDirResolver::default();
     let mut discovery = Discovery::default();
+    let mut last_dir: Option<PathBuf> = None;
     loop {
         if let Some(dir) = resolver.resolve().await {
+            if last_dir.as_ref() != Some(&dir) {
+                discovery.reset();
+                hub.clear_runs();
+                last_dir = Some(dir.clone());
+            }
             discovery.scan(&hub, &dir).await;
+            wait_for_runs_activity(&dir).await;
+        } else {
+            tokio::time::sleep(SCAN_INTERVAL).await;
         }
-        tokio::time::sleep(SCAN_INTERVAL).await;
+    }
+}
+
+/// Wake as soon as a socket appears or disappears, otherwise poll quickly.
+async fn wait_for_runs_activity(dir: &Path) {
+    #[cfg(target_os = "linux")]
+    if wait_inotify(dir, SCAN_INTERVAL).await {
+        return;
+    }
+    tokio::time::sleep(SCAN_INTERVAL).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_inotify(dir: &Path, timeout: Duration) -> bool {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
+
+    let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: inotify_init1 has no preconditions; the fd is owned immediately.
+    let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if raw < 0 {
+        return false;
+    }
+    // SAFETY: `raw` is a valid fd returned by `inotify_init1` above and is not used again.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mask = libc::IN_CREATE
+        | libc::IN_DELETE
+        | libc::IN_MOVED_TO
+        | libc::IN_MOVED_FROM
+        | libc::IN_ATTRIB
+        | libc::IN_CLOSE_WRITE;
+    // SAFETY: `c_path` is a valid NUL-terminated path for this call.
+    let wd = unsafe { libc::inotify_add_watch(owned.as_raw_fd(), c_path.as_ptr(), mask) };
+    if wd < 0 {
+        return false;
+    }
+    // SAFETY: `owned` is a live inotify fd that stays open for the lifetime of `async_fd`.
+    let Ok(async_fd) = (unsafe { AsyncFd::register_with_interest(owned, Interest::READABLE) })
+    else {
+        return false;
+    };
+    let ready = tokio::time::timeout(timeout, async_fd.readable()).await;
+    match ready {
+        Ok(Ok(mut guard)) => {
+            let mut buf = [0u8; 1024];
+            loop {
+                // SAFETY: reading the inotify fd into a local buffer is the documented API.
+                let n = unsafe {
+                    libc::read(
+                        async_fd.get_ref().as_raw_fd(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+            }
+            guard.clear_ready();
+            true
+        }
+        _ => true,
     }
 }

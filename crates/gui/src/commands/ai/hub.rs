@@ -5,10 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bayesian_ssh::services::ai::ipc::{ClientMsg, ServerMsg};
 use bayesian_ssh::services::ai::types::{
-    AiEvent, ApprovalOutcome, ApprovalRequest, ApprovalSubject, Decision, Grant, RiskTag, ToolName,
+    AiEvent, ApprovalOutcome, ApprovalRequest, Decision, Grant,
 };
 use tokio::sync::mpsc::UnboundedSender;
-use uuid::Uuid;
 
 use super::sink::HubSink;
 use super::types::{HandoffRequest, RunSummary, StoredEvent};
@@ -147,6 +146,52 @@ impl AiHub {
         summaries(&self.lock())
     }
 
+    /// Drop runs that are no longer present under the active environment's
+    /// runs directory. Pending approvals stay while the socket still exists.
+    pub(super) fn forget_absent(&self, live_ids: &HashSet<String>) {
+        self.apply(|st, fx| {
+            let gone: Vec<String> = st
+                .runs
+                .iter()
+                .filter(|(id, run)| !live_ids.contains(*id) && run.conn.is_none())
+                .map(|(id, _)| id.clone())
+                .collect();
+            if gone.is_empty() {
+                return;
+            }
+            for id in &gone {
+                if let Some(run) = st.runs.get_mut(id) {
+                    if !run.pending.is_empty() {
+                        run.pending.clear();
+                        fx.changed = true;
+                    }
+                    if run.ended.is_none() {
+                        run.ended = Some("run socket gone".into());
+                        fx.changed = true;
+                    }
+                }
+            }
+            let before = st.handoffs.len();
+            st.handoffs.retain(|h| live_ids.contains(&h.run_id));
+            if st.handoffs.len() != before {
+                fx.handoffs_changed = true;
+            }
+        });
+    }
+
+    /// Environment switch: drop every run that belonged to the previous profile.
+    pub(super) fn clear_runs(&self) {
+        self.apply(|st, fx| {
+            if st.runs.is_empty() && st.handoffs.is_empty() {
+                return;
+            }
+            st.runs.clear();
+            st.handoffs.clear();
+            fx.changed = true;
+            fx.handoffs_changed = true;
+        });
+    }
+
     pub fn list_handoffs(&self) -> Vec<HandoffRequest> {
         self.lock().handoffs.iter().cloned().collect()
     }
@@ -236,23 +281,15 @@ impl AiHub {
         self.apply(|st, fx| {
             st.tick += 1;
             let tick = st.tick;
-            let mut detached = false;
             if let Some(run) = st.runs.get_mut(run_id)
                 && run.conn.as_ref().is_some_and(|c| c.id == conn_id)
             {
                 run.conn = None;
-                // Nobody can answer these any more.
-                run.pending.clear();
+                // Keep pending across a brief socket drop so reconnect + ListPending
+                // can restore the same requests. `forget_absent` clears them when
+                // the run socket is gone.
                 run.touched = tick;
                 fx.changed = true;
-                detached = true;
-            }
-            if detached {
-                let before = st.handoffs.len();
-                st.handoffs.retain(|h| h.run_id != run_id);
-                if st.handoffs.len() != before {
-                    fx.handoffs_changed = true;
-                }
             }
         });
     }
@@ -521,53 +558,8 @@ fn local_user() -> String {
         .unwrap_or_else(|| "desktop-user".to_string())
 }
 
-/// "Approve and allow for N minutes": a grant for this run, this tool and this
-/// host only. Refused where a repeat prompt is the point: destructive,
-/// privileged, exfiltrating or unanalysed commands, plans and access requests.
-pub(super) fn build_grant(
-    run_id: &str,
-    request: &ApprovalRequest,
-    minutes: u32,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<Grant, CommandError> {
-    let ApprovalSubject::Call { call, analysis } = &request.subject else {
-        return Err("A grant covers a single call, not a plan or an access request.".into());
-    };
-    let host = call
-        .host
-        .as_deref()
-        .filter(|h| !h.is_empty() && !h.contains(['*', '?', '[', ']']))
-        .ok_or("A grant needs one named host.")?;
-    let blocked = |tag: &RiskTag| {
-        matches!(
-            tag,
-            RiskTag::Destructive | RiskTag::Privilege | RiskTag::ExfilRisk | RiskTag::Unknown
-        )
-    };
-    if matches!(call.tool, ToolName::Run | ToolName::RunMany) && analysis.is_none() {
-        return Err("This command was not analysed, so it can't be granted.".into());
-    }
-    if analysis
-        .as_ref()
-        .is_some_and(|a| a.unknown_reason.is_some() || a.tags.iter().any(blocked))
-    {
-        return Err("Destructive, privileged or unclear commands can't be granted.".into());
-    }
-    let minutes = minutes.min(MAX_GRANT_MINUTES);
-    let target = if call.tool == ToolName::EditFile {
-        call.path.clone()
-    } else {
-        None
-    };
-    Ok(Grant {
-        grant_id: Uuid::new_v4().to_string(),
-        run_id: Some(run_id.to_string()),
-        tool: call.tool,
-        hosts: host.to_string(),
-        target,
-        expires_at: (now + chrono::Duration::minutes(i64::from(minutes))).to_rfc3339(),
-    })
-}
+mod grant;
+pub(super) use grant::build_grant;
 
 pub(super) struct RunHello {
     pub(super) run_id: String,
