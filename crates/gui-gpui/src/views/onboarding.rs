@@ -390,15 +390,7 @@ fn render_step_workspace(
                 .cursor_pointer()
                 .hover(move |s| if active { s } else { s.bg(hover_wash) })
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    if let Err(err) = this.core.switch_workspace(&name) {
-                        this.push_toast_with_level(
-                            ToastLevel::Error,
-                            format!("Workspace switch failed: {err}"),
-                        );
-                    } else {
-                        this.onboarding_workspace_field.value = name.clone();
-                        this.onboarding_workspace_field.cursor = name.len();
-                    }
+                    this.execute_workspace_switch(&name, false);
                     cx.notify();
                 }))
                 .child(status_dot(

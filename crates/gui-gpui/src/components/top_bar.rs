@@ -178,8 +178,12 @@ pub fn render_top_bar(
         for (idx, session) in sessions.iter().take(MAX_VISIBLE_SESSION_TABS).enumerate() {
             let sid = session.id;
             let is_detached = ws.is_session_detached(sid);
+            let is_foreign = session.workspace != ws.core.active_workspace;
+            let foreign_env = is_foreign.then(|| session.workspace.clone());
             let is_active = active_session_id == Some(sid);
-            let dot_color = if is_detached {
+            let dot_color = if is_foreign {
+                tokens.ai_amber
+            } else if is_detached {
                 tokens.accent_steel
             } else if is_active {
                 tokens.status_ok
@@ -258,6 +262,23 @@ pub fn render_top_bar(
                     )
                     .when(is_detached, |el| {
                         el.child(icon("external-link", 10.5, tokens.accent_steel))
+                    })
+                    .when_some(foreign_env, |el, env_name| {
+                        el.child(
+                            div()
+                                .px(px(4.5))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(tokens.tint(tokens.ai_amber, 0.16))
+                                .border_1()
+                                .border_color(tokens.tint(tokens.ai_amber, 0.36))
+                                .font_family(FONT_MONO)
+                                .text_size(px(8.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.ai_amber)
+                                .flex_shrink_0()
+                                .child(env_name),
+                        )
                     })
                     .child(
                         div()

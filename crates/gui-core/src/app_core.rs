@@ -100,6 +100,47 @@ pub struct WorkspaceSummary {
     pub is_active: bool,
 }
 
+/// Captures in-flight operations that could be affected when switching workspaces.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceSwitchImpact {
+    pub active_broadcast: bool,
+    pub active_pair_ops: bool,
+    pub pending_ai_proposals: usize,
+    pub active_remote_sessions: usize,
+    pub active_tunnels: usize,
+}
+
+impl WorkspaceSwitchImpact {
+    /// Returns `true` when switching should pause for explicit user confirmation.
+    pub fn requires_confirmation(&self) -> bool {
+        self.active_broadcast || self.active_pair_ops || self.pending_ai_proposals > 0
+    }
+
+    /// Human-readable bullet lines explaining what switching will disarm or clear.
+    pub fn summary_reasons(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.active_broadcast {
+            out.push("Multi-pane Broadcast will stop and re-lock prod targets".to_string());
+        }
+        if self.active_pair_ops {
+            out.push("Pair Ops co-pilot write input will be revoked".to_string());
+        }
+        if self.pending_ai_proposals > 0 {
+            out.push(format!(
+                "{} pending AI Jail proposal(s) from this workspace will be cleared",
+                self.pending_ai_proposals
+            ));
+        }
+        if self.active_remote_sessions > 0 {
+            out.push(format!(
+                "{} live SSH session(s) stay open in background, tagged with their origin workspace",
+                self.active_remote_sessions
+            ));
+        }
+        out
+    }
+}
+
 pub struct AppCore {
     pub bus: EventBus,
     pub theme: ThemeId,
@@ -162,12 +203,9 @@ impl AppCore {
 
     /// Scans `~/.config/bayesian-ssh/environments/` and refreshes workspace metadata and host counts.
     pub fn refresh_workspaces(&mut self) {
-        let active = AppConfig::active_env();
-        self.active_workspace = active.clone();
-
         let mut names: HashSet<String> = HashSet::new();
         names.insert("default".to_string());
-        names.insert(active.clone());
+        names.insert(self.active_workspace.clone());
 
         if let Some(envs_dir) = environments_root_dir()
             && let Ok(entries) = std::fs::read_dir(&envs_dir)
@@ -208,19 +246,34 @@ impl AppCore {
             .collect();
     }
 
-    /// Switches the active workspace environment and reloads its isolated SQLite database.
+    /// Inspects live operations before a workspace switch so the UI can warn when appropriate.
+    pub fn inspect_workspace_switch_impact(&self) -> WorkspaceSwitchImpact {
+        let active_remote_sessions = self
+            .sessions
+            .list_sessions()
+            .into_iter()
+            .filter(|s| s.workspace == self.active_workspace && !s.host_uri.starts_with("local://"))
+            .count();
+        WorkspaceSwitchImpact {
+            active_broadcast: self.broadcast_active,
+            active_pair_ops: self.pair_ops.state().active,
+            pending_ai_proposals: self
+                .ai_proposals
+                .iter()
+                .filter(|p| p.approved.is_none())
+                .count(),
+            active_remote_sessions,
+            active_tunnels: self.tunnels.iter().filter(|t| t.active).count(),
+        }
+    }
+
+    /// Switches the active workspace environment and safely disarms transient cross-env state.
     pub fn switch_workspace(&mut self, name: &str) -> Result<()> {
         let trimmed = name.trim();
         AppConfig::validate_env_name(trimmed)?;
         AppConfig::set_active_env(trimmed)?;
         let _ = AppConfig::load(Some(trimmed.to_string()))?;
-        self.active_workspace = trimmed.to_string();
-        self.reload_from_db();
-        self.refresh_workspaces();
-        self.bus.emit(CoreEvent::Toast {
-            level: ToastLevel::Success,
-            message: format!("Switched workspace: {trimmed}"),
-        });
+        self.finalize_workspace_transition(trimmed, false);
         Ok(())
     }
 
@@ -230,14 +283,66 @@ impl AppCore {
         AppConfig::validate_env_name(trimmed)?;
         let _ = AppConfig::load(Some(trimmed.to_string()))?;
         AppConfig::set_active_env(trimmed)?;
-        self.active_workspace = trimmed.to_string();
+        self.finalize_workspace_transition(trimmed, true);
+        Ok(())
+    }
+
+    /// Disarms cross-workspace hazards (broadcast, prod unlock, pair-ops write, AI proposals)
+    /// without mutating disk config, returning `(prev_workspace, disarmed_broadcast)`.
+    fn disarm_transient_state_for_switch(&mut self, next_workspace: &str) -> (String, bool) {
+        let prev_workspace = self.active_workspace.clone();
+        let disarmed_broadcast = self.broadcast_active;
+        self.broadcast_active = false;
+        self.broadcast.lock_prod();
+        if self.pair_ops.state().active {
+            self.pair_ops.revoke_all_input();
+        }
+        self.ai_proposals.clear();
+        for t in &mut self.tunnels {
+            t.active = false;
+        }
+        self.active_workspace = next_workspace.to_string();
+        (prev_workspace, disarmed_broadcast)
+    }
+
+    /// Disarms cross-workspace hazards and reloads the isolated database while keeping running
+    /// PTY sessions alive and tagged with their origin workspace.
+    fn finalize_workspace_transition(&mut self, next_workspace: &str, created: bool) {
+        let (prev_workspace, disarmed_broadcast) =
+            self.disarm_transient_state_for_switch(next_workspace);
         self.reload_from_db();
         self.refresh_workspaces();
+
+        let carried_sessions = self
+            .sessions
+            .list_sessions()
+            .into_iter()
+            .filter(|s| s.workspace != next_workspace)
+            .count();
+
+        let verb = if created { "Created" } else { "Switched" };
+        let detail = if disarmed_broadcast && carried_sessions > 0 {
+            format!(
+                "{next_workspace} (Broadcast stopped · {carried_sessions} session(s) from {prev_workspace} still open)"
+            )
+        } else if disarmed_broadcast {
+            format!("{next_workspace} (Broadcast stopped & prod re-locked)")
+        } else if carried_sessions > 0 {
+            format!(
+                "{next_workspace} ({carried_sessions} session(s) from {prev_workspace} kept alive)"
+            )
+        } else {
+            next_workspace.to_string()
+        };
+
         self.bus.emit(CoreEvent::Toast {
-            level: ToastLevel::Success,
-            message: format!("Created workspace: {trimmed}"),
+            level: if disarmed_broadcast {
+                ToastLevel::Warning
+            } else {
+                ToastLevel::Success
+            },
+            message: format!("{verb} workspace: {detail}"),
         });
-        Ok(())
     }
 
     /// Probes `~/.ssh/config` and returns `(path, discoverable_host_count)` without modifying storage.
@@ -276,7 +381,7 @@ impl AppCore {
             serde_json::json!({ "path": path.to_string_lossy() }),
         );
         let discovered = SshConfigProvider.fetch(&source)?;
-        let db = open_db()?;
+        let db = self.open_active_db()?;
         let existing_names: HashSet<String> = db
             .list_connections(None, false)
             .unwrap_or_default()
@@ -344,8 +449,14 @@ impl AppCore {
         }
     }
 
+    fn open_active_db(&self) -> Result<Database> {
+        let config = AppConfig::load(Some(self.active_workspace.clone()))
+            .context("failed to load bssh config")?;
+        Database::new(&config).context("failed to open bssh SQLite database")
+    }
+
     pub fn reload_from_db(&mut self) {
-        let Ok(config) = AppConfig::load(None) else {
+        let Ok(config) = AppConfig::load(Some(self.active_workspace.clone())) else {
             self.fleet.clear();
             self.tunnels.clear();
             self.snippets.clear();
@@ -496,7 +607,7 @@ impl AppCore {
             .filter_map(|t| Connection::normalize_tag(&t))
             .collect();
 
-        let db = open_db()?;
+        let db = self.open_active_db()?;
         db.add_connection(&conn)?;
         self.reload_from_db();
         self.refresh_workspaces();
@@ -510,7 +621,7 @@ impl AppCore {
     }
 
     pub fn delete_connection(&mut self, id: Uuid) -> Result<bool> {
-        let db = open_db()?;
+        let db = self.open_active_db()?;
         let removed = db.remove_connection(&id.to_string())?;
         self.reload_from_db();
         self.refresh_workspaces();
@@ -545,14 +656,14 @@ impl AppCore {
             cleaned_tags,
             SnippetRisk::Readonly,
         );
-        let db = open_db()?;
+        let db = self.open_active_db()?;
         db.add_snippet(&snippet)?;
         self.reload_from_db();
         Ok(())
     }
 
     pub fn delete_snippet(&mut self, id: Uuid) -> Result<()> {
-        let db = open_db()?;
+        let db = self.open_active_db()?;
         let _ = db.remove_snippet(&id.to_string())?;
         self.reload_from_db();
         Ok(())
@@ -605,11 +716,23 @@ impl AppCore {
         self.broadcast_active = active;
     }
 
-    /// Spawns a real interactive local PTY shell, focuses it, and switches to Terminal mode.
+    /// Spawns a real interactive local PTY shell, tags it with the active workspace,
+    /// focuses it, and switches to Terminal mode.
     pub fn spawn_local_shell(&mut self, title: impl Into<String>) -> Result<Uuid> {
         let id = self.sessions.open_local_shell(title.into(), 120, 34)?;
+        self.sessions
+            .set_session_workspace(id, self.active_workspace.clone());
         self.active_session = Some(id);
         self.set_mode(WorkspaceMode::Focus);
+        Ok(id)
+    }
+
+    /// Spawns a local PTY shell tagged with the active workspace without changing `self.mode`.
+    pub fn spawn_local_shell_in_place(&mut self, title: impl Into<String>) -> Result<Uuid> {
+        let id = self.sessions.open_local_shell(title.into(), 120, 34)?;
+        self.sessions
+            .set_session_workspace(id, self.active_workspace.clone());
+        self.active_session = Some(id);
         Ok(id)
     }
 
@@ -657,6 +780,8 @@ impl AppCore {
                 120,
                 34,
             )?;
+            self.sessions
+                .set_session_workspace(id, self.active_workspace.clone());
             self.active_session = Some(id);
             self.set_mode(WorkspaceMode::Focus);
             return Ok(id);
@@ -675,6 +800,8 @@ impl AppCore {
             34,
             &banner,
         );
+        self.sessions
+            .set_session_workspace(id, self.active_workspace.clone());
         self.active_session = Some(id);
         self.set_mode(WorkspaceMode::Focus);
         Ok(id)
@@ -842,11 +969,6 @@ impl AppCore {
             });
         }
     }
-}
-
-fn open_db() -> Result<Database> {
-    let config = AppConfig::load(None).context("failed to load bssh config")?;
-    Database::new(&config).context("failed to open bssh SQLite database")
 }
 
 fn environments_root_dir() -> Option<PathBuf> {
@@ -1779,5 +1901,50 @@ mod tests {
                 worker.id.to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn workspace_switch_impact_and_safe_teardown_isolate_active_operations() {
+        let mut core = AppCore::with_test_fixtures();
+        core.active_workspace = "prod-eu".to_string();
+
+        // Tag existing fixture sessions with origin workspace `prod-eu`.
+        for s in core.sessions.list_sessions() {
+            core.sessions.set_session_workspace(s.id, "prod-eu");
+        }
+
+        // Arm Broadcast (with prod unlocked) and verify pending AI proposal is detected.
+        core.set_broadcast_active(true);
+        core.broadcast.unlock_prod("UNLOCK PROD");
+        assert!(core.broadcast.is_prod_unlocked());
+
+        let impact = core.inspect_workspace_switch_impact();
+        assert!(impact.requires_confirmation());
+        assert!(impact.active_broadcast);
+        assert!(impact.pending_ai_proposals >= 1);
+        assert!(impact.active_remote_sessions >= 1);
+        assert!(!impact.summary_reasons().is_empty());
+
+        // Perform transition to `staging` (in-memory teardown, no disk side-effects)
+        // and verify hazards are disarmed while sessions stay tagged.
+        let (prev, disarmed) = core.disarm_transient_state_for_switch("staging");
+        assert_eq!(prev, "prod-eu");
+        assert!(disarmed);
+        assert_eq!(core.active_workspace, "staging");
+        assert!(!core.is_broadcast_active());
+        assert!(!core.broadcast.is_prod_unlocked());
+        assert!(core.ai_proposals.is_empty());
+
+        let sessions = core.sessions.list_sessions();
+        assert!(
+            !sessions.is_empty(),
+            "live sessions must not be force-killed"
+        );
+        assert!(sessions.iter().all(|s| s.workspace == "prod-eu"));
+
+        // Optional 1-click foreign session cleanup removes only sessions outside `staging`.
+        let closed = core.sessions.close_sessions_outside_workspace("staging");
+        assert_eq!(closed.len(), sessions.len());
+        assert!(core.sessions.list_sessions().is_empty());
     }
 }

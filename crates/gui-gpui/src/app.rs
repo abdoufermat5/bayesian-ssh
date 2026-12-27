@@ -103,6 +103,7 @@ pub struct BsshWorkspace {
     pub dock_hovered: bool,
     pub motion: MotionState,
     pub workspace_switcher_open: bool,
+    pub pending_workspace_switch: Option<(String, bool)>,
     pub new_workspace_field: TextFieldState,
     pub new_workspace_focused: bool,
     pub onboarding_open: bool,
@@ -249,6 +250,7 @@ impl BsshWorkspace {
             dock_hovered: false,
             motion: MotionState::new(),
             workspace_switcher_open: false,
+            pending_workspace_switch: None,
             new_workspace_field: TextFieldState::new("New workspace (e.g. prod-eu)..."),
             new_workspace_focused: false,
             onboarding_open,
@@ -421,34 +423,118 @@ impl BsshWorkspace {
     /// Smoothly closes the Workspace Switcher popover.
     pub fn close_workspace_switcher(&mut self) {
         self.workspace_switcher_open = false;
+        self.pending_workspace_switch = None;
         self.new_workspace_focused = false;
         self.motion.switcher_open.set_target(0.0);
         self.wake_animations();
     }
 
-    /// Validates and creates a new isolated workspace from `new_workspace_field`.
-    pub fn submit_create_workspace(&mut self) {
-        let name = self.new_workspace_field.value.trim().to_string();
-        if name.is_empty() {
+    /// Requests a workspace switch or creation, pausing for inline confirmation if dangerous
+    /// cross-workspace operations (Broadcast, Pair Ops, pending AI proposals) are active.
+    pub fn request_workspace_switch(&mut self, name: String, create_new: bool) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
             self.new_workspace_focused = true;
             self.push_toast_with_level(ToastLevel::Warning, "Workspace name is required");
             return;
         }
-        match self.core.create_workspace(&name) {
+        if !create_new && trimmed == self.core.active_workspace {
+            self.close_workspace_switcher();
+            return;
+        }
+        if self
+            .core
+            .inspect_workspace_switch_impact()
+            .requires_confirmation()
+        {
+            self.pending_workspace_switch = Some((trimmed, create_new));
+            self.new_workspace_focused = false;
+            return;
+        }
+        self.execute_workspace_switch(&trimmed, create_new);
+    }
+
+    /// Executes a workspace switch/create and cleanly resets all workspace-scoped UI state.
+    pub fn execute_workspace_switch(&mut self, name: &str, create_new: bool) {
+        let res = if create_new {
+            self.core.create_workspace(name)
+        } else {
+            self.core.switch_workspace(name)
+        };
+        match res {
             Ok(()) => {
-                self.new_workspace_field.clear();
+                self.broadcast_prod_locked = true;
                 self.batch_selected_hosts.clear();
                 self.selected_topology_node = None;
                 self.hovered_topology_node = None;
+                self.selected_ai_index = 0;
+                self.selected_replay_index = 0;
+                self.replay_playing = false;
+                self.last_diagnosis = None;
+                self.new_workspace_field.clear();
+                self.pending_workspace_switch = None;
+                self.onboarding_workspace_field.value = self.core.active_workspace.clone();
+                self.onboarding_workspace_field.cursor =
+                    self.onboarding_workspace_field.value.len();
                 self.close_workspace_switcher();
+                self.wake_animations();
             }
             Err(err) => {
+                self.pending_workspace_switch = None;
                 self.push_toast_with_level(
                     ToastLevel::Error,
-                    format!("Invalid workspace name: {err}"),
+                    format!("Workspace switch failed: {err}"),
                 );
             }
         }
+    }
+
+    /// Closes all live sessions (and any detached popout windows) originating from other workspaces.
+    pub fn close_foreign_workspace_sessions(&mut self, cx: &mut Context<Self>) {
+        let active_ws = self.core.active_workspace.clone();
+        let closed_ids = self
+            .core
+            .sessions
+            .close_sessions_outside_workspace(&active_ws);
+        for sid in &closed_ids {
+            if let Some(handle) = self.detached_windows.remove(sid) {
+                let _ = handle.update(cx, |_det, popout_window, _cx| {
+                    popout_window.remove_window();
+                });
+            }
+            if self
+                .term_selection
+                .is_some_and(|(sel_sid, _, _)| sel_sid == *sid)
+            {
+                self.term_selection = None;
+            }
+            if self
+                .selecting_terminal
+                .is_some_and(|(sel_sid, _)| sel_sid == *sid)
+            {
+                self.selecting_terminal = None;
+            }
+        }
+        if let Some(aid) = self.core.active_session_id()
+            && closed_ids.contains(&aid)
+        {
+            self.core.close_session_and_refocus(aid);
+        }
+        if !closed_ids.is_empty() {
+            self.push_toast_with_level(
+                ToastLevel::Info,
+                format!(
+                    "Closed {} session(s) from other workspaces",
+                    closed_ids.len()
+                ),
+            );
+        }
+    }
+
+    /// Validates and creates a new isolated workspace from `new_workspace_field`.
+    pub fn submit_create_workspace(&mut self) {
+        let name = self.new_workspace_field.value.trim().to_string();
+        self.request_workspace_switch(name, true);
     }
 
     /// Opens the 3-step Spatial Workstation Onboarding & Setup Guide.
@@ -490,14 +576,7 @@ impl BsshWorkspace {
             return;
         }
         let exists = self.core.workspaces.iter().any(|w| w.name == desired);
-        let res = if exists {
-            self.core.switch_workspace(&desired)
-        } else {
-            self.core.create_workspace(&desired)
-        };
-        if let Err(err) = res {
-            self.push_toast_with_level(ToastLevel::Error, format!("Workspace setup failed: {err}"));
-        }
+        self.execute_workspace_switch(&desired, !exists);
     }
 
     /// Completes onboarding, persists the completion marker, and enters the Spatial Canvas.

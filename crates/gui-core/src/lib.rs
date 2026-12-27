@@ -13,7 +13,7 @@ pub mod topology;
 
 pub use app_core::{
     AiProposalItem, AppCore, FleetItem, PqcReadinessSummary, ReplayEntry, SnippetEntry,
-    TunnelEntry, WorkspaceSummary,
+    TunnelEntry, WorkspaceSummary, WorkspaceSwitchImpact,
 };
 pub use bayesian::{ExtendedBayesianEngine, PredictedAction};
 pub use broadcast::{

@@ -6,14 +6,14 @@
 //! - Inline `+ New workspace` creator with validation
 //! - Direct shortcut to open the Setup & Onboarding Guide anytime.
 
-use bssh_gui_core::events::{OverlayKind, ToastLevel};
+use bssh_gui_core::events::OverlayKind;
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
-use crate::components::badges::{pill_chip, section_eyebrow, status_dot};
+use crate::components::badges::{ghost_button, pill_chip, section_eyebrow, status_dot};
 use crate::components::motion::{ease_out_cubic, lerp};
 use crate::components::text_input::render_text_field;
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, shadow_island};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon, shadow_island};
 
 /// Renders the animated floating Workspace Switcher dropdown when open or animating closed.
 pub fn render_workspace_switcher(
@@ -81,18 +81,10 @@ pub fn render_workspace_switcher(
                 .hover(move |s| if is_active { s } else { s.bg(hover_wash) })
                 .on_click(cx.listener(move |this, _ev, window, cx| {
                     if !is_active {
-                        if let Err(err) = this.core.switch_workspace(&name) {
-                            this.push_toast_with_level(
-                                ToastLevel::Error,
-                                format!("Workspace switch failed: {err}"),
-                            );
-                        } else {
-                            this.batch_selected_hosts.clear();
-                            this.selected_topology_node = None;
-                            this.hovered_topology_node = None;
-                        }
+                        this.request_workspace_switch(name.clone(), false);
+                    } else {
+                        this.close_workspace_switcher();
                     }
-                    this.close_workspace_switcher();
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }))
@@ -268,13 +260,158 @@ pub fn render_workspace_switcher(
                 .child(icon("refresh", 11.5, tokens.text_muted)),
         );
 
+    // Optional cockpit-amber guardrail banner when switching would interrupt Broadcast / Pair Ops / AI Gate
+    let confirm_guard = ws
+        .pending_workspace_switch
+        .clone()
+        .map(|(target_name, create_new)| {
+            let impact = ws.core.inspect_workspace_switch_impact();
+            let reasons = impact.summary_reasons();
+            let mut reasons_col = div().flex().flex_col().gap(px(3.0));
+            for reason in reasons {
+                reasons_col = reasons_col.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(tokens.text_secondary)
+                        .child(format!("· {reason}")),
+                );
+            }
+            let confirm_target = target_name.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .mx(px(10.0))
+                .my(px(8.0))
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(hex_alpha(0x1A1712, 0.94))
+                .border_1()
+                .border_color(tokens.tint(tokens.ai_amber, 0.42))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon("alert", 13.0, tokens.ai_amber))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.ai_amber)
+                                .child(format!(
+                                    "{} '{target_name}'?",
+                                    if create_new { "Create" } else { "Switch to" }
+                                )),
+                        ),
+                )
+                .child(reasons_col)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(
+                            ghost_button(
+                                "ws-confirm-cancel",
+                                "Cancel",
+                                tokens.text_secondary,
+                                tokens,
+                            )
+                            .on_click(cx.listener(
+                                |this, _ev, _window, cx| {
+                                    this.pending_workspace_switch = None;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            div()
+                                .id("ws-confirm-proceed")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(7.0))
+                                .bg(tokens.cta_bg)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.cta_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(cta_hover))
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    this.execute_workspace_switch(&confirm_target, create_new);
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }))
+                                .child("Switch Anyway"),
+                        ),
+                )
+        });
+
+    let foreign_session_count = ws
+        .core
+        .sessions
+        .list_sessions()
+        .into_iter()
+        .filter(|s| s.workspace != ws.core.active_workspace)
+        .count();
+
+    let foreign_strip = (foreign_session_count > 0).then(|| {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .py(px(7.0))
+            .border_t_1()
+            .border_color(tokens.border_subtle)
+            .bg(tokens.tint(tokens.ai_amber, 0.08))
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(tokens.ai_amber)
+                    .truncate()
+                    .child(format!("{foreign_session_count} live from other env")),
+            )
+            .child(
+                div()
+                    .id("ws-close-foreign-sessions")
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(tokens.tint(tokens.ai_amber, 0.36))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.ai_amber)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_wash))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.close_foreign_workspace_sessions(cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child("Close"),
+            )
+    });
+
     let popover = div()
         .id("workspace-switcher-popover")
         .occlude()
         .absolute()
         .top(px(top_offset))
         .left(px(20.0))
-        .w(px(292.0))
+        .w(px(304.0))
         .flex()
         .flex_col()
         .rounded(px(16.0))
@@ -304,7 +441,9 @@ pub fn render_workspace_switcher(
                     tokens,
                 )),
         )
+        .when_some(confirm_guard, |el, guard| el.child(guard))
         .child(list)
+        .when_some(foreign_strip, |el, strip| el.child(strip))
         .child(creator)
         .child(footer);
 

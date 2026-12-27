@@ -25,6 +25,7 @@ pub struct TerminalSessionSummary {
     pub id: Uuid,
     pub title: String,
     pub host_uri: String,
+    pub workspace: String,
     pub pqc: PqcBadge,
     pub cwd: Option<String>,
     pub progress: OscProgress,
@@ -91,6 +92,7 @@ struct SessionState {
     id: Uuid,
     title: String,
     host_uri: String,
+    workspace: String,
     pqc: PqcBadge,
     is_prod: bool,
     popped_out: bool,
@@ -173,6 +175,7 @@ impl SessionManager {
             id,
             title,
             host_uri: "local://shell".to_string(),
+            workspace: "default".to_string(),
             pqc: PqcBadge::PostQuantum {
                 algorithm: "local-pty".to_string(),
             },
@@ -302,6 +305,7 @@ impl SessionManager {
             id,
             title,
             host_uri,
+            workspace: "default".to_string(),
             pqc,
             is_prod,
             popped_out: false,
@@ -386,6 +390,7 @@ impl SessionManager {
             id,
             title,
             host_uri,
+            workspace: "default".to_string(),
             pqc,
             is_prod,
             popped_out: false,
@@ -678,6 +683,7 @@ impl SessionManager {
                 id: s.id,
                 title: s.title.clone(),
                 host_uri: s.host_uri.clone(),
+                workspace: s.workspace.clone(),
                 pqc: s.pqc.clone(),
                 cwd: s.osc.cwd().map(ToOwned::to_owned),
                 progress: *s.osc.progress(),
@@ -687,6 +693,42 @@ impl SessionManager {
                 last_error_block: s.osc.last_error_block().cloned(),
             })
             .collect()
+    }
+
+    /// Records which workspace environment spawned `id` so cross-workspace sessions stay identifiable.
+    pub fn set_session_workspace(&self, id: Uuid, workspace: impl Into<String>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(session) = guard.sessions.get_mut(&id) {
+            session.workspace = workspace.into();
+        }
+    }
+
+    /// Closes all sessions whose origin workspace differs from `active_workspace`, returning closed IDs.
+    pub fn close_sessions_outside_workspace(&self, active_workspace: &str) -> Vec<Uuid> {
+        let foreign_ids: Vec<Uuid> = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .order
+                .iter()
+                .copied()
+                .filter(|id| {
+                    guard
+                        .sessions
+                        .get(id)
+                        .is_some_and(|s| s.workspace != active_workspace)
+                })
+                .collect()
+        };
+        for id in &foreign_ids {
+            self.close_session(*id);
+        }
+        foreign_ids
     }
 
     pub fn set_popped_out(&self, id: Uuid, popped: bool) {

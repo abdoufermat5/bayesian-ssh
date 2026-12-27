@@ -27,6 +27,7 @@ pub struct TerminalPaneSpec {
     pub line_height: f32,
     pub focused: bool,
     pub detached: bool,
+    pub foreign_workspace: Option<String>,
     pub sessions: SessionManager,
     pub palette: ThemePalette,
     pub selection: Option<((usize, usize), (usize, usize))>,
@@ -186,7 +187,9 @@ pub fn render_terminal_pane(
                 .gap(px(7.0))
                 .min_w_0()
                 .child(status_dot(
-                    if spec.focused {
+                    if spec.foreign_workspace.is_some() {
+                        tokens.ai_amber
+                    } else if spec.focused {
                         tokens.accent_sage
                     } else {
                         tokens.text_muted
@@ -206,6 +209,23 @@ pub fn render_terminal_pane(
                         .whitespace_nowrap()
                         .child(spec.title),
                 )
+                .when_some(spec.foreign_workspace, |el, env_name| {
+                    el.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(tokens.tint(tokens.ai_amber, 0.16))
+                            .border_1()
+                            .border_color(tokens.tint(tokens.ai_amber, 0.36))
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.ai_amber)
+                            .flex_shrink_0()
+                            .child(format!("ENV: {env_name}")),
+                    )
+                })
                 .child(pqc_badge(&spec.pqc, tokens))
                 .child(
                     div()

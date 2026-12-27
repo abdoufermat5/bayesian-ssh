@@ -889,6 +889,8 @@ fn render_framed_pane(
                 line_height: ws.core.effects.line_height,
                 focused,
                 detached: ws.is_session_detached(sid),
+                foreign_workspace: (session.workspace != ws.core.active_workspace)
+                    .then_some(session.workspace),
                 sessions: ws.core.sessions.clone(),
                 palette: ws.core.palette(),
                 selection,

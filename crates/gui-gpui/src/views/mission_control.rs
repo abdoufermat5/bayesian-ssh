@@ -658,9 +658,8 @@ fn render_living_terminal_card(
                 tokens,
             )
             .on_click(cx.listener(|this, _ev, window, cx| {
-                match this.core.sessions.open_local_shell("shell".into(), 120, 34) {
-                    Ok(id) => {
-                        this.core.set_active_session(id);
+                match this.core.spawn_local_shell_in_place("shell") {
+                    Ok(_) => {
                         window.focus(&this.focus_handle, cx);
                     }
                     Err(err) => {
@@ -697,6 +696,11 @@ fn render_living_terminal_card(
             })),
         );
 
+    let foreign_env = active_session
+        .as_ref()
+        .filter(|s| s.workspace != ws.core.active_workspace)
+        .map(|s| s.workspace.clone());
+
     let header = div()
         .flex()
         .flex_row()
@@ -717,7 +721,9 @@ fn render_living_terminal_card(
                 .min_w_0()
                 .flex_1()
                 .child(status_dot(
-                    if active_session.is_some() {
+                    if foreign_env.is_some() {
+                        tokens.ai_amber
+                    } else if active_session.is_some() {
                         tokens.accent_sage
                     } else {
                         tokens.text_muted
@@ -733,6 +739,13 @@ fn render_living_terminal_card(
                         .whitespace_nowrap()
                         .child(session_title),
                 )
+                .when_some(foreign_env, |el, env_name| {
+                    el.child(compact_status_pill(
+                        format!("ENV: {env_name}"),
+                        tokens.ai_amber,
+                        tokens,
+                    ))
+                })
                 .when_some(session_cwd, |el, cwd| {
                     el.child(
                         div()
@@ -888,9 +901,8 @@ fn render_living_terminal_card(
             .child(
                 primary_cta_button("mc-empty-open-shell", "Open Local Shell", tokens).on_click(
                     cx.listener(|this, _ev, window, cx| {
-                        match this.core.sessions.open_local_shell("shell".into(), 120, 34) {
-                            Ok(id) => {
-                                this.core.set_active_session(id);
+                        match this.core.spawn_local_shell_in_place("shell") {
+                            Ok(_) => {
                                 window.focus(&this.focus_handle, cx);
                             }
                             Err(err) => {
