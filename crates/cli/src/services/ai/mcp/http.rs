@@ -21,6 +21,10 @@ use crate::services::ai::store::AiStore;
 use crate::services::ai::types::AuditSink;
 use anyhow::Result;
 use axum::Router;
+use axum::extract::Request;
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use std::sync::{Arc, Mutex};
@@ -46,8 +50,46 @@ impl McpBackend for RmcpBackend {
             Arc::new(LocalSessionManager::default()),
             config,
         );
-        Ok(Router::new().fallback_service(service))
+        Ok(Router::new()
+            .fallback_service(service)
+            .layer(middleware::from_fn(reject_untrusted_browser_origin)))
     }
+}
+
+/// MCP Streamable HTTP security best practice: reject cross-origin browser requests
+/// (DNS rebinding / CSRF defense-in-depth) while allowing non-browser CLI/agent clients
+/// (no `Origin` header) and local loopback origins (`localhost`, `127.0.0.1`, `[::1]`).
+async fn reject_untrusted_browser_origin(req: Request, next: Next) -> Response {
+    if let Some(origin) = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        && !is_allowed_origin(origin)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            "forbidden: untrusted cross-origin MCP request",
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let trimmed = origin.trim().to_ascii_lowercase();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
 struct GatewayRuns {
@@ -171,5 +213,33 @@ mod tests {
         assert!(read.is_ok(), "no answer in time: {resp}");
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("bssh-ai"), "{resp}");
+        assert!(resp.contains("\"resources\""), "{resp}");
+        assert!(resp.contains("\"prompts\""), "{resp}");
+
+        // Untrusted cross-origin browser request must be rejected with 403 Forbidden.
+        let evil_req = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\n\
+             Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut evil_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        evil_sock.write_all(evil_req.as_bytes()).await.unwrap();
+        let mut evil_resp = String::new();
+        evil_sock.read_to_string(&mut evil_resp).await.unwrap();
+        assert!(
+            evil_resp.starts_with("HTTP/1.1 403"),
+            "cross-origin browser request should be rejected: {evil_resp}"
+        );
+    }
+
+    #[test]
+    fn origin_validation_permits_only_loopback_origins() {
+        assert!(is_allowed_origin("http://localhost:3000"));
+        assert!(is_allowed_origin("https://127.0.0.1:8443"));
+        assert!(is_allowed_origin("http://[::1]:5173"));
+        assert!(!is_allowed_origin("https://evil.example"));
+        assert!(!is_allowed_origin("http://localhost.evil.com"));
+        assert!(!is_allowed_origin("null"));
     }
 }

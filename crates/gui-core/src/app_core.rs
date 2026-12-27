@@ -17,6 +17,7 @@ use bayesian_ssh::services::inventory::{InventoryProvider, ssh_config::SshConfig
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::ai_control::AiControlPlane;
 use crate::bayesian::ExtendedBayesianEngine;
 use crate::broadcast::BroadcastController;
 use crate::events::{CoreEvent, EventBus, OverlayKind, PqcBadge, ToastLevel, WorkspaceMode};
@@ -158,6 +159,7 @@ pub struct AppCore {
     pub fleet: Vec<FleetItem>,
     pub pqc_summary: PqcReadinessSummary,
     pub ai_proposals: Vec<AiProposalItem>,
+    pub ai_control: AiControlPlane,
     pub replays: Vec<ReplayEntry>,
     pub tunnels: Vec<TunnelEntry>,
     pub snippets: Vec<SnippetEntry>,
@@ -171,6 +173,7 @@ impl AppCore {
         let bus = EventBus::new();
         let sessions = SessionManager::new(bus.clone());
         let active_workspace = AppConfig::active_env();
+        let ai_control = AiControlPlane::start(&active_workspace, bus.clone());
         let mut core = Self {
             bus,
             theme: ThemeId::default(),
@@ -188,6 +191,7 @@ impl AppCore {
             fleet: Vec::new(),
             pqc_summary: compute_pqc_summary(&[]),
             ai_proposals: Vec::new(),
+            ai_control,
             replays: Vec::new(),
             tunnels: Vec::new(),
             snippets: Vec::new(),
@@ -261,7 +265,8 @@ impl AppCore {
                 .ai_proposals
                 .iter()
                 .filter(|p| p.approved.is_none())
-                .count(),
+                .count()
+                + self.ai_control.pending_count(),
             active_remote_sessions,
             active_tunnels: self.tunnels.iter().filter(|t| t.active).count(),
         }
@@ -312,6 +317,7 @@ impl AppCore {
             self.disarm_transient_state_for_switch(next_workspace);
         self.reload_from_db();
         self.refresh_workspaces();
+        self.ai_control.refresh_for_workspace(next_workspace);
 
         let carried_sessions = self
             .sessions
@@ -1625,6 +1631,7 @@ mod tests {
                 fleet,
                 pqc_summary,
                 ai_proposals,
+                ai_control: AiControlPlane::inert(),
                 replays: Vec::new(),
                 tunnels,
                 snippets: Vec::new(),

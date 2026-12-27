@@ -73,12 +73,12 @@ pub fn render_dock(
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
-    let pending_ai = ws
-        .core
-        .ai_proposals
-        .iter()
-        .filter(|p| p.approved.is_none())
-        .count();
+    let pending_ai = ws.core.ai_control.pending_count()
+        + ws.core
+            .ai_proposals
+            .iter()
+            .filter(|p| p.approved.is_none())
+            .count();
 
     let raw_t = ws.motion.dock_expand.value.clamp(0.0, 1.0);
     let t = ease_out_cubic(raw_t);
@@ -246,6 +246,9 @@ pub fn render_dock(
                     .on_click(cx.listener(move |this, _ev, window, cx| {
                         if matches!(mode, WorkspaceMode::Trust) {
                             this.core.refresh_local_ssh_keys();
+                        } else if matches!(mode, WorkspaceMode::AiJail) {
+                            let ws_name = this.core.active_workspace.clone();
+                            this.core.ai_control.refresh_for_workspace(&ws_name);
                         }
                         this.core.set_mode(mode);
                         this.core.set_overlay(OverlayKind::None);
@@ -253,6 +256,7 @@ pub fn render_dock(
                         this.motion.switcher_open.set_target(0.0);
                         this.add_host_open = false;
                         this.fleet_search_focused = false;
+                        this.ai_sandbox_focused = false;
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }))

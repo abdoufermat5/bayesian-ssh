@@ -3,12 +3,14 @@
 use super::instructions::{instructions, tools_for};
 use super::progress::with_progress_token;
 use super::render::to_result;
+use super::resources;
 use crate::services::ai::mcp::context::RunContext;
 use crate::services::ai::mcp::tools;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, DiscoverResult, Implementation,
-    InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
-    ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, DiscoverResult, GetPromptRequestParams,
+    GetPromptResponse, Implementation, InitializeRequestParams, InitializeResult,
+    ListPromptsResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
@@ -74,9 +76,15 @@ impl BsshMcp {
 
 impl ServerHandler for BsshMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("bssh-ai", env!("CARGO_PKG_VERSION")))
-            .with_instructions(instructions(&self.ctx))
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(Implementation::new("bssh-ai", env!("CARGO_PKG_VERSION")))
+        .with_instructions(instructions(&self.ctx))
     }
 
     async fn initialize(
@@ -116,6 +124,48 @@ impl ServerHandler for BsshMcp {
         // counted by the breaker).
         let tools = tools_for(&self.ctx.policy.profile, &self.tools);
         Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        self.note_client(&context);
+        Ok(ListResourcesResult::with_all_items(
+            resources::resource_definitions(),
+        ))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        self.note_client(&context);
+        let result = resources::read_resource(&self.ctx, &request.uri).await?;
+        Ok(result.into())
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        self.note_client(&context);
+        Ok(ListPromptsResult::with_all_items(
+            resources::prompt_definitions(&self.ctx.policy.profile),
+        ))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        self.note_client(&context);
+        let result = resources::get_prompt(&self.ctx, &request)?;
+        Ok(result.into())
     }
 
     fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {

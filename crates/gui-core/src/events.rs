@@ -109,6 +109,7 @@ pub enum CoreEvent {
         divergent_count: usize,
     },
     PairOpsUpdated,
+    AiControlUpdated,
     ThemeChanged(ThemeId),
     Toast {
         level: ToastLevel,

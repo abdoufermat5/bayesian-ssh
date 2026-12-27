@@ -1,5 +1,6 @@
 //! Framework-agnostic desktop core engine for Bayesian SSH v3.
 
+pub mod ai_control;
 pub mod app_core;
 pub mod bayesian;
 pub mod broadcast;
@@ -11,6 +12,11 @@ pub mod terminal;
 pub mod theme;
 pub mod topology;
 
+pub use ai_control::{
+    AiControlPlane, AuditChainSummary, AuditLogLine, CommandSandboxPreview, LiveAiRun,
+    LiveAiSnapshot, LiveApprovalItem, LiveGrantItem, McpClientStatus, PolicySummary,
+    analyze_command_against_policy,
+};
 pub use app_core::{
     AiProposalItem, AppCore, FleetItem, PqcReadinessSummary, ReplayEntry, SnippetEntry,
     TunnelEntry, WorkspaceSummary, WorkspaceSwitchImpact,

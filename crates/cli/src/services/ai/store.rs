@@ -100,6 +100,16 @@ impl AiStore {
         })
     }
 
+    /// Open an ephemeral in-memory SQLite store (used for pure policy previews & tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("open in-memory AI store")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: PathBuf::from(":memory:"),
+        })
+    }
+
     /// Where the database lives.
     pub fn path(&self) -> &Path {
         &self.path

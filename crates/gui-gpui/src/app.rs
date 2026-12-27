@@ -130,6 +130,10 @@ pub struct BsshWorkspace {
     pub active_resize: Option<ActiveResize>,
     pub last_viewport_width: f32,
     pub selected_ai_index: usize,
+    pub ai_jail_tab: usize,
+    pub ai_sandbox_field: TextFieldState,
+    pub ai_sandbox_focused: bool,
+    pub ai_install_guard: bool,
     pub selected_replay_index: usize,
     pub replay_progress: f32,
     pub replay_playing: bool,
@@ -174,6 +178,7 @@ impl BsshWorkspace {
                         | Ok(CoreEvent::ThemeChanged(_))
                         | Ok(CoreEvent::ModeChanged(_))
                         | Ok(CoreEvent::PairOpsUpdated)
+                        | Ok(CoreEvent::AiControlUpdated)
                         | Ok(CoreEvent::BroadcastDivergence { .. }) => {
                             needs_repaint = true;
                         }
@@ -280,6 +285,13 @@ impl BsshWorkspace {
             active_resize: None,
             last_viewport_width: 1440.0,
             selected_ai_index: 0,
+            ai_jail_tab: 0,
+            ai_sandbox_field: TextFieldState::with_value(
+                "Test a shell command (e.g. sudo systemctl restart nginx)...",
+                "systemctl status nginx",
+            ),
+            ai_sandbox_focused: false,
+            ai_install_guard: true,
             selected_replay_index: 0,
             replay_progress: 0.58,
             replay_playing: false,
@@ -468,6 +480,7 @@ impl BsshWorkspace {
                 self.selected_topology_node = None;
                 self.hovered_topology_node = None;
                 self.selected_ai_index = 0;
+                self.ai_sandbox_focused = false;
                 self.selected_replay_index = 0;
                 self.replay_playing = false;
                 self.last_diagnosis = None;
@@ -850,6 +863,23 @@ impl BsshWorkspace {
             return;
         }
 
+        // 3b. AI Jail Sandbox Tester input routing
+        if self.core.mode == WorkspaceMode::AiJail
+            && self.ai_jail_tab == 2
+            && self.ai_sandbox_focused
+        {
+            if ks.key == "escape" {
+                self.ai_sandbox_focused = false;
+                cx.notify();
+            } else {
+                let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                if self.ai_sandbox_field.handle_key(ks, clip) {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
         // 4. Active Terminal PTY input routing
         if self.core.overlay == OverlayKind::None
             && matches!(self.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
@@ -1084,6 +1114,12 @@ impl Render for BsshWorkspace {
                     } else if this.core.mode == WorkspaceMode::Fleet && this.fleet_search_focused {
                         paste_into_field(&mut this.fleet_search_field, text);
                         cx.notify();
+                    } else if this.core.mode == WorkspaceMode::AiJail
+                        && this.ai_jail_tab == 2
+                        && this.ai_sandbox_focused
+                    {
+                        paste_into_field(&mut this.ai_sandbox_field, text);
+                        cx.notify();
                     } else if this.core.overlay == OverlayKind::None
                         && matches!(this.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
                     {
@@ -1099,6 +1135,7 @@ impl Render for BsshWorkspace {
                     || this.onboarding_open
                     || this.core.overlay != OverlayKind::None
                     || this.fleet_search_focused
+                    || this.ai_sandbox_focused
                     || !this.toasts.is_empty()
                     || this.last_diagnosis.is_some();
                 if this.add_host_open {
@@ -1111,6 +1148,8 @@ impl Render for BsshWorkspace {
                     this.core.set_overlay(OverlayKind::None);
                 } else if this.fleet_search_focused {
                     this.fleet_search_focused = false;
+                } else if this.ai_sandbox_focused {
+                    this.ai_sandbox_focused = false;
                 } else {
                     this.toasts.clear();
                     this.last_diagnosis = None;
@@ -1169,10 +1208,13 @@ impl Render for BsshWorkspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ModeAiJail, window, cx| {
+                let ws_name = this.core.active_workspace.clone();
+                this.core.ai_control.refresh_for_workspace(&ws_name);
                 this.core.set_mode(WorkspaceMode::AiJail);
                 this.core.set_overlay(OverlayKind::None);
                 this.add_host_open = false;
                 this.fleet_search_focused = false;
+                this.ai_sandbox_focused = false;
                 this.dock_hovered = false;
                 window.focus(&this.focus_handle, cx);
                 cx.notify();

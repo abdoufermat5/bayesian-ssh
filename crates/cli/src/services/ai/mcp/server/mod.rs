@@ -6,6 +6,7 @@ mod handler;
 pub(super) mod instructions;
 mod progress;
 mod render;
+pub(super) mod resources;
 
 pub use describe::describe_request;
 pub use elicitor::{Confirm, McpElicitor};
