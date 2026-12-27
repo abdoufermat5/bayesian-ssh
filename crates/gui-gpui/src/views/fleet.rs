@@ -14,6 +14,7 @@ use crate::components::badges::{
     ghost_button, icon_button, pill_chip, pqc_badge, primary_cta_button, sculpted_card,
     section_eyebrow, source_badge, status_dot,
 };
+use crate::components::resize_handle::{ResizeTarget, col_resize_handle};
 use crate::components::text_input::render_text_field;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
@@ -443,17 +444,19 @@ pub fn render_fleet(
         cards_list.into_any_element()
     };
 
-    let mut content_row = div()
-        .flex()
-        .flex_row()
-        .flex_1()
-        .min_h_0()
-        .gap(px(12.0))
-        .child(main_area);
+    let mut content_row = div().flex().flex_row().flex_1().min_h_0().child(main_area);
 
     // Parallel Batch Exec side panel ONLY shown when at least one host is selected
     if !ws.batch_selected_hosts.is_empty() {
-        content_row = content_row.child(render_batch_panel(ws, tokens, cx));
+        content_row = content_row
+            .child(col_resize_handle(
+                "fleet-batch-col-resize",
+                ResizeTarget::FleetBatchCol,
+                ws,
+                tokens,
+                cx,
+            ))
+            .child(render_batch_panel(ws, tokens, cx));
     }
 
     div()
@@ -692,7 +695,11 @@ fn render_batch_panel(
     sculpted_card(tokens)
         .flex()
         .flex_col()
-        .w(px(310.0))
+        .w(px(ws.clamp_panel_width(
+            ws.splits.fleet_batch_width,
+            230.0,
+            420.0,
+        )))
         .flex_shrink_0()
         .min_h_0()
         .overflow_hidden()

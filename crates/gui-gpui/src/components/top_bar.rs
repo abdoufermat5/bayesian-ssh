@@ -1,10 +1,14 @@
 //! Penpot Top 3-Island Pill Bar (`02.A` & `02.B`) — Brand, Sessions + Spotlight, and Telemetry.
 
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
-use gpui::{AnyElement, Context, Div, FontWeight, div, img, prelude::*, px};
+use gpui::{
+    AnyElement, Context, Div, FontWeight, MouseButton, MouseDownEvent, WindowControlArea, div, img,
+    prelude::*, px,
+};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{icon_button, key_cap, status_dot};
+use crate::components::window_chrome::render_window_controls;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, shadow_island};
 
 /// Maximum number of active session tabs displayed inline inside `Island-Sessions`.
@@ -75,15 +79,23 @@ pub fn render_top_bar(
                 .items_center()
                 .gap(px(6.0))
                 .h(px(26.0))
-                .px(px(7.0))
+                .px(px(8.0))
                 .rounded_full()
+                .bg(if ws.workspace_switcher_open {
+                    tokens.dock_active_bg()
+                } else {
+                    tokens.tint(tokens.text_primary, 0.0)
+                })
+                .border_1()
+                .border_color(if ws.workspace_switcher_open {
+                    tokens.tint(tokens.accent_sage, 0.36)
+                } else {
+                    tokens.tint(tokens.text_primary, 0.0)
+                })
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_wash))
                 .on_click(cx.listener(|this, _ev, window, cx| {
-                    this.core.set_mode(WorkspaceMode::Fleet);
-                    this.core.set_overlay(OverlayKind::None);
-                    this.add_host_open = false;
-                    this.dock_hovered = false;
+                    this.toggle_workspace_switcher();
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }))
@@ -93,11 +105,28 @@ pub fn render_top_bar(
                         .font_family(FONT_MONO)
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.text_secondary)
-                        .whitespace_nowrap()
-                        .child("default"),
+                        .text_color(if ws.workspace_switcher_open {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        })
+                        .max_w(px(124.0))
+                        .truncate()
+                        .child(ws.core.active_workspace.clone()),
                 )
-                .child(icon("chevron-down", 12.0, tokens.text_muted)),
+                .child(icon(
+                    if ws.workspace_switcher_open {
+                        "chevron-up"
+                    } else {
+                        "chevron-down"
+                    },
+                    12.0,
+                    if ws.workspace_switcher_open {
+                        tokens.accent_sage
+                    } else {
+                        tokens.text_muted
+                    },
+                )),
         );
 
     // Center — Island-Sessions (inline active session tabs + recessed Spotlight trigger)
@@ -148,8 +177,11 @@ pub fn render_top_bar(
     } else {
         for (idx, session) in sessions.iter().take(MAX_VISIBLE_SESSION_TABS).enumerate() {
             let sid = session.id;
+            let is_detached = ws.is_session_detached(sid);
             let is_active = active_session_id == Some(sid);
-            let dot_color = if is_active {
+            let dot_color = if is_detached {
+                tokens.accent_steel
+            } else if is_active {
                 tokens.status_ok
             } else {
                 tokens.accent_sage
@@ -188,14 +220,21 @@ pub fn render_top_bar(
                     .cursor_pointer()
                     .hover(move |s| if is_active { s } else { s.bg(hover_wash) })
                     .on_click(cx.listener(move |this, _ev, window, cx| {
-                        this.core.set_active_session(sid);
-                        if !matches!(this.core.mode, WorkspaceMode::Canvas | WorkspaceMode::Focus) {
-                            this.core.set_mode(WorkspaceMode::Canvas);
+                        if this.is_session_detached(sid) {
+                            this.reattach_session(sid, window, cx);
+                        } else {
+                            this.core.set_active_session(sid);
+                            if !matches!(
+                                this.core.mode,
+                                WorkspaceMode::Canvas | WorkspaceMode::Focus
+                            ) {
+                                this.core.set_mode(WorkspaceMode::Canvas);
+                            }
+                            window.focus(&this.focus_handle, cx);
                         }
                         this.core.set_overlay(OverlayKind::None);
                         this.add_host_open = false;
                         this.fleet_search_focused = false;
-                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }))
                     .child(status_dot(dot_color, 5.5))
@@ -217,6 +256,9 @@ pub fn render_top_bar(
                             .truncate()
                             .child(session.title.clone()),
                     )
+                    .when(is_detached, |el| {
+                        el.child(icon("external-link", 10.5, tokens.accent_steel))
+                    })
                     .child(
                         div()
                             .px(px(4.5))
@@ -319,6 +361,7 @@ pub fn render_top_bar(
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_wash))
                 .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.core.refresh_local_ssh_keys();
                     this.core.set_mode(WorkspaceMode::Trust);
                     this.core.set_overlay(OverlayKind::None);
                     this.add_host_open = false;
@@ -392,9 +435,13 @@ pub fn render_top_bar(
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             })),
-        );
+        )
+        .child(island_divider(tokens))
+        .child(render_window_controls("main-win-ctrl", tokens));
 
     div()
+        .id("topbar-csd-drag")
+        .window_control_area(WindowControlArea::Drag)
         .w_full()
         .px(px(20.0))
         .pt(px(14.0))
@@ -405,6 +452,13 @@ pub fn render_top_bar(
         .justify_between()
         .gap(px(14.0))
         .flex_shrink_0()
+        .on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _cx| {
+            if ev.click_count >= 2 {
+                window.zoom_window();
+            } else {
+                window.start_window_move();
+            }
+        })
         .child(island_brand)
         .child(island_sessions)
         .child(island_telemetry)
@@ -423,6 +477,9 @@ fn island_shell(tokens: &PaletteTokens) -> Div {
         .border_1()
         .border_color(tokens.island_border())
         .shadow(shadow_island())
+        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+            cx.stop_propagation();
+        })
 }
 
 fn island_divider(tokens: &PaletteTokens) -> Div {

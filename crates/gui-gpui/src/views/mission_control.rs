@@ -11,7 +11,6 @@
 use bssh_gui_core::events::{OverlayKind, PqcBadge, WorkspaceMode};
 use bssh_gui_core::osc::ProgressState;
 use bssh_gui_core::terminal::TerminalSessionSummary;
-use bssh_gui_core::topology::{NodeKind, TopologyNode};
 use gpui::{AnyElement, ClipboardItem, Context, FontWeight, Rgba, div, prelude::*, px, relative};
 use uuid::Uuid;
 
@@ -19,15 +18,51 @@ use crate::app::BsshWorkspace;
 use crate::components::badges::{
     pqc_badge, primary_cta_button, risk_badge, section_eyebrow, status_dot,
 };
+use crate::components::resize_handle::{ResizeTarget, col_resize_handle, row_resize_handle};
 use crate::components::terminal_element::TerminalElement;
+use crate::components::topology_mesh::TopologyMeshElement;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon, shadow_card, shadow_island};
 
-/// Renders the Penpot `02.A` 2-Column Mission Control Spatial Canvas.
+/// Renders the Penpot `02.A` 2-Column Mission Control Spatial Canvas with resizable splits.
 pub fn render_mission_control(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
+    let left_width = ws.clamp_panel_width(ws.splits.mc_left_width, 280.0, 380.0);
+    let left_column = div()
+        .w(px(left_width))
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .h_full()
+        .min_h_0()
+        .min_w(px(280.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .h(relative(ws.splits.mc_topology_ratio))
+                .min_h(px(180.0))
+                .flex_shrink_0()
+                .child(render_live_topology_card(ws, tokens, cx)),
+        )
+        .child(row_resize_handle(
+            "mc-left-row-resize",
+            ResizeTarget::MissionControlLeftRow,
+            ws,
+            tokens,
+            cx,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(140.0))
+                .child(render_bayesian_radar_card(ws, tokens, cx)),
+        );
+
     div()
         .flex()
         .flex_row()
@@ -37,18 +72,14 @@ pub fn render_mission_control(
         .w_full()
         .px(px(20.0))
         .py(px(8.0))
-        .gap(px(18.0))
-        .child(
-            div()
-                .w(px(440.0))
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .min_h_0()
-                .gap(px(14.0))
-                .child(render_live_topology_card(ws, tokens, cx))
-                .child(render_bayesian_radar_card(ws, tokens, cx)),
-        )
+        .child(left_column)
+        .child(col_resize_handle(
+            "mc-col-resize",
+            ResizeTarget::MissionControlCol,
+            ws,
+            tokens,
+            cx,
+        ))
         .child(render_living_terminal_card(ws, tokens, cx))
         .into_any_element()
 }
@@ -58,28 +89,18 @@ fn render_live_topology_card(
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
-    let nodes = ws.core.topology.nodes();
-    let remote_nodes: Vec<&TopologyNode> = nodes
-        .iter()
-        .filter(|n| n.kind != NodeKind::LocalWorkstation)
-        .collect();
-    let bastion_nodes: Vec<&TopologyNode> = remote_nodes
-        .iter()
-        .copied()
-        .filter(|n| matches!(n.kind, NodeKind::Bastion | NodeKind::CloudRelay))
-        .collect();
-    let target_nodes: Vec<&TopologyNode> = remote_nodes
-        .iter()
-        .copied()
-        .filter(|n| !matches!(n.kind, NodeKind::Bastion | NodeKind::CloudRelay))
-        .collect();
-
-    let active_sessions = ws.core.sessions.list_sessions();
     let pq_count = ws.core.pqc_summary.pq_hosts;
     let cl_count = ws.core.pqc_summary.classical_hosts;
     let tunnel_count = ws.core.tunnels.len();
     let hover_wash = tokens.hover_wash();
     let border_strong = tokens.border_strong;
+
+    let specular_rim = div()
+        .mx(px(24.0))
+        .h(px(1.5))
+        .rounded_full()
+        .bg(tokens.specular_rim())
+        .flex_shrink_0();
 
     let header = div()
         .flex()
@@ -87,9 +108,9 @@ fn render_live_topology_card(
         .items_start()
         .justify_between()
         .gap(px(8.0))
-        .px(px(16.0))
+        .px(px(18.0))
         .pt(px(14.0))
-        .pb(px(8.0))
+        .pb(px(4.0))
         .flex_shrink_0()
         .child(
             div()
@@ -100,10 +121,10 @@ fn render_live_topology_card(
                 .child(section_eyebrow("LIVE PQC MESH TOPOLOGY", tokens))
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .text_color(tokens.text_secondary)
                         .truncate()
-                        .child("ML-KEM-768+X25519 hybrid hops · click node to connect"),
+                        .child("ML-KEM-768+X25519 hybrid hops · click node to focus"),
                 ),
         )
         .child(
@@ -116,7 +137,7 @@ fn render_live_topology_card(
                 .h(px(26.0))
                 .px(px(10.0))
                 .rounded_full()
-                .bg(tokens.bg_elevated)
+                .bg(tokens.tint(tokens.text_primary, 0.04))
                 .border_1()
                 .border_color(tokens.border_subtle)
                 .cursor_pointer()
@@ -127,7 +148,7 @@ fn render_live_topology_card(
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }))
-                .child(icon("columns", 12.0, tokens.text_primary))
+                .child(icon("columns", 11.5, tokens.text_primary))
                 .child(
                     div()
                         .font_family(FONT_MONO)
@@ -139,201 +160,29 @@ fn render_live_topology_card(
                 ),
         );
 
-    let local_node = div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(5.0))
-        .flex_shrink_0()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(44.0))
-                .h(px(44.0))
-                .rounded_full()
-                .bg(tokens.tint(tokens.accent_sage, 0.12))
-                .border_1()
-                .border_color(tokens.tint(tokens.accent_sage, 0.55))
-                .child(icon("terminal", 17.0, tokens.accent_sage)),
-        )
-        .child(
-            div()
-                .font_family(FONT_MONO)
-                .text_size(px(9.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.text_secondary)
-                .whitespace_nowrap()
-                .child("LOCAL"),
-        );
+    let mesh_canvas = div().flex().flex_1().min_h_0().min_w_0().w_full().child(
+        TopologyMeshElement::from_workspace(ws, *tokens, cx.entity()),
+    );
 
-    let body = if remote_nodes.is_empty() {
-        let mut dashed = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .flex_1()
-            .justify_center();
-        for _ in 0..7 {
-            dashed = dashed.child(
-                div()
-                    .w(px(7.0))
-                    .h(px(1.5))
-                    .rounded_full()
-                    .bg(tokens.border_strong),
-            );
-        }
-
-        let cta_hover = tokens.tint(tokens.cta_bg, 0.88);
-        div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_h_0()
-            .items_center()
-            .justify_between()
-            .px(px(16.0))
-            .py(px(8.0))
-            .gap(px(10.0))
-            .child(local_node)
-            .child(dashed)
-            .child(
-                div()
-                    .id("mc-topo-add-first-host")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .h(px(34.0))
-                    .px(px(14.0))
-                    .rounded_full()
-                    .bg(tokens.cta_bg)
-                    .border_1()
-                    .border_color(tokens.tint(tokens.cta_bg, 0.96))
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .hover(move |s| s.bg(cta_hover))
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.open_add_host_modal();
-                        cx.notify();
-                    }))
-                    .child(icon("plus", 13.0, tokens.cta_fg))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens.cta_fg)
-                            .whitespace_nowrap()
-                            .child("Add First Host"),
-                    ),
-            )
-            .into_any_element()
+    // Recessed Penpot 02.A footer pill bar inside Card-LiveTopology
+    let footer_bg = if tokens.is_light() {
+        tokens.bg_base
     } else {
-        let has_both_tiers = !bastion_nodes.is_empty() && !target_nodes.is_empty();
-        let right_nodes = if has_both_tiers {
-            target_nodes
-        } else {
-            remote_nodes
-        };
-
-        let mut graph_row = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .items_center()
-            .px(px(16.0))
-            .py(px(8.0))
-            .gap(px(0.0))
-            .child(local_node)
-            .child(
-                div()
-                    .w(px(if has_both_tiers { 14.0 } else { 20.0 }))
-                    .h(px(1.5))
-                    .bg(tokens.tint(tokens.accent_sage, 0.50))
-                    .flex_shrink_0(),
-            );
-
-        if has_both_tiers {
-            let mut bastion_col = div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .flex_shrink_0()
-                .max_w(px(136.0));
-            for (idx, node) in bastion_nodes.iter().take(3).enumerate() {
-                bastion_col = bastion_col.child(render_topology_node_pill(
-                    "mc-topo-bastion",
-                    idx,
-                    node,
-                    &active_sessions,
-                    ws,
-                    tokens,
-                    cx,
-                ));
-            }
-            graph_row = graph_row.child(bastion_col).child(
-                div()
-                    .w(px(14.0))
-                    .h(px(1.5))
-                    .bg(tokens.tint(tokens.accent_sage, 0.45))
-                    .flex_shrink_0(),
-            );
-        }
-
-        let mut right_col = div()
-            .id("mc-topo-nodes-scroll")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .max_h_full()
-            .gap(px(6.0))
-            .overflow_y_scroll();
-
-        for (idx, node) in right_nodes.iter().enumerate() {
-            let line_color = pqc_ring_color(&node.pqc, tokens);
-            right_col = right_col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .min_w_0()
-                    .w_full()
-                    .child(
-                        div()
-                            .w(px(10.0))
-                            .h(px(1.5))
-                            .bg(tokens.tint(line_color, 0.45))
-                            .flex_shrink_0(),
-                    )
-                    .child(div().flex_1().min_w_0().child(render_topology_node_pill(
-                        "mc-topo-host",
-                        idx,
-                        node,
-                        &active_sessions,
-                        ws,
-                        tokens,
-                        cx,
-                    ))),
-            );
-        }
-
-        graph_row.child(right_col).into_any_element()
+        hex_alpha(0x0E1218, 0.96)
     };
-
     let footer = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .px(px(14.0))
-        .py(px(10.0))
-        .border_t_1()
+        .gap(px(8.0))
+        .h(px(36.0))
+        .mx(px(16.0))
+        .mb(px(14.0))
+        .px(px(10.0))
+        .rounded(px(10.0))
+        .bg(footer_bg)
+        .border_1()
         .border_color(tokens.border_subtle)
         .flex_shrink_0()
         .child(
@@ -361,26 +210,29 @@ fn render_live_topology_card(
                 .items_center()
                 .gap(px(4.5))
                 .h(px(22.0))
-                .px(px(8.0))
-                .rounded_full()
-                .bg(tokens.tint(tokens.text_primary, 0.04))
-                .border_1()
-                .border_color(tokens.border_subtle)
+                .px(px(7.0))
+                .rounded(px(6.0))
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_wash).border_color(border_strong))
+                .hover(move |s| s.bg(hover_wash))
                 .on_click(cx.listener(|this, _ev, _window, cx| {
                     this.toggle_overlay(OverlayKind::Tunnels);
                     cx.notify();
                 }))
-                .child(icon("zap", 11.0, tokens.accent_sage))
                 .child(
                     div()
                         .font_family(FONT_MONO)
-                        .text_size(px(10.0))
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.text_secondary)
                         .whitespace_nowrap()
-                        .child(format!("{tunnel_count} Tunnels")),
+                        .child(format!(
+                            "{tunnel_count} {}",
+                            if tunnel_count == 1 {
+                                "Tunnel"
+                            } else {
+                                "Tunnels"
+                            }
+                        )),
                 ),
         );
 
@@ -395,128 +247,10 @@ fn render_live_topology_card(
         .border_color(tokens.card_border())
         .shadow(shadow_card())
         .overflow_hidden()
+        .child(specular_rim)
         .child(header)
-        .child(body)
+        .child(mesh_canvas)
         .child(footer)
-        .into_any_element()
-}
-
-fn render_topology_node_pill(
-    id_prefix: &'static str,
-    idx: usize,
-    node: &TopologyNode,
-    active_sessions: &[TerminalSessionSummary],
-    ws: &BsshWorkspace,
-    tokens: &PaletteTokens,
-    cx: &mut Context<BsshWorkspace>,
-) -> AnyElement {
-    let node_id = node.id.clone();
-    let node_label = node.label.clone();
-    let node_uri = node.uri.clone();
-    let is_selected = ws.selected_topology_node.as_deref() == Some(node.id.as_str());
-    let live_session_id = active_sessions
-        .iter()
-        .find(|s| s.host_uri == node.uri || s.title == node.label)
-        .map(|s| s.id);
-    let fleet_id = Uuid::parse_str(&node.id).ok().or_else(|| {
-        ws.core
-            .fleet
-            .iter()
-            .find(|f| f.host_uri == node.uri || f.name == node.label)
-            .map(|f| f.id)
-    });
-
-    let ring_col = pqc_ring_color(&node.pqc, tokens);
-    let hover_wash = tokens.hover_wash();
-    let border_strong = tokens.border_strong;
-
-    div()
-        .id((id_prefix, idx))
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(7.0))
-        .px(px(8.0))
-        .py(px(5.5))
-        .rounded_full()
-        .bg(if is_selected {
-            tokens.bg_elevated
-        } else {
-            tokens.tint(tokens.bg_base, 0.55)
-        })
-        .border_1()
-        .border_color(if is_selected {
-            tokens.accent_sage
-        } else {
-            tokens.tint(ring_col, 0.36)
-        })
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_wash).border_color(border_strong))
-        .on_click(cx.listener(move |this, _ev, window, cx| {
-            this.selected_topology_node = Some(node_id.clone());
-            if let Some(fid) = fleet_id {
-                match this.core.connect_fleet_item(fid) {
-                    Ok(_) => {
-                        window.focus(&this.focus_handle, cx);
-                        this.push_toast(format!("Connected to {node_label}"));
-                    }
-                    Err(err) => {
-                        this.push_toast(format!("Connect failed ({node_label}): {err}"));
-                    }
-                }
-            } else if let Some(sid) = live_session_id {
-                this.core.set_active_session(sid);
-                window.focus(&this.focus_handle, cx);
-                this.push_toast(format!("Focused session {node_label}"));
-            } else {
-                this.push_toast(format!("Hop node: {node_label} ({node_uri})"));
-            }
-            cx.notify();
-        }))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(7.0))
-                .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(22.0))
-                        .h(px(22.0))
-                        .rounded_full()
-                        .bg(tokens.tint(ring_col, 0.14))
-                        .border_1()
-                        .border_color(ring_col)
-                        .flex_shrink_0()
-                        .child(icon(node_icon(node.kind), 11.5, ring_col)),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_primary)
-                        .truncate()
-                        .child(node.label.clone()),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .flex_shrink_0()
-                .when(live_session_id.is_some(), |el| {
-                    el.child(status_dot(tokens.status_ok, 5.0))
-                })
-                .child(pqc_badge(&node.pqc, tokens)),
-        )
         .into_any_element()
 }
 
@@ -863,6 +597,10 @@ fn render_living_terminal_card(
         );
     }
 
+    let active_detached = active_session
+        .as_ref()
+        .is_some_and(|s| ws.is_session_detached(s.id));
+
     header_actions = header_actions
         .child(
             header_action_pill(
@@ -879,6 +617,38 @@ fn render_living_terminal_card(
                 cx.notify();
             })),
         )
+        .when_some(active_session.as_ref(), |el, session| {
+            let sid = session.id;
+            el.child(
+                header_action_pill(
+                    "mc-term-popout-btn",
+                    if active_detached {
+                        "dock-in"
+                    } else {
+                        "external-link"
+                    },
+                    if active_detached {
+                        "Reattach"
+                    } else {
+                        "Popout"
+                    },
+                    if active_detached {
+                        tokens.accent_sage
+                    } else {
+                        tokens.text_primary
+                    },
+                    tokens,
+                )
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    if this.is_session_detached(sid) {
+                        this.reattach_session(sid, window, cx);
+                    } else {
+                        this.detach_session(sid, cx);
+                    }
+                    cx.notify();
+                })),
+            )
+        })
         .child(
             header_action_pill(
                 "mc-term-new-shell-btn",
@@ -1016,27 +786,78 @@ fn render_living_terminal_card(
         );
     }
 
-    // Body: direct GPU TerminalElement (zero double-header box-inside-box)
+    // Body: direct GPU TerminalElement (or detached popout indicator with 1-click Reattach)
     let body = if let Some(session) = active_session {
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .w_full()
-            .overflow_hidden()
-            .child(TerminalElement::new(
-                session.id,
-                ws.core.sessions.clone(),
-                ws.core.palette(),
-                *tokens,
-                ws.core.effects.font_size_px,
-                ws.core.effects.line_height,
-                true,
-                selection,
-                cx.entity(),
-            ))
+        if active_detached {
+            let sid = session.id;
+            let title = session.title.clone();
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .gap(px(12.0))
+                .p(px(24.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(44.0))
+                        .h(px(44.0))
+                        .rounded(px(12.0))
+                        .bg(tokens.tint(tokens.accent_steel, 0.14))
+                        .border_1()
+                        .border_color(tokens.tint(tokens.accent_steel, 0.36))
+                        .child(icon("external-link", 20.0, tokens.accent_steel)),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.text_primary)
+                        .child(format!("'{title}' is open in a detached window")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(tokens.text_secondary)
+                        .child(
+                            "The live PTY stays active in its popout window. Click below to bring it back here.",
+                        ),
+                )
+                .child(
+                    primary_cta_button("mc-reattach-here-btn", "Reattach Here", tokens).on_click(
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.reattach_session(sid, window, cx);
+                            cx.notify();
+                        }),
+                    ),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .overflow_hidden()
+                .child(TerminalElement::new(
+                    session.id,
+                    ws.core.sessions.clone(),
+                    ws.core.palette(),
+                    *tokens,
+                    ws.core.effects.font_size_px,
+                    ws.core.effects.line_height,
+                    true,
+                    selection,
+                    cx.entity(),
+                ))
+        }
     } else {
         div()
             .flex()
@@ -1354,33 +1175,8 @@ fn session_crypto_pill(session: &TerminalSessionSummary, tokens: &PaletteTokens)
     }
 }
 
-fn pqc_ring_color(pqc: &PqcBadge, tokens: &PaletteTokens) -> Rgba {
-    match pqc {
-        PqcBadge::PostQuantum { .. } => tokens.status_ok,
-        PqcBadge::Classical { .. } => tokens.ai_amber,
-        PqcBadge::Unknown => tokens.accent_steel,
-    }
-}
-
 fn strip_uri_scheme(uri: &str) -> String {
     uri.split_once("://")
         .map(|(_, rest)| rest.to_string())
         .unwrap_or_else(|| uri.to_string())
-}
-
-fn node_icon(kind: NodeKind) -> &'static str {
-    match kind {
-        NodeKind::LocalWorkstation => "terminal",
-        NodeKind::Bastion => "shield",
-        NodeKind::CloudRelay => "globe",
-        NodeKind::SshHost
-        | NodeKind::ProxmoxNode
-        | NodeKind::ProxmoxLxc
-        | NodeKind::ProxmoxVm
-        | NodeKind::VmwareHost
-        | NodeKind::VmwareVm
-        | NodeKind::K8sCluster
-        | NodeKind::K8sPod
-        | NodeKind::DockerContainer => "server",
-    }
 }

@@ -26,6 +26,7 @@ pub struct TerminalPaneSpec {
     pub font_size: f32,
     pub line_height: f32,
     pub focused: bool,
+    pub detached: bool,
     pub sessions: SessionManager,
     pub palette: ThemePalette,
     pub selection: Option<((usize, usize), (usize, usize))>,
@@ -85,30 +86,77 @@ pub fn render_terminal_pane(
         );
     }
 
-    header_actions = header_actions.child(
-        div()
-            .id((spec.id_prefix, 9usize))
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(20.0))
-            .h(px(20.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_wash))
-            .on_click(cx.listener(move |this, _ev, window, cx| {
-                if this.term_selection.is_some_and(|(s, _, _)| s == sid) {
-                    this.term_selection = None;
-                }
-                if this.selecting_terminal.is_some_and(|(s, _)| s == sid) {
-                    this.selecting_terminal = None;
-                }
-                this.core.close_session_and_refocus(sid);
-                window.focus(&this.focus_handle, cx);
-                cx.notify();
-            }))
-            .child(icon("x", 13.0, tokens.text_muted)),
-    );
+    let is_detached = spec.detached;
+
+    header_actions = header_actions
+        .child(
+            div()
+                .id((spec.id_prefix, 10usize))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_wash))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    if this.is_session_detached(sid) {
+                        this.reattach_session(sid, window, cx);
+                    } else {
+                        this.detach_session(sid, cx);
+                    }
+                    cx.notify();
+                }))
+                .child(icon(
+                    if is_detached {
+                        "dock-in"
+                    } else {
+                        "external-link"
+                    },
+                    12.0,
+                    if is_detached {
+                        tokens.accent_sage
+                    } else {
+                        tokens.text_muted
+                    },
+                )),
+        )
+        .child(
+            div()
+                .id((spec.id_prefix, 9usize))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_wash))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    if let Some(handle) = this.detached_windows.remove(&sid) {
+                        let _ = handle.update(cx, |_det, popout_window, _cx| {
+                            popout_window.remove_window();
+                        });
+                    }
+                    if this.term_selection.is_some_and(|(s, _, _)| s == sid) {
+                        this.term_selection = None;
+                    }
+                    if this.selecting_terminal.is_some_and(|(s, _)| s == sid) {
+                        this.selecting_terminal = None;
+                    }
+                    this.core.close_session_and_refocus(sid);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }))
+                .child(icon("x", 13.0, tokens.text_muted)),
+        );
 
     // Minimal 28px pane header
     let header = div()
@@ -193,25 +241,61 @@ pub fn render_terminal_pane(
     }
 
     // Main GPU terminal canvas filling 100% of remaining width & height
-    let terminal_body = div()
-        .flex()
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .w_full()
-        .h_full()
-        .overflow_hidden()
-        .child(TerminalElement::new(
-            sid,
-            spec.sessions,
-            spec.palette,
-            *tokens,
-            spec.font_size,
-            spec.line_height,
-            spec.focused,
-            spec.selection,
-            workspace,
-        ));
+    let terminal_body = if is_detached {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .p(px(16.0))
+            .bg(tokens.bg_base)
+            .child(icon("external-link", 18.0, tokens.accent_steel))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.text_secondary)
+                    .child("Session open in detached popout window"),
+            )
+            .child(
+                tinted_button(
+                    format!("{}-reattach", spec.id_prefix),
+                    "Reattach Here",
+                    tokens.accent_sage,
+                    tokens,
+                )
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.reattach_session(sid, window, cx);
+                    cx.notify();
+                })),
+            )
+    } else {
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .h_full()
+            .overflow_hidden()
+            .child(TerminalElement::new(
+                sid,
+                spec.sessions,
+                spec.palette,
+                *tokens,
+                spec.font_size,
+                spec.line_height,
+                spec.focused,
+                spec.selection,
+                workspace,
+            ))
+    };
     container = container.child(terminal_body);
 
     // Optional OSC 133 error footer + 1-click Diagnose Error

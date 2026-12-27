@@ -15,6 +15,7 @@ use crate::app::BsshWorkspace;
 use crate::components::badges::{
     ghost_button, pill_chip, primary_cta_button, section_eyebrow, status_dot, tinted_button,
 };
+use crate::components::resize_handle::{ResizeTarget, col_resize_handle, row_resize_handle};
 use crate::components::terminal_pane::{TerminalPaneSpec, render_terminal_pane};
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon, shadow_card, shadow_island};
 
@@ -738,14 +739,39 @@ fn render_pane_grid(
                 .min_h_0()
                 .min_w_0()
                 .w_full()
-                .gap(px(12.0))
-                .child(left_pane)
-                .child(right_pane)
+                .child(
+                    div()
+                        .w(relative(ws.splits.focus_2p_ratio))
+                        .h_full()
+                        .min_w(px(200.0))
+                        .min_h_0()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .child(left_pane),
+                )
+                .child(col_resize_handle(
+                    "focus-2p-col-resize",
+                    ResizeTarget::FocusTwoPaneCol,
+                    ws,
+                    tokens,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .h_full()
+                        .min_w(px(200.0))
+                        .min_h_0()
+                        .child(right_pane),
+                )
                 .into_any_element()
         }
         _ => {
-            // Exact Penpot 02.B asymmetric 3-pane split:
-            // Left 56% full-height primary pane 0; Right flex_1 vertical stack with pane 1 & pane 2.
+            // Penpot 02.B asymmetric 3-pane split with resizable column & right-stack handles:
+            // Left primary pane (default 56%); Right column stacked top/bottom (default 50/50).
             let left_pane = render_framed_pane(prefixes[0], primary, true, false, ws, tokens, cx);
             let top_right = match pane1 {
                 Some(sec) => render_framed_pane(prefixes[1], sec, false, false, ws, tokens, cx),
@@ -763,28 +789,56 @@ fn render_pane_grid(
                 .min_h_0()
                 .min_w_0()
                 .w_full()
-                .gap(px(12.0))
                 .child(
                     div()
-                        .w(relative(0.56))
+                        .w(relative(ws.splits.focus_3p_col_ratio))
                         .h_full()
-                        .min_w_0()
+                        .min_w(px(220.0))
                         .min_h_0()
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .child(left_pane),
                 )
+                .child(col_resize_handle(
+                    "focus-3p-col-resize",
+                    ResizeTarget::FocusThreePaneCol,
+                    ws,
+                    tokens,
+                    cx,
+                ))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .flex_1()
                         .h_full()
-                        .min_w_0()
+                        .min_w(px(220.0))
                         .min_h_0()
-                        .gap(px(12.0))
-                        .child(top_right)
-                        .child(bottom_right),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .h(relative(ws.splits.focus_3p_row_ratio))
+                                .min_h(px(140.0))
+                                .flex_shrink_0()
+                                .child(top_right),
+                        )
+                        .child(row_resize_handle(
+                            "focus-3p-row-resize",
+                            ResizeTarget::FocusThreePaneRightRow,
+                            ws,
+                            tokens,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h(px(140.0))
+                                .child(bottom_right),
+                        ),
                 )
                 .into_any_element()
         }
@@ -834,6 +888,7 @@ fn render_framed_pane(
                 font_size: ws.core.effects.font_size_px,
                 line_height: ws.core.effects.line_height,
                 focused,
+                detached: ws.is_session_detached(sid),
                 sessions: ws.core.sessions.clone(),
                 palette: ws.core.palette(),
                 selection,

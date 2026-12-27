@@ -10,6 +10,7 @@ use crate::components::badges::{
     ghost_button, icon_button, key_cap, pill_chip, pqc_badge, primary_cta_button, risk_badge,
     section_eyebrow, source_badge, status_dot, tinted_button,
 };
+use crate::components::motion::{ease_out_cubic, lerp};
 use crate::components::text_input::render_text_field;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, shadow_island};
 
@@ -27,14 +28,20 @@ pub fn render_active_overlay(
         OverlayKind::PairOps => render_pair_ops_modal(ws, tokens, cx),
     };
 
+    let t = ease_out_cubic(ws.motion.overlay_reveal.value);
+    let slide_y = lerp(12.0, 0.0, t);
+
     Some(
         div()
             .id("overlay-scrim")
+            .occlude()
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
+            .pt(px(slide_y))
+            .opacity(t)
             .bg(tokens.scrim())
             .on_click(cx.listener(|this, _ev, _window, cx| {
                 this.core.set_overlay(OverlayKind::None);
@@ -251,13 +258,19 @@ pub fn render_add_host_modal(
                 ),
         );
 
+    let t = ease_out_cubic(ws.motion.overlay_reveal.value);
+    let slide_y = lerp(12.0, 0.0, t);
+
     div()
         .id("add-host-scrim")
+        .occlude()
         .absolute()
         .inset_0()
         .flex()
         .items_center()
         .justify_center()
+        .pt(px(slide_y))
+        .opacity(t)
         .bg(tokens.scrim())
         .on_click(cx.listener(|this, _ev, window, cx| {
             this.add_host_open = false;

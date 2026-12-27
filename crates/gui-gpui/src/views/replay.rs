@@ -9,6 +9,7 @@ use crate::app::BsshWorkspace;
 use crate::components::badges::{
     ghost_button, pill_chip, primary_cta_button, sculpted_card, section_eyebrow, status_dot,
 };
+use crate::components::resize_handle::{ResizeTarget, col_resize_handle};
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
 /// Renders the signed asciicast replay player and runbook export stage.
@@ -345,12 +346,15 @@ pub fn render_replay(
         .w_full()
         .px(px(16.0))
         .py(px(8.0))
-        .gap(px(12.0))
         .child(
             sculpted_card(tokens)
                 .flex()
                 .flex_col()
-                .w(px(290.0))
+                .w(px(ws.clamp_panel_width(
+                    ws.splits.replay_list_width,
+                    210.0,
+                    380.0,
+                )))
                 .flex_shrink_0()
                 .min_h_0()
                 .overflow_hidden()
@@ -373,6 +377,13 @@ pub fn render_replay(
                 )
                 .child(list),
         )
+        .child(col_resize_handle(
+            "replay-list-col-resize",
+            ResizeTarget::ReplayListCol,
+            ws,
+            tokens,
+            cx,
+        ))
         .child(
             sculpted_card(tokens)
                 .flex()

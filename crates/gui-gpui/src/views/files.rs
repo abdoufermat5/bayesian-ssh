@@ -8,15 +8,16 @@
 
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
 use bssh_gui_core::terminal::TerminalSessionSummary;
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, relative};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{
     ghost_button, pill_chip, pqc_badge, primary_cta_button, sculpted_card, section_eyebrow,
 };
+use crate::components::resize_handle::{ResizeTarget, col_resize_handle};
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
-/// Renders the Dual-Pane Local Files & Remote SFTP view.
+/// Renders the Dual-Pane Local Files & Remote SFTP view with a resizable center divider.
 pub fn render_files(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
@@ -34,9 +35,34 @@ pub fn render_files(
         .w_full()
         .px(px(16.0))
         .py(px(8.0))
-        .gap(px(12.0))
-        .child(render_local_browser_pane(ws, tokens, cx))
-        .child(render_remote_sftp_pane(remote_session.as_ref(), tokens, cx))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w(relative(ws.splits.files_split_ratio))
+                .min_w(px(240.0))
+                .h_full()
+                .min_h_0()
+                .flex_shrink_0()
+                .child(render_local_browser_pane(ws, tokens, cx)),
+        )
+        .child(col_resize_handle(
+            "files-col-resize",
+            ResizeTarget::FilesCol,
+            ws,
+            tokens,
+            cx,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(240.0))
+                .h_full()
+                .min_h_0()
+                .child(render_remote_sftp_pane(remote_session.as_ref(), tokens, cx)),
+        )
         .into_any_element()
 }
 
@@ -140,7 +166,6 @@ fn render_local_browser_pane(
         for (idx, entry) in browser.entries.iter().enumerate() {
             let is_dir = entry.is_dir;
             let entry_path = entry.path.clone();
-            let entry_name = entry.name.clone();
             let size_label = if is_dir {
                 "—".to_string()
             } else {
@@ -161,10 +186,8 @@ fn render_local_browser_pane(
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         if is_dir {
                             this.core.local_files.navigate_to(entry_path.clone());
-                        } else {
-                            this.push_toast(format!("Selected local file: {entry_name}"));
+                            cx.notify();
                         }
-                        cx.notify();
                     }))
                     .child(
                         div()

@@ -245,7 +245,29 @@ pub fn render_settings(
                                     tokens,
                                 )),
                         )
-                        .child(pill_chip(active_theme.label(), tokens.accent_sage, tokens)),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    ghost_button(
+                                        "settings-open-onboarding-btn",
+                                        "Setup & Import Guide",
+                                        tokens.text_secondary,
+                                        tokens,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _ev, window, cx| {
+                                            this.open_onboarding();
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(pill_chip(active_theme.label(), tokens.accent_sage, tokens)),
+                        ),
                 )
                 .child(theme_grid),
         )

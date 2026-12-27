@@ -5,8 +5,9 @@
 //! smooth scrollback wheel support, and exact cell-coordinate mouse selection.
 
 use std::panic;
+use std::sync::Arc;
 
-use bssh_gui_core::terminal::SessionManager;
+use bssh_gui_core::terminal::{SessionManager, TerminalGridSnapshot};
 use bssh_gui_core::theme::{RgbaColor, ThemePalette};
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, CursorStyle, DispatchPhase, Element, ElementId, Entity,
@@ -19,6 +20,26 @@ use uuid::Uuid;
 
 use crate::app::BsshWorkspace;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens};
+use crate::views::detached_terminal::DetachedTerminalWindow;
+
+/// Owner view hosting a `TerminalElement` (either main workspace or a detached popout window).
+#[derive(Clone)]
+pub enum TerminalHost {
+    Main(Entity<BsshWorkspace>),
+    Detached(Entity<DetachedTerminalWindow>),
+}
+
+impl From<Entity<BsshWorkspace>> for TerminalHost {
+    fn from(entity: Entity<BsshWorkspace>) -> Self {
+        Self::Main(entity)
+    }
+}
+
+impl From<Entity<DetachedTerminalWindow>> for TerminalHost {
+    fn from(entity: Entity<DetachedTerminalWindow>) -> Self {
+        Self::Detached(entity)
+    }
+}
 
 /// Inner horizontal padding inside the GPU terminal canvas (pixels).
 const TERMINAL_PAD_X: f32 = 10.0;
@@ -39,14 +60,14 @@ pub struct TerminalElement {
     line_height_ratio: f32,
     focused: bool,
     selection: Option<((usize, usize), (usize, usize))>,
-    workspace: Entity<BsshWorkspace>,
+    host: TerminalHost,
 }
 
 impl TerminalElement {
     /// Creates a new GPU terminal element bound to a live `SessionManager` session.
     #[expect(
         clippy::too_many_arguments,
-        reason = "TerminalElement owns layout metrics, palette tokens, selection state, and workspace handle for direct GPU painting"
+        reason = "TerminalElement owns layout metrics, palette tokens, selection state, and host handle for direct GPU painting"
     )]
     pub fn new(
         session_id: Uuid,
@@ -57,7 +78,7 @@ impl TerminalElement {
         line_height_ratio: f32,
         focused: bool,
         selection: Option<((usize, usize), (usize, usize))>,
-        workspace: Entity<BsshWorkspace>,
+        host: impl Into<TerminalHost>,
     ) -> Self {
         Self {
             session_id,
@@ -68,7 +89,7 @@ impl TerminalElement {
             line_height_ratio,
             focused,
             selection,
-            workspace,
+            host: host.into(),
         }
     }
 }
@@ -85,7 +106,7 @@ pub struct TerminalPrepaintState {
     selection_quads: Vec<Bounds<Pixels>>,
     cursor_rect: Option<Bounds<Pixels>>,
     shaped_lines: Vec<(Point<Pixels>, ShapedLine)>,
-    row_chars: Vec<Vec<char>>,
+    snapshot: Option<Arc<TerminalGridSnapshot>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -189,7 +210,10 @@ impl Element for TerminalElement {
             let _ = self.sessions.resize(self.session_id, cols_u16, rows_u16);
         }
 
-        let Some(snapshot) = self.sessions.snapshot_grid(self.session_id, &self.palette) else {
+        let Some(snapshot) = self
+            .sessions
+            .snapshot_grid_shared(self.session_id, &self.palette)
+        else {
             return TerminalPrepaintState {
                 hitbox,
                 content_origin,
@@ -201,7 +225,7 @@ impl Element for TerminalElement {
                 selection_quads: Vec::new(),
                 cursor_rect: None,
                 shaped_lines: Vec::new(),
-                row_chars: Vec::new(),
+                snapshot: None,
             };
         };
 
@@ -210,18 +234,10 @@ impl Element for TerminalElement {
         let mut selection_quads: Vec<Bounds<Pixels>> = Vec::new();
         let mut shaped_lines: Vec<(Point<Pixels>, ShapedLine)> =
             Vec::with_capacity(snapshot.lines.len());
-        let mut row_chars: Vec<Vec<char>> = Vec::with_capacity(snapshot.lines.len());
 
         for (row_idx, row_cells) in snapshot.lines.iter().enumerate() {
             let row_y = content_origin.y + line_height * row_idx as f32;
             let row_cols = row_cells.len();
-
-            // Record sanitized characters for double-click word selection.
-            let mut chars = Vec::with_capacity(row_cols);
-            for cell in row_cells {
-                chars.push(sanitize_cell_char(cell.ch));
-            }
-            row_chars.push(chars);
 
             // Coalesce contiguous non-default background runs into single GPU quads.
             let mut bg_run: Option<(usize, Rgba)> = None;
@@ -392,7 +408,7 @@ impl Element for TerminalElement {
             selection_quads,
             cursor_rect,
             shaped_lines,
-            row_chars,
+            snapshot: Some(snapshot),
         }
     }
 
@@ -416,9 +432,9 @@ impl Element for TerminalElement {
         let rows = prepaint.rows;
 
         // MouseDown: focus workspace + activate session + start drag / word / line selection.
-        let row_chars = std::mem::take(&mut prepaint.row_chars);
+        let down_snapshot = prepaint.snapshot.clone();
         let down_hitbox = prepaint.hitbox.clone();
-        let down_workspace = self.workspace.clone();
+        let down_host = self.host.clone();
         window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble
                 || ev.button != MouseButton::Left
@@ -435,32 +451,46 @@ impl Element for TerminalElement {
                 cols,
                 rows,
             );
-            down_workspace.update(cx, |ws, cx| {
-                ws.core.set_active_session(session_id);
-                window.focus(&ws.focus_handle, cx);
-                match ev.click_count {
-                    2 => {
-                        let (start_col, end_col) = word_bounds_at(&row_chars, cell.1, cell.0, cols);
-                        ws.selecting_terminal = None;
-                        ws.term_selection =
-                            Some((session_id, (start_col, cell.1), (end_col, cell.1)));
-                    }
-                    count if count >= 3 => {
-                        let max_col = cols.saturating_sub(1);
-                        ws.selecting_terminal = None;
-                        ws.term_selection = Some((session_id, (0, cell.1), (max_col, cell.1)));
-                    }
-                    _ => {
-                        ws.selecting_terminal = Some((session_id, cell));
-                        ws.term_selection = Some((session_id, cell, cell));
-                    }
+            let (next_selecting, next_selection) = match ev.click_count {
+                2 => {
+                    let (start_col, end_col) = down_snapshot
+                        .as_deref()
+                        .map(|snap| word_bounds_in_snapshot(snap, cell.1, cell.0, cols))
+                        .unwrap_or((cell.0, cell.0));
+                    (
+                        None,
+                        Some((session_id, (start_col, cell.1), (end_col, cell.1))),
+                    )
                 }
-                cx.notify();
-            });
+                count if count >= 3 => {
+                    let max_col = cols.saturating_sub(1);
+                    (None, Some((session_id, (0, cell.1), (max_col, cell.1))))
+                }
+                _ => (Some((session_id, cell)), Some((session_id, cell, cell))),
+            };
+            match &down_host {
+                TerminalHost::Main(ws_entity) => {
+                    ws_entity.update(cx, |ws, cx| {
+                        ws.core.set_active_session(session_id);
+                        window.focus(&ws.focus_handle, cx);
+                        ws.selecting_terminal = next_selecting;
+                        ws.term_selection = next_selection;
+                        cx.notify();
+                    });
+                }
+                TerminalHost::Detached(det_entity) => {
+                    det_entity.update(cx, |det, cx| {
+                        window.focus(&det.focus_handle, cx);
+                        det.selecting_terminal = next_selecting;
+                        det.term_selection = next_selection;
+                        cx.notify();
+                    });
+                }
+            }
         });
 
         // MouseMove: live drag selection extending smoothly to edge even outside bounds.
-        let move_workspace = self.workspace.clone();
+        let move_host = self.host.clone();
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
             if phase != DispatchPhase::Bubble || !ev.dragging() {
                 return;
@@ -473,21 +503,38 @@ impl Element for TerminalElement {
                 cols,
                 rows,
             );
-            move_workspace.update(cx, |ws, cx| {
-                if let Some((sel_sid, anchor)) = ws.selecting_terminal
-                    && sel_sid == session_id
-                {
-                    let next = Some((session_id, anchor, cell));
-                    if ws.term_selection != next {
-                        ws.term_selection = next;
-                        cx.notify();
-                    }
+            match &move_host {
+                TerminalHost::Main(ws_entity) => {
+                    ws_entity.update(cx, |ws, cx| {
+                        if let Some((sel_sid, anchor)) = ws.selecting_terminal
+                            && sel_sid == session_id
+                        {
+                            let next = Some((session_id, anchor, cell));
+                            if ws.term_selection != next {
+                                ws.term_selection = next;
+                                cx.notify();
+                            }
+                        }
+                    });
                 }
-            });
+                TerminalHost::Detached(det_entity) => {
+                    det_entity.update(cx, |det, cx| {
+                        if let Some((sel_sid, anchor)) = det.selecting_terminal
+                            && sel_sid == session_id
+                        {
+                            let next = Some((session_id, anchor, cell));
+                            if det.term_selection != next {
+                                det.term_selection = next;
+                                cx.notify();
+                            }
+                        }
+                    });
+                }
+            }
         });
 
         // MouseUp: finalize drag selection; clear selection if click had zero drag span.
-        let up_workspace = self.workspace.clone();
+        let up_host = self.host.clone();
         window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
             if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
                 return;
@@ -500,25 +547,38 @@ impl Element for TerminalElement {
                 cols,
                 rows,
             );
-            up_workspace.update(cx, |ws, cx| {
-                if let Some((sel_sid, anchor)) = ws.selecting_terminal
-                    && sel_sid == session_id
-                {
-                    ws.selecting_terminal = None;
-                    if anchor == cell {
-                        ws.term_selection = None;
-                    } else {
-                        ws.term_selection = Some((session_id, anchor, cell));
-                    }
-                    cx.notify();
+            match &up_host {
+                TerminalHost::Main(ws_entity) => {
+                    ws_entity.update(cx, |ws, cx| {
+                        if let Some((sel_sid, anchor)) = ws.selecting_terminal
+                            && sel_sid == session_id
+                        {
+                            ws.selecting_terminal = None;
+                            ws.term_selection =
+                                (anchor != cell).then_some((session_id, anchor, cell));
+                            cx.notify();
+                        }
+                    });
                 }
-            });
+                TerminalHost::Detached(det_entity) => {
+                    det_entity.update(cx, |det, cx| {
+                        if let Some((sel_sid, anchor)) = det.selecting_terminal
+                            && sel_sid == session_id
+                        {
+                            det.selecting_terminal = None;
+                            det.term_selection =
+                                (anchor != cell).then_some((session_id, anchor, cell));
+                            cx.notify();
+                        }
+                    });
+                }
+            }
         });
 
         // ScrollEvent: scroll terminal viewport through scrollback history.
         let scroll_hitbox = prepaint.hitbox.clone();
         let scroll_sessions = self.sessions.clone();
-        let scroll_workspace = self.workspace.clone();
+        let scroll_host = self.host.clone();
         window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble
                 || !bounds.contains(&ev.position)
@@ -529,9 +589,14 @@ impl Element for TerminalElement {
             let delta_lines = scroll_delta_to_lines(ev.delta, line_height);
             if delta_lines != 0 {
                 scroll_sessions.scroll_display(session_id, delta_lines);
-                scroll_workspace.update(cx, |_ws, cx| {
-                    cx.notify();
-                });
+                match &scroll_host {
+                    TerminalHost::Main(ws_entity) => {
+                        ws_entity.update(cx, |_ws, cx| cx.notify());
+                    }
+                    TerminalHost::Detached(det_entity) => {
+                        det_entity.update(cx, |_det, cx| cx.notify());
+                    }
+                }
             }
         });
 
@@ -643,17 +708,22 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~' | '@')
 }
 
-fn word_bounds_at(row_chars: &[Vec<char>], row: usize, col: usize, cols: usize) -> (usize, usize) {
-    let Some(chars) = row_chars.get(row) else {
+fn word_bounds_in_snapshot(
+    snapshot: &TerminalGridSnapshot,
+    row: usize,
+    col: usize,
+    cols: usize,
+) -> (usize, usize) {
+    let Some(row_cells) = snapshot.lines.get(row) else {
         return (col, col);
     };
-    if chars.is_empty() {
+    if row_cells.is_empty() {
         return (0, 0);
     }
 
-    let max_end = chars.len().min(cols).saturating_sub(1);
+    let max_end = row_cells.len().min(cols).saturating_sub(1);
     let idx = col.min(max_end);
-    let target = chars[idx];
+    let target = sanitize_cell_char(row_cells[idx].ch);
     let target_is_word = is_word_char(target);
     let target_is_space = target.is_whitespace();
 
@@ -668,11 +738,11 @@ fn word_bounds_at(row_chars: &[Vec<char>], row: usize, col: usize, cols: usize) 
     };
 
     let mut start = idx;
-    while start > 0 && matches_class(chars[start - 1]) {
+    while start > 0 && matches_class(sanitize_cell_char(row_cells[start - 1].ch)) {
         start -= 1;
     }
     let mut end = idx;
-    while end < max_end && matches_class(chars[end + 1]) {
+    while end < max_end && matches_class(sanitize_cell_char(row_cells[end + 1].ch)) {
         end += 1;
     }
     (start, end)

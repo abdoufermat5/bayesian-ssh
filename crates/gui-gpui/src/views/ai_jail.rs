@@ -11,6 +11,7 @@ use crate::app::BsshWorkspace;
 use crate::components::badges::{
     pill_chip, primary_cta_button, risk_badge, sculpted_card, section_eyebrow, tinted_button,
 };
+use crate::components::resize_handle::{ResizeTarget, col_resize_handle};
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon};
 
 /// Renders the Cockpit-Amber AI Jail Human Approval Gate stage.
@@ -214,12 +215,15 @@ pub fn render_ai_jail(
                 .flex_row()
                 .flex_1()
                 .min_h_0()
-                .gap(px(12.0))
                 .child(
                     sculpted_card(tokens)
                         .flex()
                         .flex_col()
-                        .w(px(300.0))
+                        .w(px(ws.clamp_panel_width(
+                            ws.splits.ai_queue_width,
+                            220.0,
+                            380.0,
+                        )))
                         .flex_shrink_0()
                         .min_h_0()
                         .overflow_hidden()
@@ -242,6 +246,13 @@ pub fn render_ai_jail(
                         )
                         .child(queue_list),
                 )
+                .child(col_resize_handle(
+                    "ai-queue-col-resize",
+                    ResizeTarget::AiQueueCol,
+                    ws,
+                    tokens,
+                    cx,
+                ))
                 .child(detail),
         )
         .into_any_element()

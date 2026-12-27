@@ -24,7 +24,7 @@ pub fn render_trust(
     let pq_hosts = summary.pq_hosts;
     let classical_hosts = summary.classical_hosts;
     let pct = summary.readiness_percent.clamp(0.0, 100.0);
-    let local_keys = ws.core.list_local_ssh_keys();
+    let local_keys = &ws.core.local_ssh_keys;
     let pq_badge = PqcBadge::PostQuantum {
         algorithm: "mlkem768x25519-sha256".to_string(),
     };
@@ -55,7 +55,7 @@ pub fn render_trust(
                     &pq_badge,
                     tokens,
                 ))
-                .child(render_local_ssh_keys_card(&local_keys, tokens)),
+                .child(render_local_ssh_keys_card(local_keys, tokens)),
         )
         .child(
             // Lower row: Real PQC Remediation Queue + OIDC CA / Teams E2E Audit overview

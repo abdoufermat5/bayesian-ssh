@@ -208,6 +208,18 @@ const ICON_ASSETS: &[(&str, &str)] = &[
         "icons/arrow-up.svg",
         lucide_svg!(r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#),
     ),
+    (
+        "icons/external-link.svg",
+        lucide_svg!(
+            r#"<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#
+        ),
+    ),
+    (
+        "icons/dock-in.svg",
+        lucide_svg!(
+            r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 15h18"/><path d="m15 8-3 3-3-3"/>"#
+        ),
+    ),
 ];
 
 /// Full-color Penpot brand and ambient Spatial Canvas SVGs served under `"brand/*"` and `"bg/*"`.
@@ -325,6 +337,8 @@ mod tests {
         "sliders",
         "zap",
         "arrow-up",
+        "external-link",
+        "dock-in",
     ];
 
     #[test]

@@ -1,27 +1,41 @@
 //! Root `BsshWorkspace` GPUI view, keyboard routing, and Spatial Canvas workstation shell.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use bayesian_ssh::services::ai::synthesis::ErrorDiagnosisResult;
 use bssh_gui_core::app_core::AppCore;
-use bssh_gui_core::events::{CoreEvent, OverlayKind, WorkspaceMode};
+use bssh_gui_core::events::{CoreEvent, OverlayKind, ToastLevel, WorkspaceMode};
 use bssh_gui_core::terminal::TerminalSessionSummary;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
-    Keystroke, Modifiers, ObjectFit, Task, Window, actions, div, img, prelude::*, px,
+    AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, FontWeight, KeyBinding,
+    KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseMoveEvent, ObjectFit, Task, Window,
+    WindowHandle, actions, div, img, prelude::*, px, size,
 };
 use uuid::Uuid;
 
-use crate::components::badges::{ghost_button, pill_chip, risk_badge, section_eyebrow, status_dot};
-use crate::components::dock::render_dock;
+use crate::components::badges::{ghost_button, pill_chip, risk_badge, section_eyebrow};
+use crate::components::dock::{DOCK_COLLAPSED_RESERVE_PX, render_dock};
+use crate::components::motion::MotionState;
 use crate::components::overlays::{render_active_overlay, render_add_host_modal};
+use crate::components::resize_handle::{ActiveResize, LayoutSplits, ResizeAxis};
 use crate::components::text_input::TextFieldState;
+use crate::components::toast::{ToastStack, render_toast_stack};
 use crate::components::top_bar::render_top_bar;
+use crate::components::window_chrome::{client_window_options, render_window_resize_edges};
+use crate::components::workspace_switcher::render_workspace_switcher;
 use crate::theme_bridge::{FONT_MONO, FONT_UI, PaletteTokens, PqcPolicy, shadow_island};
 use crate::views::ai_jail::render_ai_jail;
+use crate::views::detached_terminal::DetachedTerminalWindow;
 use crate::views::files::render_files;
 use crate::views::fleet::render_fleet;
 use crate::views::mission_control::render_mission_control;
+use crate::views::onboarding::render_onboarding;
 use crate::views::replay::render_replay;
 use crate::views::settings::render_settings;
 use crate::views::terminal_focus::render_terminal_focus;
@@ -34,6 +48,7 @@ actions!(
         ToggleSidebar,
         NewLocalShell,
         CloseActiveSession,
+        DetachActiveSession,
         CopyTerminalSelection,
         PasteToTerminal,
         ModeFocus,
@@ -59,6 +74,8 @@ pub fn bind_workspace_keys(cx: &mut App) {
         KeyBinding::new("cmd-t", NewLocalShell, Some("BsshWorkspace")),
         KeyBinding::new("ctrl-w", CloseActiveSession, Some("BsshWorkspace")),
         KeyBinding::new("cmd-w", CloseActiveSession, Some("BsshWorkspace")),
+        KeyBinding::new("ctrl-shift-d", DetachActiveSession, Some("BsshWorkspace")),
+        KeyBinding::new("cmd-shift-d", DetachActiveSession, Some("BsshWorkspace")),
         KeyBinding::new("ctrl-shift-c", CopyTerminalSelection, Some("BsshWorkspace")),
         KeyBinding::new("cmd-c", CopyTerminalSelection, Some("BsshWorkspace")),
         KeyBinding::new("ctrl-shift-v", PasteToTerminal, Some("BsshWorkspace")),
@@ -84,6 +101,15 @@ pub struct BsshWorkspace {
     pub focus_handle: FocusHandle,
     pub sidebar_open: bool,
     pub dock_hovered: bool,
+    pub motion: MotionState,
+    pub workspace_switcher_open: bool,
+    pub new_workspace_field: TextFieldState,
+    pub new_workspace_focused: bool,
+    pub onboarding_open: bool,
+    pub onboarding_step: usize,
+    pub onboarding_workspace_field: TextFieldState,
+    pub onboarding_ws_focused: bool,
+    pub onboarding_ssh_preview: (PathBuf, usize),
     pub add_host_open: bool,
     pub add_host_active_field: usize,
     pub add_host_fields: [TextFieldState; 6],
@@ -98,15 +124,21 @@ pub struct BsshWorkspace {
     pub broadcast_prod_locked: bool,
     pub wire_route_mode: bool,
     pub selected_topology_node: Option<String>,
+    pub hovered_topology_node: Option<String>,
+    pub splits: LayoutSplits,
+    pub active_resize: Option<ActiveResize>,
+    pub last_viewport_width: f32,
     pub selected_ai_index: usize,
     pub selected_replay_index: usize,
     pub replay_progress: f32,
     pub replay_playing: bool,
     pub pqc_policy: PqcPolicy,
-    pub last_toast: Option<String>,
+    pub toasts: ToastStack,
     pub last_diagnosis: Option<ErrorDiagnosisResult>,
     pub term_selection: Option<TermSelection>,
     pub selecting_terminal: Option<(Uuid, (usize, usize))>,
+    pub detached_windows: HashMap<Uuid, WindowHandle<DetachedTerminalWindow>>,
+    pub animation_wake: Arc<AtomicBool>,
     _event_loop_task: Task<()>,
 }
 
@@ -124,13 +156,16 @@ impl BsshWorkspace {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
+        let animation_wake = Arc::new(AtomicBool::new(true));
+        let loop_wake = Arc::clone(&animation_wake);
+
         let _event_loop_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
                 let mut needs_repaint = false;
-                let mut toast_update: Option<String> = None;
+                let mut toast_updates: Vec<(ToastLevel, String)> = Vec::new();
                 loop {
                     match rx.try_recv() {
                         Ok(CoreEvent::SessionOutput { .. })
@@ -143,14 +178,22 @@ impl BsshWorkspace {
                         }
                         Ok(CoreEvent::SessionExited { exit_code, .. }) => {
                             needs_repaint = true;
-                            toast_update = Some(match exit_code {
-                                Some(code) => format!("Shell session exited (status {code})"),
-                                None => "Shell session exited".to_string(),
-                            });
+                            let (level, msg) = match exit_code {
+                                Some(0) => (
+                                    ToastLevel::Info,
+                                    "Shell session closed: exited cleanly (0)".to_string(),
+                                ),
+                                Some(code) => (
+                                    ToastLevel::Warning,
+                                    format!("Shell session exited: status {code}"),
+                                ),
+                                None => (ToastLevel::Warning, "Shell session exited".to_string()),
+                            };
+                            toast_updates.push((level, msg));
                         }
-                        Ok(CoreEvent::Toast { message, .. }) => {
+                        Ok(CoreEvent::Toast { level, message }) => {
                             needs_repaint = true;
-                            toast_update = Some(message);
+                            toast_updates.push((level, message));
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
                             needs_repaint = true;
@@ -159,29 +202,63 @@ impl BsshWorkspace {
                         Err(tokio::sync::broadcast::error::TryRecvError::Closed) => return,
                     }
                 }
-                if needs_repaint || toast_update.is_some() {
-                    let ok = this
-                        .update(cx, |ws, cx| {
-                            if let Some(msg) = toast_update.take() {
-                                ws.last_toast = Some(msg);
-                            }
-                            cx.notify();
-                        })
-                        .is_ok();
-                    if !ok {
+                let ui_animating = loop_wake.load(Ordering::Relaxed);
+                if !needs_repaint && toast_updates.is_empty() && !ui_animating {
+                    if this.upgrade().is_none() {
                         return;
                     }
-                } else if this.upgrade().is_none() {
+                    continue;
+                }
+                let ok = this
+                    .update(cx, |ws, cx| {
+                        let mut dirty = needs_repaint;
+                        for (level, msg) in toast_updates.drain(..) {
+                            ws.toasts.push(level, msg);
+                            dirty = true;
+                        }
+                        if ws.toasts.tick() {
+                            dirty = true;
+                        }
+                        ws.motion
+                            .dock_expand
+                            .set_target(if ws.dock_hovered { 1.0 } else { 0.0 });
+                        if ws.motion.tick(ws.core.effects.reduced_motion) {
+                            dirty = true;
+                        }
+                        let still_active = !ws.toasts.is_empty() || !ws.motion.is_idle();
+                        ws.animation_wake.store(still_active, Ordering::Relaxed);
+                        if dirty {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
                     return;
                 }
             }
         });
+
+        let onboarding_open = core.should_show_onboarding();
+        let onboarding_ssh_preview = core.ssh_config_preview();
+        let active_ws_name = core.active_workspace.clone();
 
         Self {
             core,
             focus_handle,
             sidebar_open: true,
             dock_hovered: false,
+            motion: MotionState::new(),
+            workspace_switcher_open: false,
+            new_workspace_field: TextFieldState::new("New workspace (e.g. prod-eu)..."),
+            new_workspace_focused: false,
+            onboarding_open,
+            onboarding_step: 0,
+            onboarding_workspace_field: TextFieldState::with_value(
+                active_ws_name,
+                "default or prod-eu-west",
+            ),
+            onboarding_ws_focused: false,
+            onboarding_ssh_preview,
             add_host_open: false,
             add_host_active_field: 0,
             add_host_fields: default_add_host_fields(),
@@ -196,17 +273,240 @@ impl BsshWorkspace {
             broadcast_prod_locked: true,
             wire_route_mode: false,
             selected_topology_node: None,
+            hovered_topology_node: None,
+            splits: LayoutSplits::default(),
+            active_resize: None,
+            last_viewport_width: 1440.0,
             selected_ai_index: 0,
             selected_replay_index: 0,
             replay_progress: 0.58,
             replay_playing: false,
             pqc_policy: PqcPolicy::Prefer,
-            last_toast: None,
+            toasts: ToastStack::new(),
             last_diagnosis: None,
             term_selection: None,
             selecting_terminal: None,
+            detached_windows: HashMap::new(),
+            animation_wake,
             _event_loop_task,
         }
+    }
+
+    /// Returns `true` when `session_id` is currently hosted in a detached popout window.
+    pub fn is_session_detached(&self, session_id: Uuid) -> bool {
+        self.detached_windows.contains_key(&session_id)
+    }
+
+    /// Detaches a live terminal session into its own native client-decorated GPU popout window.
+    pub fn detach_session(&mut self, session_id: Uuid, cx: &mut Context<Self>) {
+        if let Some(existing) = self.detached_windows.get(&session_id).copied() {
+            let _ = existing.update(cx, |det, window, cx| {
+                window.activate_window();
+                window.focus(&det.focus_handle, cx);
+                cx.notify();
+            });
+            return;
+        }
+
+        let Some(session) = self
+            .core
+            .sessions
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.id == session_id)
+        else {
+            self.push_toast_with_level(ToastLevel::Warning, "No active session to detach");
+            return;
+        };
+
+        let sessions = self.core.sessions.clone();
+        let bus = self.core.bus.clone();
+        let parent = cx.entity();
+        let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
+        let options = client_window_options(
+            bounds,
+            size(px(540.0), px(360.0)),
+            "dev.bayesian.ssh.v3.popout",
+        );
+
+        let title = session.title.clone();
+        let open_task = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| DetachedTerminalWindow::new(session_id, sessions, bus, parent, window, cx))
+        });
+
+        cx.spawn(async move |this, cx| match open_task.await {
+            Ok(handle) => {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.detached_windows.insert(session_id, handle);
+                    ws.push_toast_with_level(ToastLevel::Info, format!("Detached popout: {title}"));
+                    cx.notify();
+                });
+            }
+            Err(err) => {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.push_toast_with_level(
+                        ToastLevel::Error,
+                        format!("Failed to detach window: {err}"),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Reattaches a detached terminal session back into the main workspace and closes its popout.
+    pub fn reattach_session(
+        &mut self,
+        session_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handle) = self.detached_windows.remove(&session_id) {
+            let _ = handle.update(cx, |_det, popout_window, _cx| {
+                popout_window.remove_window();
+            });
+        }
+        self.core.set_active_session(session_id);
+        if !matches!(self.core.mode, WorkspaceMode::Canvas | WorkspaceMode::Focus) {
+            self.core.set_mode(WorkspaceMode::Canvas);
+        }
+        window.focus(&self.focus_handle, cx);
+        let title = self
+            .core
+            .sessions
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.title)
+            .unwrap_or_else(|| "session".to_string());
+        self.push_toast_with_level(ToastLevel::Success, format!("Reattached session: {title}"));
+    }
+
+    /// Cleans up tracking when a detached popout window is closed directly.
+    pub fn on_detached_window_closed(&mut self, session_id: Uuid) {
+        self.detached_windows.remove(&session_id);
+    }
+
+    /// Wakes the 60fps animation/toast ticker whenever a UI transition or toast begins.
+    #[inline]
+    pub fn wake_animations(&self) {
+        self.animation_wake.store(true, Ordering::Relaxed);
+    }
+
+    /// Clamps a saved pixel sidebar width against the live window viewport so panels never crush.
+    #[inline]
+    pub fn clamp_panel_width(&self, desired: f32, min_w: f32, reserve_other: f32) -> f32 {
+        let max_w = (self.last_viewport_width - reserve_other).max(min_w);
+        desired.clamp(min_w, max_w)
+    }
+
+    /// Toggles the top-left Workspace Switcher popover with smooth fade/slide motion.
+    pub fn toggle_workspace_switcher(&mut self) {
+        if self.workspace_switcher_open {
+            self.close_workspace_switcher();
+        } else {
+            self.core.refresh_workspaces();
+            self.core.set_overlay(OverlayKind::None);
+            self.add_host_open = false;
+            self.fleet_search_focused = false;
+            self.new_workspace_focused = false;
+            self.dock_hovered = false;
+            self.workspace_switcher_open = true;
+            self.motion.switcher_open.set_target(1.0);
+            self.wake_animations();
+        }
+    }
+
+    /// Smoothly closes the Workspace Switcher popover.
+    pub fn close_workspace_switcher(&mut self) {
+        self.workspace_switcher_open = false;
+        self.new_workspace_focused = false;
+        self.motion.switcher_open.set_target(0.0);
+        self.wake_animations();
+    }
+
+    /// Validates and creates a new isolated workspace from `new_workspace_field`.
+    pub fn submit_create_workspace(&mut self) {
+        let name = self.new_workspace_field.value.trim().to_string();
+        if name.is_empty() {
+            self.new_workspace_focused = true;
+            self.push_toast_with_level(ToastLevel::Warning, "Workspace name is required");
+            return;
+        }
+        match self.core.create_workspace(&name) {
+            Ok(()) => {
+                self.new_workspace_field.clear();
+                self.batch_selected_hosts.clear();
+                self.selected_topology_node = None;
+                self.hovered_topology_node = None;
+                self.close_workspace_switcher();
+            }
+            Err(err) => {
+                self.push_toast_with_level(
+                    ToastLevel::Error,
+                    format!("Invalid workspace name: {err}"),
+                );
+            }
+        }
+    }
+
+    /// Opens the 3-step Spatial Workstation Onboarding & Setup Guide.
+    pub fn open_onboarding(&mut self) {
+        self.core.refresh_workspaces();
+        self.onboarding_ssh_preview = self.core.ssh_config_preview();
+        self.onboarding_workspace_field.value = self.core.active_workspace.clone();
+        self.onboarding_workspace_field.cursor = self.onboarding_workspace_field.value.len();
+        self.onboarding_step = 0;
+        self.onboarding_ws_focused = false;
+        self.onboarding_open = true;
+        self.dock_hovered = false;
+        self.motion.dock_expand.set_target(0.0);
+        self.core.set_overlay(OverlayKind::None);
+        self.motion
+            .trigger_onboarding_step(self.core.effects.reduced_motion);
+        self.wake_animations();
+    }
+
+    /// Switches onboarding step with a smooth entrance reveal transition.
+    pub fn set_onboarding_step(&mut self, step: usize) {
+        let next = step.min(2);
+        if next != self.onboarding_step {
+            self.onboarding_step = next;
+            self.onboarding_ws_focused = false;
+            if next == 1 {
+                self.onboarding_ssh_preview = self.core.ssh_config_preview();
+            }
+            self.motion
+                .trigger_onboarding_step(self.core.effects.reduced_motion);
+            self.wake_animations();
+        }
+    }
+
+    /// Creates or switches to the workspace typed in Onboarding Step 1 if changed.
+    pub fn apply_onboarding_workspace_if_changed(&mut self) {
+        let desired = self.onboarding_workspace_field.value.trim().to_string();
+        if desired.is_empty() || desired == self.core.active_workspace {
+            return;
+        }
+        let exists = self.core.workspaces.iter().any(|w| w.name == desired);
+        let res = if exists {
+            self.core.switch_workspace(&desired)
+        } else {
+            self.core.create_workspace(&desired)
+        };
+        if let Err(err) = res {
+            self.push_toast_with_level(ToastLevel::Error, format!("Workspace setup failed: {err}"));
+        }
+    }
+
+    /// Completes onboarding, persists the completion marker, and enters the Spatial Canvas.
+    pub fn complete_onboarding(&mut self) {
+        self.apply_onboarding_workspace_if_changed();
+        self.core.mark_onboarding_completed();
+        self.onboarding_open = false;
+        self.onboarding_ws_focused = false;
+        self.core.set_mode(WorkspaceMode::Canvas);
     }
 
     /// Resets the Add Connection form, opens the modal, and focuses field 0 (Name).
@@ -215,7 +515,12 @@ impl BsshWorkspace {
         self.add_host_active_field = 0;
         self.add_host_open = true;
         self.fleet_search_focused = false;
+        self.dock_hovered = false;
+        self.close_workspace_switcher();
         self.core.set_overlay(OverlayKind::None);
+        self.motion
+            .trigger_overlay_enter(self.core.effects.reduced_motion);
+        self.wake_animations();
     }
 
     /// Validates and saves the Add Connection dialog inputs into SQLite via `AppCore`.
@@ -286,12 +591,19 @@ impl BsshWorkspace {
         }
     }
 
-    /// Toggles a floating overlay off if already active, otherwise opens it.
+    /// Toggles a floating overlay off if already active, otherwise opens it with motion reveal.
     pub fn toggle_overlay(&mut self, kind: OverlayKind) {
+        self.close_workspace_switcher();
+        self.dock_hovered = false;
         if self.core.overlay == kind {
             self.core.set_overlay(OverlayKind::None);
         } else {
             self.core.set_overlay(kind);
+            if kind != OverlayKind::None {
+                self.motion
+                    .trigger_overlay_enter(self.core.effects.reduced_motion);
+                self.wake_animations();
+            }
         }
     }
 
@@ -305,9 +617,16 @@ impl BsshWorkspace {
             .find(|s| s.id == active_id)
     }
 
-    /// Updates the subtle floating status toast message.
+    /// Pushes a quiet-luxury auto-dismissing in-app notification with inferred severity.
     pub fn push_toast(&mut self, message: impl Into<String>) {
-        self.last_toast = Some(message.into());
+        self.toasts.push_inferred(message);
+        self.wake_animations();
+    }
+
+    /// Pushes an in-app notification with an explicit `ToastLevel`.
+    pub fn push_toast_with_level(&mut self, level: ToastLevel, message: impl Into<String>) {
+        self.toasts.push(level, message);
+        self.wake_animations();
     }
 
     fn handle_key_down(
@@ -348,6 +667,54 @@ impl BsshWorkspace {
                         cx.notify();
                     }
                 }
+            }
+            return;
+        }
+
+        // 1b. Workspace Switcher new-workspace input routing
+        if self.workspace_switcher_open {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.close_workspace_switcher();
+                    cx.notify();
+                }
+                "enter" if self.new_workspace_focused => {
+                    self.submit_create_workspace();
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                }
+                _ if self.new_workspace_focused => {
+                    let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                    if self.new_workspace_field.handle_key(ks, clip) {
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 1c. Onboarding Studio keyboard routing
+        if self.onboarding_open {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.complete_onboarding();
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                }
+                "enter" if self.onboarding_ws_focused && self.onboarding_step == 0 => {
+                    self.apply_onboarding_workspace_if_changed();
+                    self.set_onboarding_step(1);
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                }
+                _ if self.onboarding_ws_focused && self.onboarding_step == 0 => {
+                    let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                    if self.onboarding_workspace_field.handle_key(ks, clip) {
+                        cx.notify();
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -424,9 +791,10 @@ impl BsshWorkspace {
         let diag = self.last_diagnosis.as_ref()?;
         let mut card = div()
             .id("workspace-diagnosis-card")
+            .occlude()
             .absolute()
-            .bottom(px(80.0))
-            .right(px(20.0))
+            .bottom(px(46.0))
+            .left(px(20.0))
             .w(px(400.0))
             .flex()
             .flex_col()
@@ -515,45 +883,20 @@ impl BsshWorkspace {
             WorkspaceMode::Settings => render_settings(self, tokens, cx),
         }
     }
-
-    fn render_toast(&self, tokens: &PaletteTokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let msg = self.last_toast.clone()?;
-        Some(
-            div()
-                .id("workspace-toast")
-                .absolute()
-                .top(px(66.0))
-                .right(px(20.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(9.0))
-                .bg(tokens.bg_elevated)
-                .border_1()
-                .border_color(tokens.tint(tokens.accent_sage, 0.42))
-                .shadow(shadow_island())
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.last_toast = None;
-                    cx.notify();
-                }))
-                .child(status_dot(tokens.accent_sage, 6.0))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(tokens.text_primary)
-                        .child(msg),
-                )
-                .into_any_element(),
-        )
-    }
 }
 
 impl Render for BsshWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport_w = window.viewport_size().width.as_f32();
+        if viewport_w > 100.0 {
+            self.last_viewport_width = viewport_w;
+        }
+        // Keep dock animation target and wakeup flag synchronized with any state mutation.
+        let desired_dock = if self.dock_hovered { 1.0 } else { 0.0 };
+        if (self.motion.dock_expand.target - desired_dock).abs() > f32::EPSILON {
+            self.motion.dock_expand.set_target(desired_dock);
+            self.wake_animations();
+        }
         let tokens = PaletteTokens::from_palette(self.core.palette());
 
         let stage = div()
@@ -563,6 +906,7 @@ impl Render for BsshWorkspace {
             .min_w_0()
             .min_h_0()
             .w_full()
+            .pb(px(DOCK_COLLAPSED_RESERVE_PX))
             .overflow_hidden()
             .child(self.render_stage(&tokens, cx));
 
@@ -604,6 +948,11 @@ impl Render for BsshWorkspace {
             }))
             .on_action(cx.listener(|this, _: &CloseActiveSession, window, cx| {
                 if let Some(sid) = this.core.active_session_id() {
+                    if let Some(handle) = this.detached_windows.remove(&sid) {
+                        let _ = handle.update(cx, |_det, popout_window, _cx| {
+                            popout_window.remove_window();
+                        });
+                    }
                     this.core.close_session_and_refocus(sid);
                     if this
                         .term_selection
@@ -612,6 +961,16 @@ impl Render for BsshWorkspace {
                         this.term_selection = None;
                     }
                     window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DetachActiveSession, window, cx| {
+                if let Some(sid) = this.core.active_session_id() {
+                    if this.is_session_detached(sid) {
+                        this.reattach_session(sid, window, cx);
+                    } else {
+                        this.detach_session(sid, cx);
+                    }
                     cx.notify();
                 }
             }))
@@ -634,6 +993,12 @@ impl Render for BsshWorkspace {
                         let idx = this.add_host_active_field.min(5);
                         paste_into_field(&mut this.add_host_fields[idx], text);
                         cx.notify();
+                    } else if this.workspace_switcher_open && this.new_workspace_focused {
+                        paste_into_field(&mut this.new_workspace_field, text);
+                        cx.notify();
+                    } else if this.onboarding_open && this.onboarding_ws_focused {
+                        paste_into_field(&mut this.onboarding_workspace_field, text);
+                        cx.notify();
                     } else if this.core.overlay == OverlayKind::Spotlight {
                         paste_into_field(&mut this.spotlight_field, text);
                         cx.notify();
@@ -651,18 +1016,24 @@ impl Render for BsshWorkspace {
             }))
             .on_action(cx.listener(|this, _: &CloseOverlay, _window, cx| {
                 let dismissed_ui = this.add_host_open
+                    || this.workspace_switcher_open
+                    || this.onboarding_open
                     || this.core.overlay != OverlayKind::None
                     || this.fleet_search_focused
-                    || this.last_toast.is_some()
+                    || !this.toasts.is_empty()
                     || this.last_diagnosis.is_some();
                 if this.add_host_open {
                     this.add_host_open = false;
+                } else if this.workspace_switcher_open {
+                    this.close_workspace_switcher();
+                } else if this.onboarding_open {
+                    this.complete_onboarding();
                 } else if this.core.overlay != OverlayKind::None {
                     this.core.set_overlay(OverlayKind::None);
                 } else if this.fleet_search_focused {
                     this.fleet_search_focused = false;
                 } else {
-                    this.last_toast = None;
+                    this.toasts.clear();
                     this.last_diagnosis = None;
                 }
                 if !dismissed_ui
@@ -709,6 +1080,7 @@ impl Render for BsshWorkspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ModeTrust, window, cx| {
+                this.core.refresh_local_ssh_keys();
                 this.core.set_mode(WorkspaceMode::Trust);
                 this.core.set_overlay(OverlayKind::None);
                 this.add_host_open = false;
@@ -750,8 +1122,43 @@ impl Render for BsshWorkspace {
             .size_full()
             .overflow_hidden()
             .bg(tokens.bg_base)
+            .border_1()
+            .border_color(tokens.island_border())
             .font_family(FONT_UI)
-            .text_color(tokens.text_primary);
+            .text_color(tokens.text_primary)
+            .when_some(self.active_resize, |el, drag| match drag.target.axis() {
+                ResizeAxis::Horizontal => el.cursor_col_resize(),
+                ResizeAxis::Vertical => el.cursor_row_resize(),
+            })
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                let Some(drag) = this.active_resize else {
+                    return;
+                };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.active_resize = None;
+                    cx.notify();
+                    return;
+                }
+                this.splits
+                    .apply_drag(drag, ev.position, window.viewport_size());
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    if this.active_resize.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    if this.active_resize.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            );
 
         if !tokens.is_light() && !self.core.effects.reduced_motion {
             root = root.child(
@@ -766,10 +1173,21 @@ impl Render for BsshWorkspace {
         root = root
             .child(render_top_bar(self, &tokens, cx))
             .child(stage)
+            // Place Wayland/X11 CSD resize edges beneath floating dock & overlays so the
+            // bottom-center Fitts's Law dock hover zone is never stolen by the 5px bottom edge.
+            .children(render_window_resize_edges("main-win-resize"))
             .child(render_dock(self, &tokens, cx));
+
+        if let Some(switcher) = render_workspace_switcher(self, &tokens, cx) {
+            root = root.child(switcher);
+        }
 
         if let Some(overlay) = render_active_overlay(self, &tokens, cx) {
             root = root.child(overlay);
+        }
+
+        if let Some(onboarding) = render_onboarding(self, &tokens, cx) {
+            root = root.child(onboarding);
         }
 
         if self.add_host_open {
@@ -780,8 +1198,8 @@ impl Render for BsshWorkspace {
             root = root.child(diag_card);
         }
 
-        if let Some(toast) = self.render_toast(&tokens, cx) {
-            root = root.child(toast);
+        if let Some(toast_stack) = render_toast_stack(self, &tokens, cx) {
+            root = root.child(toast_stack);
         }
 
         root
@@ -811,7 +1229,7 @@ fn paste_into_field(field: &mut TextFieldState, text: String) {
     let _ = field.handle_key(&ks, Some(text));
 }
 
-fn keystroke_to_terminal_bytes(ks: &Keystroke) -> Option<Vec<u8>> {
+pub(crate) fn keystroke_to_terminal_bytes(ks: &Keystroke) -> Option<Vec<u8>> {
     if ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift {
         let key = ks.key.as_str();
         if key.len() == 1 {
