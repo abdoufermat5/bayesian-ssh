@@ -1,0 +1,241 @@
+//! Bridge between framework-agnostic `bssh_gui_core::theme` types and `gpui`.
+//!
+//! Visual invariants ("Quiet Desaturated Architectural Luxury"):
+//! - 92% dark sculpted neutrals (`#090B0F`, `#11151C`, `#161C26`, `#222833`)
+//! - Crisp Alabaster Monochrome primary CTAs (`#E8ECF1` bg + `#0B0D11` text)
+//! - Muted Mineral Sage-Teal (`#67A89E`), Forest Sage (`#61A082`), Steel (`#7C9BB8`),
+//!   Warm Sand-Ochre (`#C2995E`), Clay-Rose (`#C47070`). Zero violet/pink.
+
+use bssh_gui_core::theme::{RgbaColor, ThemeId, ThemePalette};
+use gpui::{BoxShadow, Hsla, Rgba, point, px};
+
+/// Default UI sans font family.
+pub const FONT_UI: &str = "Inter";
+
+/// Default GPU terminal monospace font family.
+pub const FONT_MONO: &str = "JetBrains Mono";
+
+/// Converts a core `RgbaColor` into a `gpui::Rgba`.
+#[inline]
+pub fn to_gpui(c: RgbaColor) -> Rgba {
+    let (r, g, b, a) = c.as_f32_rgba();
+    Rgba { r, g, b, a }
+}
+
+/// Converts a core `RgbaColor` into a `gpui::Hsla`.
+#[inline]
+pub fn to_hsla(c: RgbaColor) -> Hsla {
+    to_gpui(c).into()
+}
+
+/// Returns a copy of a `gpui::Rgba` with an overridden alpha in `0.0..=1.0`.
+#[inline]
+pub fn with_alpha(c: Rgba, alpha: f32) -> Rgba {
+    c.alpha(alpha)
+}
+
+/// Constructs a `gpui::Rgba` from a packed `0xRRGGBB` literal and alpha in `0.0..=1.0`.
+#[inline]
+pub fn hex_alpha(hex: u32, alpha: f32) -> Rgba {
+    let r = ((hex >> 16) & 0xff) as f32 / 255.0;
+    let g = ((hex >> 8) & 0xff) as f32 / 255.0;
+    let b = (hex & 0xff) as f32 / 255.0;
+    Rgba {
+        r,
+        g,
+        b,
+        a: alpha.clamp(0.0, 1.0),
+    }
+}
+
+/// Pre-converted GPU palette tokens derived from a `ThemePalette`.
+#[derive(Clone, Copy, Debug)]
+pub struct PaletteTokens {
+    pub bg_base: Rgba,
+    pub bg_surface: Rgba,
+    pub bg_elevated: Rgba,
+    pub bg_glass: Rgba,
+    pub border_subtle: Rgba,
+    pub border_strong: Rgba,
+    pub text_primary: Rgba,
+    pub text_secondary: Rgba,
+    pub text_muted: Rgba,
+    pub cta_bg: Rgba,
+    pub cta_fg: Rgba,
+    pub accent_sage: Rgba,
+    pub accent_steel: Rgba,
+    pub status_ok: Rgba,
+    pub status_warn: Rgba,
+    pub status_err: Rgba,
+    pub ai_amber: Rgba,
+    pub aurora_tint: Rgba,
+    pub aurora_opacity: f32,
+}
+
+impl PaletteTokens {
+    /// Builds GPU-ready color tokens from a `bssh_gui_core::theme::ThemePalette`.
+    pub fn from_palette(p: ThemePalette) -> Self {
+        Self {
+            bg_base: to_gpui(p.bg_base),
+            bg_surface: to_gpui(p.bg_surface),
+            bg_elevated: to_gpui(p.bg_elevated),
+            bg_glass: to_gpui(p.bg_glass),
+            border_subtle: to_gpui(p.border_subtle),
+            border_strong: to_gpui(p.border_strong),
+            text_primary: to_gpui(p.text_primary),
+            text_secondary: to_gpui(p.text_secondary),
+            text_muted: to_gpui(p.text_muted),
+            cta_bg: to_gpui(p.cta_bg),
+            cta_fg: to_gpui(p.cta_fg),
+            accent_sage: to_gpui(p.accent_sage),
+            accent_steel: to_gpui(p.accent_steel),
+            status_ok: to_gpui(p.status_ok),
+            status_warn: to_gpui(p.status_warn),
+            status_err: to_gpui(p.status_err),
+            ai_amber: to_gpui(p.ai_amber),
+            aurora_tint: to_gpui(p.aurora_tint),
+            aurora_opacity: p.aurora_opacity,
+        }
+    }
+
+    /// Subtle translucent hover background matching the active surface family.
+    #[inline]
+    pub fn hover_wash(&self) -> Rgba {
+        with_alpha(self.text_primary, 0.06)
+    }
+
+    /// Subtle specular rim highlight for floating islands and glass cards.
+    #[inline]
+    pub fn specular_rim(&self) -> Rgba {
+        with_alpha(self.text_primary, 0.09)
+    }
+
+    /// Translucent overlay scrim used behind Spotlight, Tunnels, Snippets, and Pair Ops.
+    #[inline]
+    pub fn scrim(&self) -> Rgba {
+        hex_alpha(0x05070A, 0.62)
+    }
+
+    /// Soft tinted fill for semantic badges (sage, ok, warn, err, amber, steel).
+    #[inline]
+    pub fn tint(&self, color: Rgba, alpha: f32) -> Rgba {
+        with_alpha(color, alpha)
+    }
+
+    /// Terminal canvas fill slightly recessed beneath elevated glass chrome.
+    #[inline]
+    pub fn terminal_bg(&self) -> Rgba {
+        with_alpha(self.bg_base, 0.88)
+    }
+}
+
+/// Elevation shadow for sculpted floating top islands and the adaptive dock.
+pub fn shadow_island() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: hex_alpha(0x000000, 0.42).into(),
+            offset: point(px(0.0), px(12.0)),
+            blur_radius: px(32.0),
+            spread_radius: px(-8.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: hex_alpha(0xFFFFFF, 0.05).into(),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(0.0),
+            spread_radius: px(0.0),
+            inset: true,
+        },
+    ]
+}
+
+/// Elevation shadow for cards seated on the Spatial Canvas.
+pub fn shadow_card() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: hex_alpha(0x000000, 0.28).into(),
+        offset: point(px(0.0), px(6.0)),
+        blur_radius: px(18.0),
+        spread_radius: px(-6.0),
+        inset: false,
+    }]
+}
+
+/// Display metadata and swatch preview colors for the 5 curated architectural themes.
+#[derive(Clone, Copy, Debug)]
+pub struct ThemeChoice {
+    pub id: ThemeId,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub swatches: [u32; 4],
+}
+
+/// Ordered catalog of the 5 quiet-luxury themes shown in Settings (Penpot 06.C).
+pub const THEME_CHOICES: [ThemeChoice; 5] = [
+    ThemeChoice {
+        id: ThemeId::AetherNight,
+        label: "Aether Night",
+        description: "Obsidian slate, mineral sage-teal, crisp alabaster CTAs.",
+        swatches: [0x090B0F, 0x161C26, 0x67A89E, 0xE8ECF1],
+    },
+    ThemeChoice {
+        id: ThemeId::TactileCarbon,
+        label: "Tactile Carbon",
+        description: "Matte graphite decks with restrained steel telemetry.",
+        swatches: [0x0D0F12, 0x1B1F26, 0x7C9BB8, 0xDCE1E8],
+    },
+    ThemeChoice {
+        id: ThemeId::AtelierPorcelain,
+        label: "Atelier Porcelain",
+        description: "Warm architectural paper light mode with ink contrast.",
+        swatches: [0xF2F3F5, 0xE3E6EC, 0x4E857C, 0x12161E],
+    },
+    ThemeChoice {
+        id: ThemeId::ObsidianMono,
+        label: "Obsidian Mono",
+        description: "Pure monochrome charcoal with hairline specular rims.",
+        swatches: [0x07080A, 0x14171D, 0x9AA3AF, 0xF0F2F5],
+    },
+    ThemeChoice {
+        id: ThemeId::NordicBrass,
+        label: "Nordic Brass",
+        description: "Deep fjord basalt tempered with warm sand-ochre.",
+        swatches: [0x0C0F12, 0x191F24, 0xC2995E, 0xEAE6DE],
+    },
+];
+
+/// Returns the human-readable label for a `ThemeId`.
+pub fn theme_label(id: ThemeId) -> &'static str {
+    THEME_CHOICES
+        .iter()
+        .find(|choice| choice.id == id)
+        .map(|choice| choice.label)
+        .unwrap_or("Aether Night")
+}
+
+/// Post-Quantum Cryptography enforcement policy exposed in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PqcPolicy {
+    Prefer,
+    Require,
+    WarnClassical,
+}
+
+impl PqcPolicy {
+    pub const ALL: [PqcPolicy; 3] = [Self::Prefer, Self::Require, Self::WarnClassical];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prefer => "Prefer",
+            Self::Require => "Require",
+            Self::WarnClassical => "WarnClassical",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Prefer => "Negotiate ML-KEM-768 + X25519 when offered; allow fallback silently.",
+            Self::Require => "Refuse classical-only SSH handshakes; fail closed without PQC.",
+            Self::WarnClassical => "Connect to legacy hosts but surface an ochre CL warning pill.",
+        }
+    }
+}

@@ -1,8 +1,11 @@
 [workspace]
 members = [
     "crates/ai-jail",
+    "crates/bssh-mux",
     "crates/cli",
     "crates/gui",
+    "crates/gui-core",
+    "crates/gui-gpui",
     "crates/teams-proto",
 ]
 default-members = ["crates/cli"]

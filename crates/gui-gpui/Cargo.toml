@@ -1,0 +1,41 @@
+[package]
+name = "bayesian-ssh-gpui"
+version = "3.0.0-alpha.1"
+edition = "2024"
+authors = ["Abdoufermat5"]
+description = "Bayesian SSH v3 native GPU-accelerated Spatial Canvas workstation (GPUI + alacritty_terminal)"
+license = "MIT"
+repository = "https://github.com/abdoufermat5/bayesian-ssh"
+publish = false
+
+[lib]
+name = "bayesian_ssh_gpui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bayesian-ssh-gpui"
+path = "src/main.rs"
+
+[dependencies]
+bssh-gui-core = { path = "../gui-core" }
+bayesian-ssh = { path = "../cli" }
+bssh-teams-proto = { version = "0.1.0", path = "../teams-proto" }
+
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+alacritty_terminal = "0.26.0"
+
+tokio = { version = "1.0", features = ["full"] }
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.0", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dirs = "5.0"
+smallvec = "1"
+futures-util = "0.3"
+
+[lints]
+workspace = true
