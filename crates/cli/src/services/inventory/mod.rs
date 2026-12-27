@@ -8,10 +8,13 @@ use std::time::{Duration, Instant};
 pub mod ansible;
 pub mod aws;
 pub mod cloud_providers;
+pub mod docker;
 pub mod gcp;
+pub mod proxmox;
 pub mod ssh_config;
 pub mod sync;
 pub mod tailscale;
+pub mod vmware;
 
 /// How long a provider command may run before it is killed.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
@@ -33,6 +36,9 @@ pub fn provider_for(kind: SourceKind) -> Box<dyn InventoryProvider> {
         SourceKind::Azure => Box::new(cloud_providers::AzureProvider),
         SourceKind::Hetzner => Box::new(cloud_providers::HetznerProvider),
         SourceKind::DigitalOcean => Box::new(cloud_providers::DigitalOceanProvider),
+        SourceKind::Proxmox => Box::new(proxmox::ProxmoxProvider),
+        SourceKind::Vmware => Box::new(vmware::VmwareProvider),
+        SourceKind::Docker => Box::new(docker::DockerProvider),
         SourceKind::Team => Box::new(TeamProvider),
     }
 }

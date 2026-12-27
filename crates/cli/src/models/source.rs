@@ -18,6 +18,9 @@ pub enum SourceKind {
     Azure,
     Hetzner,
     DigitalOcean,
+    Proxmox,
+    Vmware,
+    Docker,
     /// A bssh Teams vault; synced by `bssh teams sync`, not `bssh source sync`.
     Team,
 }
@@ -35,6 +38,9 @@ impl SourceKind {
             Self::Azure => "azure",
             Self::Hetzner => "hetzner",
             Self::DigitalOcean => "digitalocean",
+            Self::Proxmox => "proxmox",
+            Self::Vmware => "vmware",
+            Self::Docker => "docker",
             Self::Team => "team",
         }
     }
@@ -61,9 +67,12 @@ impl FromStr for SourceKind {
             "azure" => Ok(Self::Azure),
             "hetzner" | "hcloud" => Ok(Self::Hetzner),
             "digitalocean" | "do" => Ok(Self::DigitalOcean),
+            "proxmox" | "pve" => Ok(Self::Proxmox),
+            "vmware" | "vsphere" | "vcenter" => Ok(Self::Vmware),
+            "docker" | "podman" => Ok(Self::Docker),
             "team" => Ok(Self::Team),
             other => Err(format!(
-                "unknown source kind '{}' (expected ssh-config, ansible, tailscale, aws, gcp, terraform, kubernetes, azure, hetzner or digitalocean)",
+                "unknown source kind '{}' (expected ssh-config, ansible, tailscale, aws, gcp, terraform, kubernetes, azure, hetzner, digitalocean, proxmox, vmware or docker)",
                 other
             )),
         }

@@ -264,6 +264,19 @@ fn add(request: AddRequest, config: &AppConfig) -> Result<()> {
                 source_config.insert("address".into(), json!(address));
             }
         }
+        SourceKind::Proxmox | SourceKind::Vmware => {
+            if let Some(address) = &request.address {
+                source_config.insert("endpoint".into(), json!(address));
+            }
+        }
+        SourceKind::Docker => {
+            if let Some(path) = &request.path {
+                source_config.insert("socket".into(), json!(path));
+            }
+            if let Some(address) = &request.address {
+                source_config.insert("ssh_host".into(), json!(address));
+            }
+        }
         SourceKind::Team => unreachable!("rejected above"),
     }
     if let Some(user) = &request.user {
@@ -327,6 +340,8 @@ fn ensure_flags_allowed(kind: SourceKind, request: &AddRequest) -> Result<()> {
         SourceKind::Azure | SourceKind::Hetzner | SourceKind::DigitalOcean => {
             &["address", "user", "bastion", "bastion-user"]
         }
+        SourceKind::Proxmox | SourceKind::Vmware => &["address", "user", "bastion", "bastion-user"],
+        SourceKind::Docker => &["path", "address", "user", "bastion", "bastion-user"],
     };
 
     for (flag, present) in provided {
