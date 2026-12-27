@@ -179,13 +179,24 @@ impl BsshWorkspace {
                 paste_into_field(&mut self.fleet_search_field, text);
                 return true;
             }
-            if self.fleet_sources_open
-                && let Some(idx) = self.source_active_field
+            if self.bulk_bastion_open
+                && let Some(idx) = self.bulk_bastion_active
             {
                 let field = if idx == 0 {
+                    &mut self.bulk_bastion_field
+                } else {
+                    &mut self.bulk_bastion_user_field
+                };
+                paste_into_field(field, text);
+                return true;
+            }
+            if self.fleet_sources_open
+                && let Some(active_key) = self.source_active_key.clone()
+            {
+                let field = if active_key == "__name__" {
                     &mut self.source_name_field
                 } else {
-                    &mut self.source_config_field
+                    self.source_form_fields.entry(active_key).or_default()
                 };
                 paste_into_field(field, text);
                 return true;
@@ -279,8 +290,14 @@ impl BsshWorkspace {
             self.fleet_search_focused = false;
             return true;
         }
-        if self.source_active_field.is_some() {
-            self.source_active_field = None;
+        if self.bulk_bastion_active.is_some() {
+            self.bulk_bastion_active = None;
+            self.bulk_bastion_open = false;
+            return true;
+        }
+        if self.source_active_key.is_some() {
+            self.source_active_key = None;
+            self.source_pending_remove = None;
             return true;
         }
         if self.batch_cmd_focused {
@@ -331,7 +348,10 @@ impl BsshWorkspace {
         self.add_host_open = false;
         self.editing_host_id = None;
         self.fleet_search_focused = false;
-        self.source_active_field = None;
+        self.source_active_key = None;
+        self.source_pending_remove = None;
+        self.bulk_bastion_open = false;
+        self.bulk_bastion_active = None;
         self.batch_cmd_focused = false;
         self.sftp_mkdir_focused = false;
         self.sftp_path_focused = false;

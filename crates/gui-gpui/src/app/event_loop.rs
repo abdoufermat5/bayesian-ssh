@@ -130,8 +130,12 @@ pub(super) fn spawn_event_loop(
                         dirty = true;
                     }
 
-                    // Drain completed PQC fleet scans, tunnel statuses, and Pair Ops peers.
+                    // Drain completed PQC fleet scans, tunnel statuses, source sync/tests, and Pair Ops peers.
                     if ws.core.poll_background_updates() {
+                        dirty = true;
+                    }
+                    if ws.source_testing && ws.core.last_source_test.is_some() {
+                        ws.source_testing = false;
                         dirty = true;
                     }
 

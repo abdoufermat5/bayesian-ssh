@@ -34,19 +34,47 @@ pub fn pqc_badge(badge: &PqcBadge, tokens: &PaletteTokens) -> AnyElement {
         .into_any_element()
 }
 
-/// Source infrastructure badge (`SSH`, `PVE`, `vSphere`, `K8s`, `Docker`, `AWS SSM`).
+/// Source infrastructure badge for all 14 inventory provider kinds.
 pub fn source_badge(source: &str, tokens: &PaletteTokens) -> AnyElement {
-    let upper = source.to_ascii_uppercase();
+    let upper = source.trim().to_ascii_uppercase();
     let (display, accent) = if upper.contains("PVE") || upper.contains("PROXMOX") {
         ("PVE", tokens.accent_sage)
-    } else if upper.contains("VSPHERE") || upper.contains("VMWARE") {
+    } else if upper.contains("VSPHERE")
+        || upper.contains("VMWARE")
+        || upper.contains("VCENTER")
+        || upper.contains("ESXI")
+    {
         ("vSphere", tokens.accent_steel)
+    } else if upper.contains("SSM") {
+        ("AWS SSM", tokens.ai_amber)
+    } else if upper.contains("AWS") || upper == "EC2" {
+        ("AWS", tokens.ai_amber)
+    } else if upper.contains("GCP") || upper.contains("GCE") {
+        ("GCP", tokens.accent_steel)
+    } else if upper.contains("AZURE") {
+        ("Azure", tokens.accent_steel)
+    } else if upper.contains("HETZNER") || upper.contains("HCLOUD") {
+        ("Hetzner", tokens.ai_amber)
+    } else if upper.contains("DIGITALOCEAN") || upper == "DO" {
+        ("DO", tokens.accent_steel)
     } else if upper.contains("K8S") || upper.contains("KUBERNETES") {
         ("K8s", tokens.accent_steel)
-    } else if upper.contains("DOCKER") {
+    } else if upper.contains("DOCKER") || upper.contains("PODMAN") {
         ("Docker", tokens.accent_sage)
-    } else if upper.contains("SSM") || upper.contains("AWS") {
-        ("AWS SSM", tokens.ai_amber)
+    } else if upper.contains("TAILSCALE") || upper == "TS" {
+        ("TS", tokens.accent_sage)
+    } else if upper.contains("ANSIBLE") {
+        ("Ansible", tokens.ai_amber)
+    } else if upper.contains("TERRAFORM") || upper == "TF" {
+        ("TF", tokens.accent_steel)
+    } else if upper.contains("SSH CONFIG")
+        || upper.contains("SSH-CONFIG")
+        || upper.contains("SSH_CONFIG")
+        || upper.contains("SSH CFG")
+    {
+        ("SSH Cfg", tokens.text_secondary)
+    } else if upper.contains("TEAM") {
+        ("Team", tokens.accent_sage)
     } else {
         ("SSH", tokens.text_secondary)
     };

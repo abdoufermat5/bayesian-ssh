@@ -71,7 +71,11 @@ impl BsshWorkspace {
                 self.batch_selected_hosts.clear();
                 self.batch_cmd_focused = false;
                 self.fleet_tag_filter = None;
-                self.source_active_field = None;
+                self.source_active_key = None;
+                self.source_pending_remove = None;
+                self.source_testing = false;
+                self.bulk_bastion_open = false;
+                self.bulk_bastion_active = None;
                 self.selected_topology_node = None;
                 self.hovered_topology_node = None;
                 self.selected_ai_index = 0;

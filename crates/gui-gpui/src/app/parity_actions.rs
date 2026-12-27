@@ -4,6 +4,7 @@
 use bssh_gui_core::app_core::ConnectionInput;
 use bssh_gui_core::events::{OverlayKind, ToastLevel, WorkspaceMode};
 use bssh_gui_core::settings_store::WorkspacePreset;
+use gpui::Context;
 use uuid::Uuid;
 
 use super::BsshWorkspace;
@@ -22,6 +23,10 @@ impl BsshWorkspace {
         self.add_host_route_mode = 0;
         self.add_host_forward_agent = false;
         self.add_host_use_kerberos = false;
+        self.add_host_jump_via_hypervisor = false;
+        self.add_host_local_overrides.clear();
+        self.add_host_is_synced = false;
+        self.add_host_hypervisor_node = None;
         self.add_host_open = true;
         self.fleet_search_focused = false;
         self.dock_hovered = false;
@@ -32,11 +37,32 @@ impl BsshWorkspace {
         self.wake_animations();
     }
 
-    /// Pre-populates all 8 fields, route mode, and auth toggles from the stored SQLite connection.
+    /// Closes the Add/Edit Connection modal and clears synced-host edit metadata.
+    pub fn close_add_host_modal(&mut self) {
+        self.add_host_open = false;
+        self.editing_host_id = None;
+        self.add_host_jump_via_hypervisor = false;
+        self.add_host_local_overrides.clear();
+        self.add_host_is_synced = false;
+        self.add_host_hypervisor_node = None;
+    }
+
+    /// Pre-populates all 8 fields, route mode, auth toggles, and sync metadata from SQLite.
     pub fn open_edit_host_modal(&mut self, host_id: Uuid) {
         if let Some(conn) = self.core.get_connection(host_id) {
             let route_mode = detect_route_mode(&conn.host, conn.bastion.as_deref());
             self.editing_host_id = Some(host_id);
+            self.add_host_is_synced = conn.source_id.is_some();
+            self.add_host_local_overrides = conn.local_overrides.clone();
+            self.add_host_jump_via_hypervisor = conn
+                .provider_meta
+                .as_ref()
+                .is_some_and(|m| m.jump_via_hypervisor);
+            self.add_host_hypervisor_node = conn
+                .provider_meta
+                .as_ref()
+                .and_then(|m| m.node_host.clone().or_else(|| m.node.clone()))
+                .filter(|s| !s.trim().is_empty());
             self.add_host_fields = [
                 TextFieldState::with_value("prod-api-01", conn.name),
                 TextFieldState::with_value("10.0.1.42 or host.example.com", conn.host),
@@ -57,6 +83,17 @@ impl BsshWorkspace {
             let (host, user, port) = parse_ssh_uri_parts(&item.host_uri);
             let route_mode = detect_route_mode(&host, item.bastion.as_deref());
             self.editing_host_id = Some(host_id);
+            self.add_host_is_synced = item.source_id.is_some();
+            self.add_host_local_overrides = item.local_overrides.clone();
+            self.add_host_jump_via_hypervisor = item
+                .provider_meta
+                .as_ref()
+                .is_some_and(|m| m.jump_via_hypervisor);
+            self.add_host_hypervisor_node = item
+                .provider_meta
+                .as_ref()
+                .and_then(|m| m.node_host.clone().or_else(|| m.node.clone()))
+                .filter(|s| !s.trim().is_empty());
             self.add_host_fields = [
                 TextFieldState::with_value("prod-api-01", item.name),
                 TextFieldState::with_value("10.0.1.42 or host.example.com", host),
@@ -129,7 +166,7 @@ impl BsshWorkspace {
         let raw_key = self.add_host_fields[4].value.trim();
         let key_path = (!raw_key.is_empty()).then(|| raw_key.to_string());
 
-        let (bastion, bastion_user) = if self.add_host_route_mode <= 1 {
+        let (bastion, bastion_user) = if self.add_host_route_mode <= 1 || self.add_host_is_synced {
             let b = self.add_host_fields[5].value.trim();
             let bu = self.add_host_fields[6].value.trim();
             (
@@ -159,6 +196,11 @@ impl BsshWorkspace {
             tags,
             forward_agent: self.add_host_forward_agent,
             use_kerberos: self.add_host_use_kerberos,
+            jump_via_hypervisor: if self.add_host_is_synced {
+                Some(self.add_host_jump_via_hypervisor)
+            } else {
+                None
+            },
         };
 
         let editing = self.editing_host_id;
@@ -169,8 +211,7 @@ impl BsshWorkspace {
 
         match result {
             Ok(item) => {
-                self.add_host_open = false;
-                self.editing_host_id = None;
+                self.close_add_host_modal();
                 self.add_host_fields = default_add_host_fields();
                 self.add_host_route_mode = 0;
                 self.add_host_forward_agent = false;
@@ -188,6 +229,30 @@ impl BsshWorkspace {
                 false
             }
         }
+    }
+
+    /// Opens a host's out-of-band console URI and switches to Terminal Focus mode.
+    pub fn connect_host_console(&mut self, host_id: Uuid, cx: &mut Context<Self>) {
+        let host_name = self
+            .core
+            .fleet
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| h.name.clone())
+            .unwrap_or_else(|| "host".to_string());
+        match self.core.connect_fleet_item_console(host_id) {
+            Ok(_) => {
+                self.core.set_mode(WorkspaceMode::Focus);
+                self.push_toast(format!("Opened console for {host_name}"));
+            }
+            Err(err) => {
+                self.push_toast_with_level(
+                    ToastLevel::Error,
+                    format!("Console failed ({host_name}): {err}"),
+                );
+            }
+        }
+        cx.notify();
     }
 
     /// Backwards-compatible alias for [`Self::submit_add_host_form`].
@@ -222,7 +287,8 @@ impl BsshWorkspace {
         }
         if !self.core.settings.modules.cloud_sources {
             self.fleet_sources_open = false;
-            self.source_active_field = None;
+            self.source_active_key = None;
+            self.source_pending_remove = None;
         }
         if !self.core.settings.modules.teams && self.trust_tab == 3 {
             self.trust_tab = 0;

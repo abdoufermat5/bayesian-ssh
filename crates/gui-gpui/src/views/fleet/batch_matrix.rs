@@ -112,7 +112,8 @@ pub(super) fn render_batch_panel(
             .on_click(cx.listener(|this, _ev, window, cx| {
                 this.batch_cmd_focused = true;
                 this.fleet_search_focused = false;
-                this.source_active_field = None;
+                this.source_active_key = None;
+                this.bulk_bastion_active = None;
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             })),

@@ -138,6 +138,74 @@ impl BsshWorkspace {
     }
 
     fn route_fleet_field_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if self.bulk_bastion_open
+            && let Some(idx) = self.bulk_bastion_active
+        {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.bulk_bastion_open = false;
+                    self.bulk_bastion_active = None;
+                    cx.notify();
+                }
+                "tab" => {
+                    self.bulk_bastion_active = Some(if idx == 0 { 1 } else { 0 });
+                    cx.notify();
+                }
+                "enter" => {
+                    let bastion = {
+                        let trimmed = self.bulk_bastion_field.value.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        }
+                    };
+                    let bastion_user = {
+                        let trimmed = self.bulk_bastion_user_field.value.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        }
+                    };
+                    let ids = self.batch_selected_hosts.clone();
+                    match self.core.bulk_set_bastion(
+                        &ids,
+                        bastion.as_deref(),
+                        bastion_user.as_deref(),
+                    ) {
+                        Ok(count) => {
+                            let label = bastion.as_deref().unwrap_or("direct");
+                            self.push_toast_with_level(
+                                ToastLevel::Success,
+                                format!("Updated bastion ({label}) for {count} host(s)"),
+                            );
+                        }
+                        Err(err) => {
+                            self.push_toast_with_level(
+                                ToastLevel::Error,
+                                format!("Bulk bastion update failed: {err}"),
+                            );
+                        }
+                    }
+                    self.bulk_bastion_open = false;
+                    self.bulk_bastion_active = None;
+                    cx.notify();
+                }
+                _ => {
+                    let clip = clipboard_for_paste(ks, cx);
+                    let field = if idx == 0 {
+                        &mut self.bulk_bastion_field
+                    } else {
+                        &mut self.bulk_bastion_user_field
+                    };
+                    if field.handle_key(ks, clip) {
+                        cx.notify();
+                    }
+                }
+            }
+            return true;
+        }
         if self.fleet_search_focused {
             if ks.key == "escape" {
                 self.fleet_search_focused = false;
@@ -151,25 +219,42 @@ impl BsshWorkspace {
             return true;
         }
         if self.fleet_sources_open
-            && let Some(idx) = self.source_active_field
+            && let Some(active_key) = self.source_active_key.clone()
         {
             match ks.key.as_str() {
                 "escape" => {
-                    self.source_active_field = None;
+                    self.source_active_key = None;
+                    self.source_pending_remove = None;
                     cx.notify();
                 }
                 "tab" => {
-                    self.source_active_field = Some(if idx == 0 { 1 } else { 0 });
+                    let keys = crate::views::fleet::sources_panel::visible_source_field_keys(self);
+                    if !keys.is_empty() {
+                        let cur = keys.iter().position(|k| k == &active_key).unwrap_or(0);
+                        let next = if ks.modifiers.shift {
+                            (cur + keys.len() - 1) % keys.len()
+                        } else {
+                            (cur + 1) % keys.len()
+                        };
+                        self.source_active_key = Some(keys[next].clone());
+                    }
+                    cx.notify();
+                }
+                "enter" => {
+                    crate::views::fleet::sources_panel::submit_source_form(self);
                     cx.notify();
                 }
                 _ => {
                     let clip = clipboard_for_paste(ks, cx);
-                    let field = if idx == 0 {
-                        &mut self.source_name_field
+                    let handled = if active_key == "__name__" {
+                        self.source_name_field.handle_key(ks, clip)
                     } else {
-                        &mut self.source_config_field
+                        self.source_form_fields
+                            .entry(active_key)
+                            .or_default()
+                            .handle_key(ks, clip)
                     };
-                    if field.handle_key(ks, clip) {
+                    if handled {
                         cx.notify();
                     }
                 }
