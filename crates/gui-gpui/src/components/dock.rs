@@ -1,23 +1,24 @@
-//! Quiet 26px bottom studio status bar (replaces the old collapsed Focus/Unfocus dock trap).
+//! Whisper-quiet 24px bottom studio status bar with crisp 12px vector SVG iconography.
 //!
 //! Displays active session telemetry, OSC 7 working directory, PQC posture, Broadcast / Pair Ops
-//! live state, and active theme without ever hiding navigation or trapping focus.
+//! live state, and active theme shortcut.
 
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
 use bssh_gui_core::pair_ops::PeerRole;
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
-use crate::components::badges::{pqc_badge, status_dot};
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, theme_label};
+use crate::components::badges::pqc_badge;
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, theme_label};
 
-/// Renders the whisper-quiet 26px bottom status bar.
+/// Renders the whisper-quiet 24px bottom status bar.
 pub fn render_dock(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
     let active = ws.active_session();
+    let has_session = active.is_some();
     let session_title = active
         .as_ref()
         .map(|s| s.title.clone())
@@ -48,7 +49,7 @@ pub fn render_dock(
     } else if pair_state.active {
         "Pair: RO"
     } else {
-        "Pair: Off"
+        "Pair"
     };
     let pair_color = if pair_write {
         tokens.ai_amber
@@ -64,15 +65,27 @@ pub fn render_dock(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .min_w_0()
-        .child(status_dot(tokens.accent_sage, 5.5))
+        .child(icon(
+            "terminal",
+            12.0,
+            if has_session {
+                tokens.accent_sage
+            } else {
+                tokens.text_muted
+            },
+        ))
         .child(
             div()
                 .font_family(FONT_MONO)
-                .text_size(px(11.0))
+                .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(tokens.text_primary)
+                .text_color(if has_session {
+                    tokens.text_primary
+                } else {
+                    tokens.text_muted
+                })
                 .whitespace_nowrap()
                 .child(session_title),
         )
@@ -81,11 +94,20 @@ pub fn render_dock(
     if !cwd.is_empty() {
         left = left.child(
             div()
-                .font_family(FONT_MONO)
-                .text_size(px(10.5))
-                .text_color(tokens.text_muted)
-                .truncate()
-                .child(cwd),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .min_w_0()
+                .child(icon("folder", 11.5, tokens.text_muted))
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.5))
+                        .text_color(tokens.text_muted)
+                        .truncate()
+                        .child(cwd),
+                ),
         );
     }
 
@@ -93,7 +115,7 @@ pub fn render_dock(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .flex_shrink_0();
 
     if broadcast_on {
@@ -101,10 +123,11 @@ pub fn render_dock(
             div()
                 .id("status-broadcast-pill")
                 .flex()
+                .flex_row()
                 .items_center()
                 .gap(px(4.0))
                 .px(px(6.0))
-                .py(px(1.5))
+                .py(px(1.0))
                 .rounded(px(4.0))
                 .bg(tokens.tint(tokens.ai_amber, 0.14))
                 .cursor_pointer()
@@ -112,14 +135,14 @@ pub fn render_dock(
                     this.core.set_broadcast_active(false);
                     cx.notify();
                 }))
-                .child(status_dot(tokens.ai_amber, 5.0))
+                .child(icon("radio", 11.5, tokens.ai_amber))
                 .child(
                     div()
                         .font_family(FONT_MONO)
                         .text_size(px(10.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(tokens.ai_amber)
-                        .child("BROADCAST ON"),
+                        .child("BROADCAST"),
                 ),
         );
     }
@@ -129,22 +152,24 @@ pub fn render_dock(
             div()
                 .id("status-pair-btn")
                 .flex()
+                .flex_row()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(4.5))
                 .px(px(6.0))
-                .py(px(2.0))
+                .py(px(1.5))
                 .rounded(px(4.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_wash))
                 .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.add_host_open = false;
                     this.toggle_overlay(OverlayKind::PairOps);
                     cx.notify();
                 }))
-                .child(status_dot(pair_color, 5.0))
+                .child(icon("users", 12.0, pair_color))
                 .child(
                     div()
                         .font_family(FONT_MONO)
-                        .text_size(px(10.5))
+                        .text_size(px(10.0))
                         .text_color(pair_color)
                         .child(pair_label),
                 ),
@@ -153,10 +178,11 @@ pub fn render_dock(
             div()
                 .id("status-pqc-btn")
                 .flex()
+                .flex_row()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(4.5))
                 .px(px(6.0))
-                .py(px(2.0))
+                .py(px(1.5))
                 .rounded(px(4.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_wash))
@@ -164,11 +190,11 @@ pub fn render_dock(
                     this.core.set_mode(WorkspaceMode::Trust);
                     cx.notify();
                 }))
-                .child(status_dot(pqc_color, 5.0))
+                .child(icon("shield", 12.0, pqc_color))
                 .child(
                     div()
                         .font_family(FONT_MONO)
-                        .text_size(px(10.5))
+                        .text_size(px(10.0))
                         .text_color(tokens.text_secondary)
                         .child(format!("Fleet {pqc_pct:.0}% PQ")),
                 ),
@@ -176,8 +202,12 @@ pub fn render_dock(
         .child(
             div()
                 .id("status-theme-btn")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.5))
                 .px(px(6.0))
-                .py(px(2.0))
+                .py(px(1.5))
                 .rounded(px(4.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_wash))
@@ -185,6 +215,7 @@ pub fn render_dock(
                     this.core.set_mode(WorkspaceMode::Settings);
                     cx.notify();
                 }))
+                .child(icon("sliders", 12.0, tokens.text_muted))
                 .child(
                     div()
                         .text_size(px(10.5))
@@ -199,8 +230,8 @@ pub fn render_dock(
         .items_center()
         .justify_between()
         .w_full()
-        .h(px(26.0))
-        .px(px(14.0))
+        .h(px(24.0))
+        .px(px(12.0))
         .bg(tokens.bg_surface)
         .border_t_1()
         .border_color(tokens.border_subtle)

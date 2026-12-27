@@ -1,5 +1,5 @@
-//! Floating Spatial Canvas overlays: Spotlight (`^K`), Tunnels drawer, Snippets drawer,
-//! and Pair Ops E2E room modal.
+//! Floating workstation overlays: Command Palette (`^K`), Add Connection dialog,
+//! Tunnels drawer, Snippets drawer, and Pair Ops E2E room modal.
 
 use bssh_gui_core::events::{OverlayKind, PqcBadge, WorkspaceMode};
 use bssh_gui_core::pair_ops::PeerRole;
@@ -7,12 +7,13 @@ use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{
-    ghost_button, key_cap, pill_chip, pqc_badge, primary_cta_button, risk_badge, section_eyebrow,
-    source_badge, status_dot, tinted_button,
+    ghost_button, icon_button, key_cap, pill_chip, pqc_badge, primary_cta_button, risk_badge,
+    section_eyebrow, source_badge, status_dot, tinted_button,
 };
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, shadow_island};
+use crate::components::text_input::render_text_field;
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, shadow_island};
 
-/// Renders whichever floating overlay is currently active, or an empty wrapper.
+/// Renders whichever floating overlay is currently active, or `None`.
 pub fn render_active_overlay(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
@@ -44,13 +45,285 @@ pub fn render_active_overlay(
     )
 }
 
+/// Renders the Add SSH Connection modal with 6 interactive text inputs persisted to SQLite.
+pub fn render_add_host_modal(
+    ws: &BsshWorkspace,
+    tokens: &PaletteTokens,
+    cx: &mut Context<BsshWorkspace>,
+) -> AnyElement {
+    let active_field = ws.add_host_active_field.min(5);
+
+    let field_defs: [(&'static str, Option<&'static str>, &'static str); 6] = [
+        ("NAME", Some("server"), "Display alias"),
+        ("HOST / IP", Some("globe"), "Required"),
+        ("USER", Some("users"), "SSH username"),
+        ("PORT", None, "Default 22"),
+        ("BASTION / JUMP HOST", Some("network"), "Optional"),
+        ("TAGS", Some("sliders"), "Comma-separated"),
+    ];
+
+    let mut form = div().flex().flex_col().p(px(16.0)).gap(px(10.0));
+
+    // Row 0: Name
+    form = form.child(render_form_field_block(
+        0,
+        field_defs[0].0,
+        field_defs[0].1,
+        field_defs[0].2,
+        active_field == 0,
+        ws,
+        tokens,
+        cx,
+    ));
+
+    // Row 1: Host / IP
+    form = form.child(render_form_field_block(
+        1,
+        field_defs[1].0,
+        field_defs[1].1,
+        field_defs[1].2,
+        active_field == 1,
+        ws,
+        tokens,
+        cx,
+    ));
+
+    // Row 2: User + Port side by side
+    form = form.child(
+        div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .gap(px(10.0))
+            .child(div().flex_1().min_w_0().child(render_form_field_block(
+                2,
+                field_defs[2].0,
+                field_defs[2].1,
+                field_defs[2].2,
+                active_field == 2,
+                ws,
+                tokens,
+                cx,
+            )))
+            .child(
+                div()
+                    .w(px(116.0))
+                    .flex_shrink_0()
+                    .child(render_form_field_block(
+                        3,
+                        field_defs[3].0,
+                        field_defs[3].1,
+                        field_defs[3].2,
+                        active_field == 3,
+                        ws,
+                        tokens,
+                        cx,
+                    )),
+            ),
+    );
+
+    // Row 3: Bastion (optional)
+    form = form.child(render_form_field_block(
+        4,
+        field_defs[4].0,
+        field_defs[4].1,
+        field_defs[4].2,
+        active_field == 4,
+        ws,
+        tokens,
+        cx,
+    ));
+
+    // Row 4: Tags (comma-separated)
+    form = form.child(render_form_field_block(
+        5,
+        field_defs[5].0,
+        field_defs[5].1,
+        field_defs[5].2,
+        active_field == 5,
+        ws,
+        tokens,
+        cx,
+    ));
+
+    let card = overlay_card(tokens, 460.0)
+        .id("add-host-modal-card")
+        .on_click(|_ev, _window, _cx| {
+            // Swallow click so backdrop scrim does not close the dialog.
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(16.0))
+                .py(px(12.0))
+                .border_b_1()
+                .border_color(tokens.border_subtle)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon("server", 14.0, tokens.accent_sage))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text_primary)
+                                .child("New SSH Connection"),
+                        ),
+                )
+                .child(
+                    icon_button("add-host-close-btn", "x", tokens.text_secondary, tokens).on_click(
+                        cx.listener(|this, _ev, window, cx| {
+                            this.add_host_open = false;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        )
+        .child(form)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(16.0))
+                .py(px(12.0))
+                .border_t_1()
+                .border_color(tokens.border_subtle)
+                .bg(tokens.bg_surface)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(key_cap("Tab", tokens))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(tokens.text_muted)
+                                .child("next"),
+                        )
+                        .child(key_cap("Enter", tokens))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(tokens.text_muted)
+                                .child("save"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            ghost_button(
+                                "add-host-cancel-btn",
+                                "Cancel",
+                                tokens.text_secondary,
+                                tokens,
+                            )
+                            .on_click(cx.listener(
+                                |this, _ev, window, cx| {
+                                    this.add_host_open = false;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            primary_cta_button("add-host-save-btn", "Save Connection", tokens)
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.submit_add_host();
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        );
+
+    div()
+        .id("add-host-scrim")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(tokens.scrim())
+        .on_click(cx.listener(|this, _ev, window, cx| {
+            this.add_host_open = false;
+            window.focus(&this.focus_handle, cx);
+            cx.notify();
+        }))
+        .child(card)
+        .into_any_element()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "form field descriptor parameters keep the 6-field modal DRY"
+)]
+fn render_form_field_block(
+    idx: usize,
+    label: &'static str,
+    icon_name: Option<&'static str>,
+    hint: &'static str,
+    focused: bool,
+    ws: &BsshWorkspace,
+    tokens: &PaletteTokens,
+    cx: &mut Context<BsshWorkspace>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(section_eyebrow(label, tokens))
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(tokens.text_muted)
+                        .child(hint),
+                ),
+        )
+        .child(
+            render_text_field(
+                ("add-host-field", idx),
+                &ws.add_host_fields[idx],
+                focused,
+                icon_name,
+                tokens,
+            )
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                this.add_host_active_field = idx;
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            })),
+        )
+        .into_any_element()
+}
+
 fn overlay_card(tokens: &PaletteTokens, width_px: f32) -> gpui::Div {
     div()
         .flex()
         .flex_col()
         .w(px(width_px))
-        .max_h(px(540.0))
-        .rounded(px(16.0))
+        .max_h(px(560.0))
+        .rounded(px(14.0))
         .bg(tokens.bg_elevated)
         .border_1()
         .border_color(tokens.border_strong)
@@ -65,13 +338,8 @@ fn render_spotlight_modal(
 ) -> AnyElement {
     let items = ws
         .core
-        .spotlight_filter(&ws.spotlight_query, ws.spotlight_pq_only);
+        .spotlight_filter(&ws.spotlight_field.value, ws.spotlight_pq_only);
     let pq_only = ws.spotlight_pq_only;
-    let query_display = if ws.spotlight_query.is_empty() {
-        "Search hosts, URIs, commands, or jump to a workspace mode...".to_string()
-    } else {
-        ws.spotlight_query.clone()
-    };
     let hover_wash = tokens.hover_wash();
 
     let mut list = div()
@@ -88,17 +356,43 @@ fn render_spotlight_modal(
         div()
             .px(px(6.0))
             .pb(px(4.0))
-            .child(section_eyebrow("FLEET TARGETS", tokens)),
+            .child(section_eyebrow("SAVED HOSTS", tokens)),
     );
 
     if items.is_empty() {
-        list = list.child(
-            div()
-                .p(px(16.0))
-                .text_size(px(12.0))
-                .text_color(tokens.text_muted)
-                .child("No matching hosts for the active filter."),
-        );
+        let mut empty = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px(px(12.0))
+            .py(px(14.0))
+            .rounded(px(8.0))
+            .bg(tokens.bg_surface)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(tokens.text_muted)
+                    .child(if ws.core.fleet.is_empty() {
+                        "No saved SSH connections yet."
+                    } else {
+                        "No matching hosts for the current query."
+                    }),
+            );
+        if ws.core.fleet.is_empty() {
+            empty = empty.child(
+                primary_cta_button("spotlight-add-first-host", "Add Host", tokens).on_click(
+                    cx.listener(|this, _ev, window, cx| {
+                        this.open_add_host_modal();
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        list = list.child(empty);
     } else {
         for (idx, item) in items.iter().enumerate() {
             let host_name = item.name.clone();
@@ -116,11 +410,12 @@ fn render_spotlight_modal(
                     .justify_between()
                     .px(px(10.0))
                     .py(px(8.0))
-                    .rounded(px(9.0))
+                    .rounded(px(8.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_wash))
                     .on_click(cx.listener(move |this, _ev, window, cx| {
                         this.core.set_overlay(OverlayKind::None);
+                        this.spotlight_field.clear();
                         match this.core.connect_fleet_item(host_id) {
                             Ok(_) => {
                                 window.focus(&this.focus_handle, cx);
@@ -139,6 +434,7 @@ fn render_spotlight_modal(
                             .items_center()
                             .gap(px(8.0))
                             .min_w_0()
+                            .child(icon("server", 13.0, tokens.accent_sage))
                             .child(source_badge(&item.source_kind, tokens))
                             .child(
                                 div()
@@ -161,8 +457,10 @@ fn render_spotlight_modal(
                     .child(
                         div()
                             .flex()
+                            .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            .flex_shrink_0()
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
@@ -176,7 +474,7 @@ fn render_spotlight_modal(
         }
     }
 
-    // Quick workspace mode jumps
+    // Quick workspace mode jumps with SVG icons
     list = list.child(
         div()
             .px(px(6.0))
@@ -184,16 +482,22 @@ fn render_spotlight_modal(
             .pb(px(4.0))
             .child(section_eyebrow("JUMP TO WORKSPACE", tokens)),
     );
-    let jumps = [
-        ("Mission Control", WorkspaceMode::Canvas, "^1"),
-        ("Terminal Focus", WorkspaceMode::Focus, "F"),
-        ("Fleet Inventory", WorkspaceMode::Fleet, "^2"),
-        ("Dual-Pane SFTP", WorkspaceMode::Files, "^3"),
-        ("AI Jail Gate", WorkspaceMode::AiJail, "^4"),
-        ("Trust & PQC", WorkspaceMode::Trust, "^5"),
-        ("Signed Replay", WorkspaceMode::Replay, "^6"),
+    let jumps: [(&'static str, &'static str, WorkspaceMode, &'static str); 8] = [
+        ("terminal", "Terminal Workspace", WorkspaceMode::Focus, "^1"),
+        ("network", "Topology Canvas", WorkspaceMode::Canvas, "^2"),
+        ("server", "Fleet Inventory", WorkspaceMode::Fleet, "^3"),
+        ("folder", "Local & SFTP Files", WorkspaceMode::Files, "^4"),
+        ("shield", "Trust & PQC Posture", WorkspaceMode::Trust, "^5"),
+        ("sparkles", "AI Jail Gate", WorkspaceMode::AiJail, "^6"),
+        ("play", "Signed Session Replay", WorkspaceMode::Replay, "^7"),
+        (
+            "settings",
+            "Preferences & Themes",
+            WorkspaceMode::Settings,
+            "^,",
+        ),
     ];
-    for (idx, (label, mode, shortcut)) in jumps.into_iter().enumerate() {
+    for (idx, (icon_name, label, mode, shortcut)) in jumps.into_iter().enumerate() {
         list = list.child(
             div()
                 .id(("spotlight-jump", idx))
@@ -203,25 +507,34 @@ fn render_spotlight_modal(
                 .justify_between()
                 .px(px(10.0))
                 .py(px(6.0))
-                .rounded(px(8.0))
+                .rounded(px(7.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_wash))
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                .on_click(cx.listener(move |this, _ev, window, cx| {
                     this.core.set_mode(mode);
                     this.core.set_overlay(OverlayKind::None);
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }))
                 .child(
                     div()
-                        .text_size(px(12.0))
-                        .text_color(tokens.text_secondary)
-                        .child(label),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon(icon_name, 13.0, tokens.text_muted))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(tokens.text_secondary)
+                                .child(label),
+                        ),
                 )
                 .child(key_cap(shortcut, tokens)),
         );
     }
 
-    overlay_card(tokens, 640.0)
+    overlay_card(tokens, 620.0)
         .id("spotlight-modal-card")
         .on_click(|_ev, _window, _cx| {
             // Swallow click so backdrop scrim does not close the modal.
@@ -232,36 +545,32 @@ fn render_spotlight_modal(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .px(px(14.0))
-                .py(px(12.0))
+                .px(px(12.0))
+                .py(px(10.0))
                 .border_b_1()
                 .border_color(tokens.border_subtle)
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .font_family(FONT_MONO)
-                        .text_size(px(12.5))
-                        .text_color(if ws.spotlight_query.is_empty() {
-                            tokens.text_muted
-                        } else {
-                            tokens.text_primary
-                        })
-                        .child(query_display),
-                )
+                .gap(px(8.0))
+                .child(div().flex_1().min_w_0().child(render_text_field(
+                    "spotlight-search-input",
+                    &ws.spotlight_field,
+                    true,
+                    Some("search"),
+                    tokens,
+                )))
                 .child(
                     div()
                         .id("spotlight-pq-filter")
                         .flex()
+                        .flex_row()
                         .items_center()
                         .gap(px(5.0))
                         .px(px(8.0))
-                        .py(px(3.5))
-                        .rounded_full()
+                        .py(px(4.0))
+                        .rounded(px(6.0))
                         .bg(if pq_only {
                             tokens.tint(tokens.status_ok, 0.20)
                         } else {
-                            tokens.tint(tokens.text_primary, 0.06)
+                            tokens.tint(tokens.text_primary, 0.05)
                         })
                         .border_1()
                         .border_color(if pq_only {
@@ -270,17 +579,19 @@ fn render_spotlight_modal(
                             tokens.border_subtle
                         })
                         .cursor_pointer()
+                        .flex_shrink_0()
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.spotlight_pq_only = !this.spotlight_pq_only;
                             cx.notify();
                         }))
-                        .child(status_dot(
+                        .child(icon(
+                            "shield",
+                            11.5,
                             if pq_only {
                                 tokens.status_ok
                             } else {
                                 tokens.text_muted
                             },
-                            5.0,
                         ))
                         .child(
                             div()
@@ -311,8 +622,8 @@ fn render_spotlight_modal(
                 .bg(tokens.bg_surface)
                 .text_size(px(10.5))
                 .text_color(tokens.text_muted)
-                .child("Fuzzy search across SSH, Proxmox, vSphere, K8s, Docker, AWS SSM")
-                .child("Click host to open GPU Terminal"),
+                .child("Press Enter to connect to top host")
+                .child("Click any host to open GPU Terminal"),
         )
         .into_any_element()
 }
@@ -332,74 +643,107 @@ fn render_tunnels_drawer(
         .gap(px(8.0))
         .overflow_y_scroll();
 
-    for (idx, tunnel) in ws.core.tunnels.iter().enumerate() {
-        let tunnel_id = tunnel.id;
-        let active = tunnel.active;
-        let accent = if active {
-            tokens.status_ok
-        } else {
-            tokens.text_muted
-        };
-
+    if ws.core.tunnels.is_empty() {
         rows = rows.child(
             div()
                 .flex()
-                .flex_row()
+                .flex_col()
                 .items_center()
-                .justify_between()
-                .p(px(12.0))
+                .justify_center()
+                .py(px(32.0))
+                .px(px(20.0))
+                .gap(px(8.0))
                 .rounded(px(10.0))
                 .bg(tokens.bg_surface)
                 .border_1()
-                .border_color(if active {
-                    tokens.tint(tokens.status_ok, 0.30)
-                } else {
-                    tokens.border_subtle
-                })
+                .border_color(tokens.border_subtle)
+                .child(icon("network", 20.0, tokens.text_muted))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(7.0))
-                                .child(status_dot(accent, 6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(tokens.text_primary)
-                                        .child(tunnel.name.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(11.0))
-                                .text_color(tokens.text_secondary)
-                                .child(format!("{} · {}", tunnel.host, tunnel.spec)),
-                        ),
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text_secondary)
+                        .child("No saved SSH tunnels"),
                 )
                 .child(
-                    tinted_button(
-                        ("tunnel-toggle", idx),
-                        if active { "Active" } else { "Stopped" },
-                        accent,
-                        tokens,
-                    )
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.core.toggle_tunnel(tunnel_id);
-                        cx.notify();
-                    })),
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(tokens.text_muted)
+                        .child("Create tunnels via `bssh tunnel add` or connect a host to forward ports."),
                 ),
         );
+    } else {
+        for (idx, tunnel) in ws.core.tunnels.iter().enumerate() {
+            let tunnel_id = tunnel.id;
+            let active = tunnel.active;
+            let accent = if active {
+                tokens.status_ok
+            } else {
+                tokens.text_muted
+            };
+
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(tokens.bg_surface)
+                    .border_1()
+                    .border_color(if active {
+                        tokens.tint(tokens.status_ok, 0.30)
+                    } else {
+                        tokens.border_subtle
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(status_dot(accent, 6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text_primary)
+                                            .child(tunnel.name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.0))
+                                    .text_color(tokens.text_secondary)
+                                    .child(format!("{} · {}", tunnel.host, tunnel.spec)),
+                            ),
+                    )
+                    .child(
+                        tinted_button(
+                            ("tunnel-toggle", idx),
+                            if active { "Active" } else { "Stopped" },
+                            accent,
+                            tokens,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _ev, _window, cx| {
+                                this.core.toggle_tunnel(tunnel_id);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            );
+        }
     }
 
-    overlay_card(tokens, 560.0)
+    overlay_card(tokens, 540.0)
         .id("tunnels-drawer-card")
         .on_click(|_ev, _window, _cx| {})
         .child(
@@ -417,15 +761,16 @@ fn render_tunnels_drawer(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(section_eyebrow("LIVE TUNNEL PIPELINES", tokens))
+                        .child(icon("network", 14.0, tokens.accent_sage))
+                        .child(section_eyebrow("TUNNEL PIPELINES", tokens))
                         .child(pill_chip(
-                            format!("{} total", ws.core.tunnels.len()),
+                            format!("{} saved", ws.core.tunnels.len()),
                             tokens.accent_sage,
                             tokens,
                         )),
                 )
                 .child(
-                    ghost_button("tunnels-close", "Close", tokens.text_secondary, tokens).on_click(
+                    icon_button("tunnels-close", "x", tokens.text_secondary, tokens).on_click(
                         cx.listener(|this, _ev, _window, cx| {
                             this.core.set_overlay(OverlayKind::None);
                             cx.notify();
@@ -452,65 +797,105 @@ fn render_snippets_drawer(
         .gap(px(8.0))
         .overflow_y_scroll();
 
-    for (idx, snippet) in ws.core.snippets.iter().enumerate() {
-        let title = snippet.name.clone();
+    if ws.core.snippets.is_empty() {
         rows = rows.child(
             div()
                 .flex()
                 .flex_col()
-                .p(px(12.0))
+                .items_center()
+                .justify_center()
+                .py(px(32.0))
+                .px(px(20.0))
                 .gap(px(8.0))
                 .rounded(px(10.0))
                 .bg(tokens.bg_surface)
                 .border_1()
                 .border_color(tokens.border_subtle)
+                .child(icon("terminal", 20.0, tokens.text_muted))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(tokens.text_primary)
-                                        .child(snippet.name.clone()),
-                                )
-                                .child(risk_badge(&snippet.risk, tokens)),
-                        )
-                        .child(
-                            primary_cta_button(("snippet-send", idx), "Send to Terminal", tokens)
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    this.core.set_overlay(OverlayKind::None);
-                                    this.core.set_mode(WorkspaceMode::Focus);
-                                    this.push_toast(format!("Injected snippet \"{title}\""));
-                                    cx.notify();
-                                })),
-                        ),
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text_secondary)
+                        .child("No saved snippets or runbooks"),
                 )
                 .child(
                     div()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(7.0))
-                        .bg(tokens.bg_base)
-                        .border_1()
-                        .border_color(tokens.border_subtle)
-                        .font_family(FONT_MONO)
                         .text_size(px(11.0))
-                        .text_color(tokens.text_secondary)
-                        .child(snippet.command.clone()),
+                        .text_color(tokens.text_muted)
+                        .child("Add reusable commands with `bssh snippet add` to inject them into any terminal."),
                 ),
         );
+    } else {
+        for (idx, snippet) in ws.core.snippets.iter().enumerate() {
+            let title = snippet.name.clone();
+            let command = snippet.command.clone();
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(tokens.bg_surface)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text_primary)
+                                            .child(snippet.name.clone()),
+                                    )
+                                    .child(risk_badge(&snippet.risk, tokens)),
+                            )
+                            .child(
+                                primary_cta_button(
+                                    ("snippet-send", idx),
+                                    "Send to Terminal",
+                                    tokens,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _ev, window, cx| {
+                                        this.core.set_overlay(OverlayKind::None);
+                                        this.core.set_mode(WorkspaceMode::Focus);
+                                        let _ = this.core.send_input_active(command.as_bytes());
+                                        window.focus(&this.focus_handle, cx);
+                                        this.push_toast(format!("Injected snippet \"{title}\""));
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .bg(tokens.bg_base)
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.0))
+                            .text_color(tokens.text_secondary)
+                            .child(snippet.command.clone()),
+                    ),
+            );
+        }
     }
 
-    overlay_card(tokens, 600.0)
+    overlay_card(tokens, 580.0)
         .id("snippets-drawer-card")
         .on_click(|_ev, _window, _cx| {})
         .child(
@@ -523,13 +908,21 @@ fn render_snippets_drawer(
                 .py(px(12.0))
                 .border_b_1()
                 .border_color(tokens.border_subtle)
-                .child(section_eyebrow("SEARCHABLE SNIPPETS & RUNBOOKS", tokens))
                 .child(
-                    ghost_button("snippets-close", "Close", tokens.text_secondary, tokens)
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(icon("terminal", 14.0, tokens.accent_sage))
+                        .child(section_eyebrow("SNIPPETS & RUNBOOKS", tokens)),
+                )
+                .child(
+                    icon_button("snippets-close", "x", tokens.text_secondary, tokens).on_click(
+                        cx.listener(|this, _ev, _window, cx| {
                             this.core.set_overlay(OverlayKind::None);
                             cx.notify();
-                        })),
+                        }),
+                    ),
                 ),
         )
         .child(rows)
@@ -545,7 +938,7 @@ fn render_pair_ops_modal(
     let room_id = pair
         .room_id
         .clone()
-        .unwrap_or_else(|| "pair-eu-94a2".to_string());
+        .unwrap_or_else(|| "Not started".to_string());
     let input_granted = pair
         .peers
         .iter()
@@ -555,39 +948,54 @@ fn render_pair_ops_modal(
     };
 
     let mut peers_col = div().flex().flex_col().gap(px(6.0));
-    for peer in &pair.peers {
-        let (role_label, role_color) = match peer.role {
-            PeerRole::ReadOnly => ("READ-ONLY", tokens.accent_steel),
-            PeerRole::CoPilot { .. } => ("WRITE (TIMED)", tokens.ai_amber),
-        };
+    if pair.peers.is_empty() {
         peers_col = peers_col.child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(9.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(8.0))
                 .bg(tokens.bg_surface)
                 .border_1()
                 .border_color(tokens.border_subtle)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(status_dot(role_color, 6.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.text_primary)
-                                .child(peer.display_name.clone()),
-                        ),
-                )
-                .child(pill_chip(role_label, role_color, tokens)),
+                .text_size(px(11.5))
+                .text_color(tokens.text_muted)
+                .child("No peers connected yet. Start a room and share the room ID."),
         );
+    } else {
+        for peer in &pair.peers {
+            let (role_label, role_color) = match peer.role {
+                PeerRole::ReadOnly => ("READ-ONLY", tokens.accent_steel),
+                PeerRole::CoPilot { .. } => ("WRITE (TIMED)", tokens.ai_amber),
+            };
+            peers_col = peers_col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(tokens.bg_surface)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(status_dot(role_color, 6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.text_primary)
+                                    .child(peer.display_name.clone()),
+                            ),
+                    )
+                    .child(pill_chip(role_label, role_color, tokens)),
+            );
+        }
     }
 
     overlay_card(tokens, 520.0)
@@ -608,14 +1016,12 @@ fn render_pair_ops_modal(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(section_eyebrow(
-                            "PAIR OPS · ZERO-KNOWLEDGE E2E ROOM",
-                            tokens,
-                        ))
+                        .child(icon("users", 14.0, tokens.accent_sage))
+                        .child(section_eyebrow("PAIR OPS · ZERO-KNOWLEDGE E2E", tokens))
                         .child(pqc_badge(&pq_badge, tokens)),
                 )
                 .child(
-                    ghost_button("pair-close", "Close", tokens.text_secondary, tokens).on_click(
+                    icon_button("pair-close", "x", tokens.text_secondary, tokens).on_click(
                         cx.listener(|this, _ev, _window, cx| {
                             this.core.set_overlay(OverlayKind::None);
                             cx.notify();

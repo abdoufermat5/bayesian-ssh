@@ -1,12 +1,15 @@
-//! Bayesian SSH v3 native GPU-accelerated Spatial Canvas workstation (`gpui`).
+//! Bayesian SSH v3 native GPU-accelerated SSH workstation (`gpui`).
 
 pub mod app;
+pub mod assets;
 pub mod components;
 pub mod theme_bridge;
 pub mod views;
 
 pub use app::{
-    BsshWorkspace, CloseOverlay, ModeAiJail, ModeCanvas, ModeFiles, ModeFleet, ModeFocus,
-    ModeReplay, ModeSettings, ModeTrust, ToggleSpotlight, bind_workspace_keys,
+    BsshWorkspace, CloseActiveSession, CloseOverlay, CopyTerminalSelection, ModeAiJail, ModeCanvas,
+    ModeFiles, ModeFleet, ModeFocus, ModeReplay, ModeSettings, ModeTrust, NewLocalShell,
+    PasteToTerminal, ToggleSidebar, ToggleSpotlight, bind_workspace_keys,
 };
+pub use assets::{EmbeddedAssets, register_embedded_fonts};
 pub use theme_bridge::{PaletteTokens, PqcPolicy, THEME_CHOICES, to_gpui, to_hsla};
