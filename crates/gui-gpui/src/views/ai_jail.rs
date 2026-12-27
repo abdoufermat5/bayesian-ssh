@@ -60,7 +60,8 @@ pub fn render_ai_jail(
         .filter(|c| c.configured)
         .count();
     let total_clients = ws.core.ai_control.mcp_clients.len();
-    let audit = &ws.core.ai_control.audit_summary;
+    let audit_snap = ws.core.ai_control.audit_snapshot();
+    let audit = &audit_snap.summary;
 
     let mut header_actions = div()
         .flex()
@@ -95,12 +96,16 @@ pub fn render_ai_jail(
             tokens,
         ))
         .child(pill_chip(
-            if audit.ok {
+            if audit_snap.verifying {
+                "Audit: verifying...".to_string()
+            } else if audit.ok {
                 format!("Audit: {} verified", audit.entries)
             } else {
                 "Audit: ALERT".to_string()
             },
-            if audit.ok {
+            if audit_snap.verifying {
+                tokens.ai_amber
+            } else if audit.ok {
                 tokens.status_ok
             } else {
                 tokens.status_err
@@ -2655,14 +2660,19 @@ fn render_signed_audit_tab(
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
-    let audit = &ws.core.ai_control.audit_summary;
-    let chain_color = if audit.ok {
+    let audit_snap = ws.core.ai_control.audit_snapshot();
+    let audit = &audit_snap.summary;
+    let chain_color = if audit_snap.verifying {
+        tokens.ai_amber
+    } else if audit.ok {
         tokens.status_ok
     } else {
         tokens.status_err
     };
 
-    let chain_title = if audit.ok {
+    let chain_title = if audit_snap.verifying {
+        "Verifying Ed25519 + SHA-256 Hash Chain in background...".to_string()
+    } else if audit.ok {
         format!(
             "Ed25519 + SHA-256 Hash Chain Verified · {} entry(ies)",
             audit.entries
@@ -2734,26 +2744,12 @@ fn render_signed_audit_tab(
             )
             .on_click(cx.listener(|this, _ev, _window, cx| {
                 let ws_name = this.core.active_workspace.clone();
-                this.core.ai_control.refresh_policies_and_audit(&ws_name);
-                let ok = this.core.ai_control.audit_summary.ok;
-                let entries = this.core.ai_control.audit_summary.entries;
-                this.push_toast_with_level(
-                    if ok {
-                        ToastLevel::Success
-                    } else {
-                        ToastLevel::Error
-                    },
-                    if ok {
-                        format!("Verified {entries} signed audit entries")
-                    } else {
-                        "Audit chain verification reported an integrity error".to_string()
-                    },
-                );
+                this.core.ai_control.reverify_audit_async(&ws_name);
                 cx.notify();
             })),
         );
 
-    let body = if ws.core.ai_control.audit_entries.is_empty() {
+    let body = if audit_snap.entries.is_empty() {
         sculpted_card(tokens)
             .flex()
             .flex_col()
@@ -2791,7 +2787,7 @@ fn render_signed_audit_tab(
             .gap(px(6.0))
             .overflow_y_scroll();
 
-        for (idx, line) in ws.core.ai_control.audit_entries.iter().enumerate() {
+        for (idx, line) in audit_snap.entries.iter().enumerate() {
             let accent = match line.severity {
                 "ok" => tokens.status_ok,
                 "warn" => tokens.ai_amber,
