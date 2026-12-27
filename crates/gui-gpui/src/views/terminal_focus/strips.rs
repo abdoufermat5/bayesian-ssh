@@ -1,0 +1,222 @@
+//! Contextual broadcast, pair-ops, and divergence strips shown above the Focus pane grid.
+
+use bssh_gui_core::pair_ops::PeerRole;
+use gpui::{AnyElement, Context, div, prelude::*, px};
+
+use crate::app::BsshWorkspace;
+use crate::components::badges::{
+    ghost_button, pill_chip, section_eyebrow, status_dot, tinted_button,
+};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon};
+
+pub(super) fn render_broadcast_strip(
+    ws: &BsshWorkspace,
+    tokens: &PaletteTokens,
+    cx: &mut Context<BsshWorkspace>,
+) -> AnyElement {
+    let locked = !ws.core.broadcast.is_prod_unlocked() && ws.broadcast_prod_locked;
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(12.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
+        .bg(hex_alpha(0xC2995E, 0.10))
+        .border_1()
+        .border_color(tokens.tint(tokens.ai_amber, 0.35))
+        .flex_shrink_0()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon("radio", 13.0, tokens.ai_amber))
+                .child(section_eyebrow("MULTI-PANE BROADCAST ACTIVE", tokens))
+                .child(pill_chip(
+                    if locked {
+                        "prod LOCKED"
+                    } else {
+                        "prod UNLOCKED"
+                    },
+                    if locked {
+                        tokens.ai_amber
+                    } else {
+                        tokens.status_err
+                    },
+                    tokens,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    tinted_button(
+                        "broadcast-lock-toggle",
+                        if locked {
+                            "Unlock prod"
+                        } else {
+                            "Re-Lock prod"
+                        },
+                        if locked {
+                            tokens.ai_amber
+                        } else {
+                            tokens.status_ok
+                        },
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.broadcast_prod_locked = !this.broadcast_prod_locked;
+                        if this.broadcast_prod_locked {
+                            this.core.broadcast.lock_prod();
+                        } else {
+                            this.core.broadcast.unlock_prod("UNLOCK PROD");
+                        }
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    ghost_button(
+                        "broadcast-stop",
+                        "Stop Broadcast",
+                        tokens.text_secondary,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.core.set_broadcast_active(false);
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    })),
+                ),
+        )
+        .into_any_element()
+}
+
+pub(super) fn render_pair_ops_strip(
+    ws: &BsshWorkspace,
+    tokens: &PaletteTokens,
+    cx: &mut Context<BsshWorkspace>,
+) -> AnyElement {
+    let pair_write = ws
+        .core
+        .pair_ops
+        .state()
+        .peers
+        .iter()
+        .any(|p| matches!(p.role, PeerRole::CoPilot { .. }));
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(12.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
+        .bg(tokens.card_bg())
+        .border_1()
+        .border_color(tokens.tint(tokens.accent_sage, 0.35))
+        .flex_shrink_0()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon("users", 13.0, tokens.accent_sage))
+                .child(section_eyebrow("PAIR OPS E2E LIVE", tokens))
+                .child(pill_chip(
+                    if pair_write {
+                        "Co-Pilot Write"
+                    } else {
+                        "Read-Only"
+                    },
+                    if pair_write {
+                        tokens.ai_amber
+                    } else {
+                        tokens.accent_sage
+                    },
+                    tokens,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    tinted_button(
+                        "focus-pair-grant",
+                        "Grant 5m Input",
+                        tokens.accent_sage,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        let peer_ids: Vec<_> = this
+                            .core
+                            .pair_ops
+                            .state()
+                            .peers
+                            .iter()
+                            .map(|p| p.device_id)
+                            .collect();
+                        for peer_id in peer_ids {
+                            this.core
+                                .pair_ops
+                                .grant_input(peer_id, chrono::Duration::minutes(5));
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    tinted_button(
+                        "focus-pair-revoke",
+                        "Revoke Input",
+                        tokens.status_err,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.core.pair_ops.revoke_all_input();
+                        cx.notify();
+                    })),
+                ),
+        )
+        .into_any_element()
+}
+
+pub(super) fn render_divergence_banner(
+    baseline: String,
+    divergent_count: usize,
+    tokens: &PaletteTokens,
+    _cx: &mut Context<BsshWorkspace>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
+        .bg(hex_alpha(0xC47070, 0.12))
+        .border_1()
+        .border_color(tokens.tint(tokens.status_err, 0.38))
+        .flex_shrink_0()
+        .child(status_dot(tokens.status_err, 6.0))
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(tokens.text_primary)
+                .child(format!(
+                    "{divergent_count} pane(s) diverged from baseline {baseline}"
+                )),
+        )
+        .into_any_element()
+}
