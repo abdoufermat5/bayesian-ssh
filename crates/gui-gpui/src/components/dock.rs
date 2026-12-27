@@ -73,7 +73,9 @@ pub fn render_dock(
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
-    let pending_ai = ws.core.ai_control.pending_count()
+    let ai_snap = ws.core.ai_control.snapshot();
+    let pending_ai = ai_snap.approvals.len()
+        + ai_snap.handoffs.len()
         + ws.core
             .ai_proposals
             .iter()

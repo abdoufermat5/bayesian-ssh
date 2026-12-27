@@ -17,7 +17,7 @@ use bayesian_ssh::services::inventory::{InventoryProvider, ssh_config::SshConfig
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::ai_control::AiControlPlane;
+use crate::ai_control::{AiControlPlane, LiveHandoffItem};
 use crate::bayesian::ExtendedBayesianEngine;
 use crate::broadcast::BroadcastController;
 use crate::events::{CoreEvent, EventBus, OverlayKind, PqcBadge, ToastLevel, WorkspaceMode};
@@ -811,6 +811,77 @@ impl AppCore {
         self.active_session = Some(id);
         self.set_mode(WorkspaceMode::Focus);
         Ok(id)
+    }
+
+    /// Accepts an AI `handoff_session` payload: opens or focuses the target host session,
+    /// switches to Canvas mode, and pre-fills any `cwd`/`suggested_command` WITHOUT ever
+    /// appending a newline (never auto-executes).
+    pub fn accept_ai_handoff(&mut self, handoff: &LiveHandoffItem) -> Result<String> {
+        let existing_id = self.sessions.list_sessions().into_iter().find_map(|s| {
+            if s.title.eq_ignore_ascii_case(&handoff.host) || s.host_uri.contains(&handoff.host) {
+                Some(s.id)
+            } else {
+                None
+            }
+        });
+
+        let session_id = if let Some(id) = existing_id {
+            self.active_session = Some(id);
+            id
+        } else if let Some(item) = self.fleet.iter().find(|f| {
+            f.name.eq_ignore_ascii_case(&handoff.host) || f.host_uri.contains(&handoff.host)
+        }) {
+            let id = item.id;
+            self.connect_fleet_item(id)?
+        } else {
+            bail!(
+                "handoff target '{}' was not found in active workspace '{}'",
+                handoff.host,
+                self.active_workspace
+            );
+        };
+
+        self.set_mode(WorkspaceMode::Canvas);
+
+        let clean_cwd = handoff
+            .cwd
+            .as_deref()
+            .map(|s| s.replace(['\r', '\n'], " "))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let clean_cmd = handoff
+            .suggested_command
+            .as_deref()
+            .map(|s| s.replace(['\r', '\n'], " "))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let prefill = match (clean_cwd, clean_cmd) {
+            (Some(cwd), Some(cmd)) => {
+                let escaped = cwd.replace('\'', "'\\''");
+                format!("cd '{escaped}' && {cmd}")
+            }
+            (None, Some(cmd)) => cmd,
+            (Some(cwd), None) => {
+                let escaped = cwd.replace('\'', "'\\''");
+                format!("cd '{escaped}'")
+            }
+            (None, None) => String::new(),
+        };
+
+        if !prefill.is_empty() {
+            let _ = self.sessions.write_input(session_id, prefill.as_bytes());
+        }
+        self.ai_control.dismiss_handoff(&handoff.handoff_id);
+
+        if prefill.is_empty() {
+            Ok(format!("Focused handoff session on {}", handoff.host))
+        } else {
+            Ok(format!(
+                "Opened {} and pre-filled command (not auto-executed)",
+                handoff.host
+            ))
+        }
     }
 
     /// Sends raw terminal input bytes either to all unlocked broadcast targets

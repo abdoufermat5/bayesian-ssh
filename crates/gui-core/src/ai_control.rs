@@ -1,11 +1,16 @@
 //! Real AI Jail & MCP Control Plane bridge for `bssh-gui-core`.
 //!
 //! Connects directly to `bayesian_ssh::services::ai`:
-//! - Discovers live `bssh ai mcp` Unix control sockets (`<ai_dir>/runs/*.sock`)
-//! - Sends real `Decide` (Approve / Deny), `Stop` (Kill Switch), `Resume`, and `RevokeGrant` commands
-//! - Detects & installs MCP server entries across 7 AI clients (`install::run_install`)
-//! - Runs real AST command analysis + policy evaluation + secret redaction (`ShellAnalyzer`, `DefaultPolicyEngine`, `SecretRedactor`)
-//! - Verifies & reads the local Ed25519 + SHA-256 hash-chained audit log (`audit::verify`, `audit::read_entries`).
+//! - Maintains persistent subscribed Unix control-socket streams (`ClientMsg::Subscribe`) to every
+//!   live `bssh ai mcp` run under `<ai_dir>/runs/*.sock` so approvals, circuit-breaker pauses,
+//!   live tool activity, and `handoff_session` payloads arrive in real time (and `handoff_session`
+//!   reports `"status": "sent"` to connected MCP agents).
+//! - Sends real `Decide` (Approve Once, Approve + Time-Boxed Grant, Deny), `Stop` (Kill Switch),
+//!   `Resume`, and `RevokeGrant` commands over the Unix control socket.
+//! - Detects, configures, and uninstalls MCP server entries across 7 AI clients (`install::run_install`).
+//! - Persists workspace AI policy profiles (`observe` / `operate` / `oncall`) to `config.json`.
+//! - Runs pure in-memory AST command analysis + policy evaluation + secret redaction.
+//! - Verifies & reads the local Ed25519 + SHA-256 hash-chained audit log.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,17 +27,23 @@ use bayesian_ssh::services::ai::analyzer::ShellAnalyzer;
 use bayesian_ssh::services::ai::audit::{self, AuditEntry};
 use bayesian_ssh::services::ai::control_client::{self, ControlClient};
 use bayesian_ssh::services::ai::install::{self, Client, InstallOptions};
+use bayesian_ssh::services::ai::ipc::{HandoffPayload, ServerMsg};
 use bayesian_ssh::services::ai::policy::{self, DefaultPolicyEngine};
 use bayesian_ssh::services::ai::redact::SecretRedactor;
 use bayesian_ssh::services::ai::store::AiStore;
 use bayesian_ssh::services::ai::types::{
-    AiEvent, Analyzer, ApprovalOutcome, ApprovalRequest, ApprovalSubject, Decision, HostFacts,
-    Policy, PolicyEngine, Profile, Redactor, RiskTag, StepAction, Tier, ToolCall, ToolName,
+    AiEvent, Analyzer, ApprovalOutcome, ApprovalRequest, ApprovalSubject, Decision, Grant,
+    HostFacts, Policy, PolicyEngine, Profile, Redactor, RiskTag, StepAction, Tier, ToolCall,
+    ToolName,
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::events::{CoreEvent, EventBus};
+use crate::events::{CoreEvent, EventBus, ToastLevel};
+
+const MAX_LIVE_ACTIVITY: usize = 50;
+const MAX_LIVE_HANDOFFS: usize = 12;
 
 /// Live running `bssh ai mcp` agent discovered over its local Unix control socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +55,7 @@ pub struct LiveAiRun {
     pub hosts: Vec<String>,
     pub pending_count: usize,
     pub grant_count: usize,
+    pub paused_reason: Option<String>,
     pub socket_path: PathBuf,
 }
 
@@ -57,6 +69,8 @@ pub struct LiveApprovalItem {
     pub tier_label: String,
     pub host: String,
     pub tool: String,
+    /// Present for single-tool calls so the operator can issue a time-boxed grant on approve.
+    pub grant_tool: Option<ToolName>,
     pub title: String,
     pub command: String,
     pub diff_preview: String,
@@ -77,12 +91,38 @@ pub struct LiveGrantItem {
     pub expires_at: String,
 }
 
-/// Snapshot of live runs, approvals, and grants polled from `<ai_dir>/runs/*.sock`.
+/// Structured investigation handoff pushed from an MCP agent via `handoff_session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveHandoffItem {
+    pub handoff_id: String,
+    pub run_id: String,
+    pub client: String,
+    pub host: String,
+    pub summary: String,
+    pub cwd: Option<String>,
+    pub suggested_command: Option<String>,
+    pub created_at: String,
+}
+
+/// Real-time streamed telemetry line received from a subscribed MCP agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveActivityItem {
+    pub ts: String,
+    pub run_id: String,
+    pub client: String,
+    pub kind: String,
+    pub summary: String,
+    pub severity: String,
+}
+
+/// Snapshot of live runs, approvals, grants, handoffs, and activity streamed over Unix IPC.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveAiSnapshot {
     pub runs: Vec<LiveAiRun>,
     pub approvals: Vec<LiveApprovalItem>,
     pub grants: Vec<LiveGrantItem>,
+    pub handoffs: Vec<LiveHandoffItem>,
+    pub activity: Vec<LiveActivityItem>,
 }
 
 /// Detected AI client configuration status (Claude Code, Cursor, VS Code, Codex, etc.).
@@ -140,7 +180,7 @@ pub struct CommandSandboxPreview {
     pub verdict_reason: String,
 }
 
-/// Shared background control-socket watcher + static AI/MCP state for the active workspace.
+/// Shared background control-socket subscriber + static AI/MCP state for the active workspace.
 pub struct AiControlPlane {
     live: Arc<Mutex<LiveAiSnapshot>>,
     watched_ai_dir: Arc<Mutex<PathBuf>>,
@@ -160,9 +200,21 @@ impl Drop for AiControlPlane {
 }
 
 impl AiControlPlane {
-    /// Creates the control plane for `workspace` and starts the lightweight background socket watcher.
+    /// Creates the control plane for `workspace` and starts the persistent Unix IPC subscriber.
     pub fn start(workspace: &str, bus: EventBus) -> Self {
         let initial_dir = ai_dir_for_workspace(workspace);
+        let mut plane = Self::spawn_watcher(initial_dir, bus);
+        plane.refresh_for_workspace(workspace);
+        plane
+    }
+
+    /// Starts the persistent Unix IPC subscriber pointed directly at `ai_dir` (used by tests).
+    #[cfg(test)]
+    pub(crate) fn start_with_dir(ai_dir: PathBuf, bus: EventBus) -> Self {
+        Self::spawn_watcher(ai_dir, bus)
+    }
+
+    fn spawn_watcher(initial_dir: PathBuf, bus: EventBus) -> Self {
         let live = Arc::new(Mutex::new(LiveAiSnapshot::default()));
         let watched_ai_dir = Arc::new(Mutex::new(initial_dir));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -172,7 +224,7 @@ impl AiControlPlane {
         let bg_stop = Arc::clone(&stop_flag);
 
         let _ = thread::Builder::new()
-            .name("bssh-ai-control-poller".to_string())
+            .name("bssh-ai-control-subscriber".to_string())
             .spawn(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -180,29 +232,10 @@ impl AiControlPlane {
                 else {
                     return;
                 };
-                while !bg_stop.load(Ordering::Relaxed) {
-                    let ai_dir = bg_dir
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_else(|p| p.into_inner().clone());
-                    let next = rt.block_on(poll_live_runs(&ai_dir));
-                    let changed = {
-                        let mut guard = bg_live.lock().unwrap_or_else(|p| p.into_inner());
-                        if *guard != next {
-                            *guard = next;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if changed {
-                        bus.emit(CoreEvent::AiControlUpdated);
-                    }
-                    thread::sleep(Duration::from_millis(900));
-                }
+                rt.block_on(run_control_supervisor(bg_dir, bg_live, bg_stop, bus));
             });
 
-        let mut plane = Self {
+        Self {
             live,
             watched_ai_dir,
             stop_flag,
@@ -212,9 +245,7 @@ impl AiControlPlane {
             selected_policy: "default".to_string(),
             audit_summary: AuditChainSummary::default(),
             audit_entries: Vec::new(),
-        };
-        plane.refresh_for_workspace(workspace);
-        plane
+        }
     }
 
     /// Creates an inert in-memory control plane for unit tests (no background thread or disk scans).
@@ -262,7 +293,7 @@ impl AiControlPlane {
         self.refresh_policies_and_audit(workspace);
     }
 
-    /// Returns a cloned snapshot of all currently running MCP agents, pending approvals, and grants.
+    /// Returns a cloned snapshot of all currently running MCP agents, approvals, grants, handoffs, and activity.
     pub fn snapshot(&self) -> LiveAiSnapshot {
         self.live
             .lock()
@@ -273,6 +304,13 @@ impl AiControlPlane {
     /// Returns the number of live pending approvals waiting on running MCP agents.
     pub fn pending_count(&self) -> usize {
         self.live.lock().map(|g| g.approvals.len()).unwrap_or(0)
+    }
+
+    /// Dismisses a handoff banner from the in-memory live snapshot.
+    pub fn dismiss_handoff(&self, handoff_id: &str) {
+        if let Ok(mut live) = self.live.lock() {
+            live.handoffs.retain(|h| h.handoff_id != handoff_id);
+        }
     }
 
     /// Refreshes detected AI clients (`claude-code`, `cursor`, `vscode`, `codex`, etc.).
@@ -349,6 +387,40 @@ impl AiControlPlane {
             .collect();
     }
 
+    /// Persists an updated policy profile (and optional tunnel toggle) to the workspace `config.json`
+    /// and immediately refreshes the cached policies.
+    pub fn set_policy_profile(
+        &mut self,
+        workspace: &str,
+        policy_name: &str,
+        profile: Profile,
+        allow_tunnels: Option<bool>,
+    ) -> Result<()> {
+        let mut config = AppConfig::load(Some(workspace.to_string()))?;
+        let existing = policy::resolve(&config, policy_name).ok();
+        let mut updated = policy::builtin_profile(profile);
+        if let Some(prev) = existing {
+            updated.scope = prev.scope;
+            if !prev.read_paths.is_empty() {
+                updated.read_paths = prev.read_paths;
+            }
+            if !prev.deny_paths.is_empty() {
+                updated.deny_paths = prev.deny_paths;
+            }
+            if !prev.deny.is_empty() {
+                updated.deny = prev.deny;
+            }
+            updated.allow_tunnels = prev.allow_tunnels;
+        }
+        if let Some(tunnels) = allow_tunnels {
+            updated.allow_tunnels = tunnels;
+        }
+        config.ai.policies.insert(policy_name.to_string(), updated);
+        config.save()?;
+        self.refresh_policies_and_audit(workspace);
+        Ok(())
+    }
+
     /// Installs or uninstalls the `bssh` MCP server entry in a detected AI client config.
     pub fn install_mcp_client(
         &mut self,
@@ -418,9 +490,72 @@ impl AiControlPlane {
             }
         })?;
 
-        // Optimistically remove from cached snapshot immediately so the UI feels instant.
         if let Ok(mut live) = self.live.lock() {
             live.approvals.retain(|a| a.request_id != req_id_cache);
+            sync_run_counts(&mut live);
+        }
+        Ok(())
+    }
+
+    /// Approves a single-tool request AND issues a time-boxed grant scoped to `(tool, host)`
+    /// for `minutes` minutes (capped by the MCP server to its policy maximum).
+    pub fn decide_live_approval_with_grant(
+        &self,
+        socket_path: PathBuf,
+        request_id: String,
+        tool: ToolName,
+        host: String,
+        minutes: i64,
+    ) -> Result<()> {
+        let by = current_operator_name();
+        let expires_at =
+            (Utc::now() + chrono::Duration::minutes(minutes.clamp(1, 480))).to_rfc3339();
+        let grant = Grant {
+            grant_id: format!("grant-{}", Uuid::new_v4().simple()),
+            run_id: None,
+            tool,
+            hosts: host,
+            target: None,
+            expires_at,
+        };
+        let outcome = ApprovalOutcome::Approved {
+            by,
+            channel: "bssh-gpui".to_string(),
+            grant: Some(grant),
+        };
+
+        let req_id_cache = request_id.clone();
+        let sock_cache = socket_path.clone();
+        let refreshed_grants = run_control_io_value(async move {
+            #[cfg(unix)]
+            {
+                let mut client = ControlClient::connect(&socket_path, "bssh-gpui").await?;
+                client.decide(&request_id, outcome).await?;
+                let grants = client.grants().await.unwrap_or_default();
+                Ok((client.hello.run_id, grants))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (socket_path, request_id, outcome);
+                anyhow::bail!("Unix control sockets are not supported on this platform")
+            }
+        })?;
+
+        if let Ok(mut live) = self.live.lock() {
+            live.approvals.retain(|a| a.request_id != req_id_cache);
+            let (run_id, grants) = refreshed_grants;
+            live.grants.retain(|g| g.socket_path != sock_cache);
+            for g in grants {
+                live.grants.push(LiveGrantItem {
+                    grant_id: g.grant_id,
+                    run_id: run_id.clone(),
+                    socket_path: sock_cache.clone(),
+                    tool: format!("{:?}", g.tool),
+                    host: g.hosts,
+                    expires_at: g.expires_at,
+                });
+            }
+            sync_run_counts(&mut live);
         }
         Ok(())
     }
@@ -470,6 +605,7 @@ impl AiControlPlane {
     /// Sends `Resume` to clear a circuit-breaker pause on a live MCP run.
     pub fn resume_live_run(&self, socket_path: PathBuf) -> Result<()> {
         let by = current_operator_name();
+        let sock_cache = socket_path.clone();
         run_control_io(async move {
             #[cfg(unix)]
             {
@@ -481,7 +617,15 @@ impl AiControlPlane {
                 let _ = (socket_path, by);
                 anyhow::bail!("Unix control sockets are not supported on this platform")
             }
-        })
+        })?;
+        if let Ok(mut live) = self.live.lock() {
+            for run in &mut live.runs {
+                if run.socket_path == sock_cache {
+                    run.paused_reason = None;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Revokes an active time-boxed grant on a live MCP run.
@@ -501,6 +645,7 @@ impl AiControlPlane {
         })?;
         if let Ok(mut live) = self.live.lock() {
             live.grants.retain(|g| g.grant_id != grant_id_cache);
+            sync_run_counts(&mut live);
         }
         Ok(())
     }
@@ -569,7 +714,6 @@ pub fn analyze_command_against_policy(raw_cmd: &str, policy: &Policy) -> Command
         .map(|t| risk_tag_label(*t).to_string())
         .collect();
 
-    // Evaluate against a real in-memory AiStore + DefaultPolicyEngine.
     let (verdict, verdict_reason) = match AiStore::open_in_memory() {
         Ok(store) => {
             let engine = DefaultPolicyEngine::new(Arc::new(store));
@@ -592,7 +736,6 @@ pub fn analyze_command_against_policy(raw_cmd: &str, policy: &Policy) -> Command
                 ..HostFacts::default()
             };
             let mut eval_policy = policy.clone();
-            // Ensure preview-host is in scope so we evaluate command/path/profile rules cleanly.
             if eval_policy.scope.hosts.is_empty() && eval_policy.scope.tags.is_empty() {
                 eval_policy.scope.hosts.push("*".to_string());
             } else if !eval_policy.scope.hosts.iter().any(|h| h == "*") {
@@ -624,57 +767,298 @@ pub fn analyze_command_against_policy(raw_cmd: &str, policy: &Policy) -> Command
     }
 }
 
-async fn poll_live_runs(ai_dir: &std::path::Path) -> LiveAiSnapshot {
-    // Fast-path: zero socket connects if no `.sock` files exist.
-    if control_client::list_sockets(ai_dir).is_empty() {
-        return LiveAiSnapshot::default();
-    }
+/// Long-lived supervisor task: discovers `<ai_dir>/runs/*.sock` and maintains one persistent
+/// subscribed connection (`ClientMsg::Subscribe`) per live run for instant push delivery.
+async fn run_control_supervisor(
+    watched_ai_dir: Arc<Mutex<PathBuf>>,
+    live: Arc<Mutex<LiveAiSnapshot>>,
+    stop_flag: Arc<AtomicBool>,
+    bus: EventBus,
+) {
+    #[cfg(unix)]
+    {
+        let mut active_dir = watched_ai_dir
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|p| p.into_inner().clone());
+        let mut tasks: HashMap<PathBuf, tokio::task::JoinHandle<()>> = HashMap::new();
 
-    let mut clients = control_client::connect_all(ai_dir, "bssh-gpui").await;
-    let mut snapshot = LiveAiSnapshot::default();
-
-    for client in &mut clients {
-        #[cfg(unix)]
-        {
-            let pending = client.pending().await.unwrap_or_default();
-            let grants = client.grants().await.unwrap_or_default();
-            let hello = client.hello.clone();
-            let socket_path = client.socket.clone();
-
-            snapshot.runs.push(LiveAiRun {
-                run_id: hello.run_id.clone(),
-                client: hello.client.clone(),
-                policy: hello.policy.clone(),
-                started_at: hello.started_at.clone(),
-                hosts: hello.hosts.clone(),
-                pending_count: pending.len(),
-                grant_count: grants.len(),
-                socket_path: socket_path.clone(),
-            });
-
-            for req in pending {
-                snapshot
-                    .approvals
-                    .push(approval_request_to_item(req, socket_path.clone()));
+        while !stop_flag.load(Ordering::Relaxed) {
+            let desired_dir = watched_ai_dir
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|p| p.into_inner().clone());
+            if desired_dir != active_dir {
+                for (_, handle) in tasks.drain() {
+                    handle.abort();
+                }
+                active_dir = desired_dir;
+                if let Ok(mut guard) = live.lock() {
+                    *guard = LiveAiSnapshot::default();
+                }
+                bus.emit(CoreEvent::AiControlUpdated);
             }
-            for g in grants {
-                snapshot.grants.push(LiveGrantItem {
-                    grant_id: g.grant_id,
-                    run_id: hello.run_id.clone(),
-                    socket_path: socket_path.clone(),
-                    tool: format!("{:?}", g.tool),
-                    host: g.hosts,
-                    expires_at: g.expires_at,
+
+            // Reap finished subscriber tasks.
+            tasks.retain(|_, handle| !handle.is_finished());
+
+            // Fast-path: zero connects when no `.sock` files exist.
+            for sock in control_client::list_sockets(&active_dir) {
+                if tasks.contains_key(&sock) {
+                    continue;
+                }
+                let task_sock = sock.clone();
+                let task_live = Arc::clone(&live);
+                let task_bus = bus.clone();
+                let handle = tokio::spawn(async move {
+                    subscribe_single_run(task_sock, task_live, task_bus).await;
                 });
+                tasks.insert(sock, handle);
             }
+
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        #[cfg(not(unix))]
-        {
-            let _ = client;
+
+        for (_, handle) in tasks.drain() {
+            handle.abort();
         }
     }
 
-    snapshot
+    #[cfg(not(unix))]
+    {
+        let _ = (watched_ai_dir, live, stop_flag, bus);
+    }
+}
+
+#[cfg(unix)]
+async fn subscribe_single_run(
+    socket_path: PathBuf,
+    live: Arc<Mutex<LiveAiSnapshot>>,
+    bus: EventBus,
+) {
+    let mut client = match ControlClient::connect(&socket_path, "bssh-gpui").await {
+        Ok(c) => c,
+        Err(err) => {
+            let stale = err
+                .chain()
+                .filter_map(|c| c.downcast_ref::<std::io::Error>())
+                .any(|io| {
+                    matches!(
+                        io.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    )
+                });
+            if stale {
+                let _ = std::fs::remove_file(&socket_path);
+            }
+            return;
+        }
+    };
+
+    let initial_pending = client.pending().await.unwrap_or_default();
+    let initial_grants = client.grants().await.unwrap_or_default();
+    if client.subscribe().await.is_err() {
+        return;
+    }
+
+    let hello = client.hello.clone();
+    {
+        let mut guard = live.lock().unwrap_or_else(|p| p.into_inner());
+        guard.runs.retain(|r| r.socket_path != socket_path);
+        guard.runs.push(LiveAiRun {
+            run_id: hello.run_id.clone(),
+            client: hello.client.clone(),
+            policy: hello.policy.clone(),
+            started_at: hello.started_at.clone(),
+            hosts: hello.hosts.clone(),
+            pending_count: initial_pending.len(),
+            grant_count: initial_grants.len(),
+            paused_reason: None,
+            socket_path: socket_path.clone(),
+        });
+
+        guard.approvals.retain(|a| a.socket_path != socket_path);
+        for req in initial_pending {
+            guard
+                .approvals
+                .push(approval_request_to_item(req, socket_path.clone()));
+        }
+
+        guard.grants.retain(|g| g.socket_path != socket_path);
+        for g in initial_grants {
+            guard.grants.push(LiveGrantItem {
+                grant_id: g.grant_id,
+                run_id: hello.run_id.clone(),
+                socket_path: socket_path.clone(),
+                tool: format!("{:?}", g.tool),
+                host: g.hosts,
+                expires_at: g.expires_at,
+            });
+        }
+        sync_run_counts(&mut guard);
+    }
+    bus.emit(CoreEvent::AiControlUpdated);
+
+    loop {
+        match client.recv().await {
+            Ok(ServerMsg::NewRequest { request }) => {
+                let item = approval_request_to_item(request, socket_path.clone());
+                let toast_msg =
+                    format!("MCP approval requested on {} ({})", item.host, item.client);
+                {
+                    let mut guard = live.lock().unwrap_or_else(|p| p.into_inner());
+                    if !guard
+                        .approvals
+                        .iter()
+                        .any(|a| a.request_id == item.request_id)
+                    {
+                        guard.approvals.push(item);
+                    }
+                    sync_run_counts(&mut guard);
+                }
+                bus.emit(CoreEvent::Toast {
+                    level: ToastLevel::Warning,
+                    message: toast_msg,
+                });
+                bus.emit(CoreEvent::AiControlUpdated);
+            }
+            Ok(ServerMsg::Event { event }) => {
+                let mut toast: Option<(ToastLevel, String)> = None;
+                {
+                    let mut guard = live.lock().unwrap_or_else(|p| p.into_inner());
+
+                    // Update live state for approvals, breaker pause/resume, and handoff_session.
+                    match &event {
+                        AiEvent::Approval { request_id, .. } => {
+                            guard.approvals.retain(|a| a.request_id != *request_id);
+                        }
+                        AiEvent::Paused { reason, .. } => {
+                            for r in &mut guard.runs {
+                                if r.socket_path == socket_path {
+                                    r.paused_reason = Some(reason.clone());
+                                }
+                            }
+                            toast = Some((
+                                ToastLevel::Error,
+                                format!("AI circuit breaker paused {}: {reason}", hello.client),
+                            ));
+                        }
+                        AiEvent::Resumed { by, .. } => {
+                            for r in &mut guard.runs {
+                                if r.socket_path == socket_path {
+                                    r.paused_reason = None;
+                                }
+                            }
+                            toast = Some((
+                                ToastLevel::Success,
+                                format!("AI run {} resumed by {by}", hello.client),
+                            ));
+                        }
+                        AiEvent::Call { call, .. } if call.tool == ToolName::HandoffSession => {
+                            if let Ok(payload) =
+                                serde_json::from_value::<HandoffPayload>(call.args.clone())
+                            {
+                                let item = LiveHandoffItem {
+                                    handoff_id: payload.handoff_id.clone(),
+                                    run_id: payload.run_id,
+                                    client: hello.client.clone(),
+                                    host: payload.host.clone(),
+                                    summary: payload.summary.clone(),
+                                    cwd: payload.cwd,
+                                    suggested_command: payload.suggested_command,
+                                    created_at: payload.created_at,
+                                };
+                                guard.handoffs.retain(|h| h.handoff_id != item.handoff_id);
+                                guard.handoffs.insert(0, item);
+                                guard.handoffs.truncate(MAX_LIVE_HANDOFFS);
+                                toast = Some((
+                                    ToastLevel::Info,
+                                    format!(
+                                        "AI Handoff on {} ({}): {}",
+                                        payload.host, hello.client, payload.summary
+                                    ),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    let (kind, summary, sev) = summarize_ai_event(&event);
+                    guard.activity.insert(
+                        0,
+                        LiveActivityItem {
+                            ts: Utc::now().format("%H:%M:%S").to_string(),
+                            run_id: hello.run_id.clone(),
+                            client: hello.client.clone(),
+                            kind,
+                            summary,
+                            severity: sev.to_string(),
+                        },
+                    );
+                    guard.activity.truncate(MAX_LIVE_ACTIVITY);
+                    sync_run_counts(&mut guard);
+                }
+                if let Some((level, message)) = toast {
+                    bus.emit(CoreEvent::Toast { level, message });
+                }
+                bus.emit(CoreEvent::AiControlUpdated);
+            }
+            Ok(ServerMsg::Pending { requests }) => {
+                let mut guard = live.lock().unwrap_or_else(|p| p.into_inner());
+                guard.approvals.retain(|a| a.socket_path != socket_path);
+                for req in requests {
+                    guard
+                        .approvals
+                        .push(approval_request_to_item(req, socket_path.clone()));
+                }
+                sync_run_counts(&mut guard);
+                bus.emit(CoreEvent::AiControlUpdated);
+            }
+            Ok(ServerMsg::Grants { grants }) => {
+                let mut guard = live.lock().unwrap_or_else(|p| p.into_inner());
+                guard.grants.retain(|g| g.socket_path != socket_path);
+                for g in grants {
+                    guard.grants.push(LiveGrantItem {
+                        grant_id: g.grant_id,
+                        run_id: hello.run_id.clone(),
+                        socket_path: socket_path.clone(),
+                        tool: format!("{:?}", g.tool),
+                        host: g.hosts,
+                        expires_at: g.expires_at,
+                    });
+                }
+                sync_run_counts(&mut guard);
+                bus.emit(CoreEvent::AiControlUpdated);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    // Run disconnected: remove active run, pending approvals, and grants, while keeping
+    // any delivered handoffs and recent activity visible to the operator.
+    {
+        let mut guard = live.lock().unwrap_or_else(|p| p.into_inner());
+        guard.runs.retain(|r| r.socket_path != socket_path);
+        guard.approvals.retain(|a| a.socket_path != socket_path);
+        guard.grants.retain(|g| g.socket_path != socket_path);
+    }
+    bus.emit(CoreEvent::AiControlUpdated);
+}
+
+fn sync_run_counts(snapshot: &mut LiveAiSnapshot) {
+    for run in &mut snapshot.runs {
+        run.pending_count = snapshot
+            .approvals
+            .iter()
+            .filter(|a| a.socket_path == run.socket_path)
+            .count();
+        run.grant_count = snapshot
+            .grants
+            .iter()
+            .filter(|g| g.socket_path == run.socket_path)
+            .count();
+    }
 }
 
 fn approval_request_to_item(req: ApprovalRequest, socket_path: PathBuf) -> LiveApprovalItem {
@@ -682,6 +1066,7 @@ fn approval_request_to_item(req: ApprovalRequest, socket_path: PathBuf) -> LiveA
     match req.subject {
         ApprovalSubject::Call { call, analysis } => {
             let host = call.host.unwrap_or_else(|| "local".to_string());
+            let grant_tool = Some(call.tool);
             let tool = format!("{:?}", call.tool);
             let command = call
                 .command
@@ -705,6 +1090,7 @@ fn approval_request_to_item(req: ApprovalRequest, socket_path: PathBuf) -> LiveA
                 tier_label,
                 host,
                 tool: tool.clone(),
+                grant_tool,
                 title: format!("{tool} command"),
                 command,
                 diff_preview: String::new(),
@@ -763,6 +1149,7 @@ fn approval_request_to_item(req: ApprovalRequest, socket_path: PathBuf) -> LiveA
                 tier_label,
                 host,
                 tool: "propose_change".to_string(),
+                grant_tool: None,
                 title: plan.title,
                 command: format!(
                     "{} step(s) · {} verify · {} rollback · sha256:{}",
@@ -794,6 +1181,7 @@ fn approval_request_to_item(req: ApprovalRequest, socket_path: PathBuf) -> LiveA
                 scope.hosts.join(", ")
             },
             tool: "request_access".to_string(),
+            grant_tool: None,
             title: format!("Temporary scope grant ({duration})"),
             command: format!("hosts={:?} tags={:?}", scope.hosts, scope.tags),
             diff_preview: String::new(),
@@ -805,29 +1193,32 @@ fn approval_request_to_item(req: ApprovalRequest, socket_path: PathBuf) -> LiveA
     }
 }
 
-fn format_audit_entry(entry: AuditEntry) -> AuditLogLine {
-    let hash_prefix = entry.hash.chars().take(10).collect();
-    let ts = entry
-        .ts
-        .split_once('T')
-        .map(|(_, rest)| rest.trim_end_matches('Z').chars().take(8).collect())
-        .unwrap_or_else(|| entry.ts.clone());
-
-    let (kind, summary, severity) = match entry.event {
+fn summarize_ai_event(event: &AiEvent) -> (String, String, &'static str) {
+    match event {
         AiEvent::RunStarted { client, policy, .. } => (
             "RUN START".to_string(),
             format!("{client} · policy '{policy}'"),
             "info",
         ),
-        AiEvent::RunEnded { reason, .. } => ("RUN END".to_string(), reason, "info"),
+        AiEvent::RunEnded { reason, .. } => ("RUN END".to_string(), reason.clone(), "info"),
         AiEvent::Call { call, decision } => {
-            let h = call.host.unwrap_or_else(|| "local".to_string());
+            let h = call.host.as_deref().unwrap_or("local");
             let (sev, dec) = match decision {
                 Decision::Allow { .. } => ("ok", "ALLOW"),
                 Decision::Ask { .. } => ("warn", "ASK"),
                 Decision::Deny { .. } => ("err", "DENY"),
             };
-            (format!("{:?}", call.tool), format!("{dec} · {h}"), sev)
+            let detail = call
+                .command
+                .as_deref()
+                .or(call.path.as_deref())
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default();
+            (
+                format!("{:?}", call.tool),
+                format!("{dec} · {h}{detail}"),
+                sev,
+            )
         }
         AiEvent::Approval {
             request_id,
@@ -852,7 +1243,7 @@ fn format_audit_entry(entry: AuditEntry) -> AuditLogLine {
             ..
         } => {
             let code = exit_code.map_or_else(|| "timeout".to_string(), |c| format!("exit {c}"));
-            let jail_tag = if jailed == Some(true) {
+            let jail_tag = if *jailed == Some(true) {
                 " · jailed"
             } else {
                 ""
@@ -863,7 +1254,7 @@ fn format_audit_entry(entry: AuditEntry) -> AuditLogLine {
             } else {
                 String::new()
             };
-            let sev = if exit_code == Some(0) { "ok" } else { "warn" };
+            let sev = if *exit_code == Some(0) { "ok" } else { "warn" };
             (
                 "RESULT".to_string(),
                 format!("{code}{jail_tag}{red_tag}"),
@@ -876,14 +1267,25 @@ fn format_audit_entry(entry: AuditEntry) -> AuditLogLine {
             "CHANGE".to_string(),
             format!(
                 "{} {}",
-                if applied { "applied" } else { "proposed" },
+                if *applied { "applied" } else { "proposed" },
                 &change_id[..change_id.len().min(8)]
             ),
-            if applied { "ok" } else { "warn" },
+            if *applied { "ok" } else { "warn" },
         ),
-        AiEvent::Paused { reason, .. } => ("BREAKER".to_string(), reason, "err"),
+        AiEvent::Paused { reason, .. } => ("BREAKER".to_string(), reason.clone(), "err"),
         AiEvent::Resumed { by, .. } => ("RESUMED".to_string(), format!("by {by}"), "ok"),
-    };
+    }
+}
+
+fn format_audit_entry(entry: AuditEntry) -> AuditLogLine {
+    let hash_prefix = entry.hash.chars().take(10).collect();
+    let ts = entry
+        .ts
+        .split_once('T')
+        .map(|(_, rest)| rest.trim_end_matches('Z').chars().take(8).collect())
+        .unwrap_or_else(|| entry.ts.clone());
+
+    let (kind, summary, severity) = summarize_ai_event(&entry.event);
 
     AuditLogLine {
         seq: entry.seq,
@@ -998,6 +1400,13 @@ fn run_control_io<F>(fut: F) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
 {
+    run_control_io_value(fut)
+}
+
+fn run_control_io_value<F, T>(fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1014,23 +1423,19 @@ mod tests {
         let observe = policy::builtin_profile(Profile::Observe);
         let operate = policy::builtin_profile(Profile::Operate);
 
-        // 1. Safe read-only command is allowed under Observe.
         let ro = analyze_command_against_policy("systemctl status nginx", &observe);
         assert!(ro.is_read_only);
         assert_eq!(ro.verdict, "ALLOW");
         assert!(ro.risk_tags.iter().any(|t| t == "read"));
 
-        // 2. Destructive pattern is hard-denied even under Operate.
         let destructive = analyze_command_against_policy("sudo rm -rf /", &operate);
         assert!(!destructive.is_read_only);
         assert_eq!(destructive.verdict, "DENY");
         assert!(destructive.wrappers.iter().any(|w| w == "sudo"));
 
-        // 3. Secret path read is hard-denied by default deny_paths.
         let secret_read = analyze_command_against_policy("cat /etc/shadow", &observe);
         assert_eq!(secret_read.verdict, "DENY");
 
-        // 4. Write/service change under Operate escalates to human approval (ASK).
         let restart = analyze_command_against_policy("systemctl restart nginx", &operate);
         assert!(
             restart.verdict.starts_with("ASK"),
@@ -1039,12 +1444,164 @@ mod tests {
             restart.verdict_reason
         );
 
-        // 5. Embedded secret token is redacted in preview output.
         let with_token = analyze_command_against_policy(
             "curl -H 'Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz0123456789' https://api.example.com",
             &operate,
         );
         assert_ne!(with_token.redacted_command, with_token.command);
         assert!(!with_token.redactions.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_ipc_subscriber_receives_handoffs_and_approves_requests_end_to_end() {
+        use bayesian_ssh::services::ai::approval::{LocalBroker, RunInfo, serve_control};
+        use bayesian_ssh::services::ai::types::ApprovalBroker;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ai_dir = tmp.path().join("ai");
+        let run_id = "run-live-test-01".to_string();
+        let sock = control_client::socket_path(&ai_dir, &run_id);
+
+        let store = Arc::new(AiStore::open_in_memory().unwrap());
+        let run_info = RunInfo {
+            run_id: run_id.clone(),
+            client: "Claude Code 2.1".to_string(),
+            policy: "operate".to_string(),
+            started_at: Utc::now().to_rfc3339(),
+            on_behalf_of: "alice".to_string(),
+            hosts: vec!["prod-web-01".to_string()],
+        };
+        let broker =
+            Arc::new(LocalBroker::new(store, run_info.clone(), None, 15).without_notifications());
+        let (events_tx, _) = tokio::sync::broadcast::channel::<AiEvent>(32);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        let srv_broker = Arc::clone(&broker);
+        let srv_events = events_tx.clone();
+        let srv_handle = tokio::spawn(async move {
+            let _ = serve_control(
+                sock,
+                run_info,
+                srv_broker,
+                srv_events,
+                stop_rx,
+                Arc::new(|_| Ok(())),
+            )
+            .await;
+        });
+
+        let bus = EventBus::new();
+        let plane = AiControlPlane::start_with_dir(ai_dir.clone(), bus);
+
+        // Wait up to 3s for the persistent subscriber to connect and send ClientMsg::Subscribe.
+        let mut subscribed = false;
+        for _ in 0..60 {
+            if events_tx.receiver_count() > 0 && !plane.snapshot().runs.is_empty() {
+                subscribed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            subscribed,
+            "AiControlPlane should subscribe to live control socket"
+        );
+
+        // 1. Push a real `handoff_session` event over IPC and verify immediate delivery.
+        let payload = HandoffPayload {
+            handoff_id: "handoff-42".to_string(),
+            run_id: run_id.clone(),
+            host: "prod-web-01".to_string(),
+            summary: "Nginx worker OOMed; inspect journal before restart".to_string(),
+            cwd: Some("/etc/nginx".to_string()),
+            suggested_command: Some("journalctl -u nginx -n 50".to_string()),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let _ = events_tx.send(AiEvent::Call {
+            call: ToolCall {
+                run_id: run_id.clone(),
+                call_id: "call-h1".to_string(),
+                tool: ToolName::HandoffSession,
+                host: Some("prod-web-01".to_string()),
+                command: payload.suggested_command.clone(),
+                path: payload.cwd.clone(),
+                args: serde_json::to_value(&payload).unwrap(),
+            },
+            decision: Decision::Allow {
+                reason: "handoff".to_string(),
+            },
+        });
+
+        let mut got_handoff = false;
+        for _ in 0..40 {
+            let snap = plane.snapshot();
+            if snap.handoffs.iter().any(|h| h.handoff_id == "handoff-42") {
+                got_handoff = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            got_handoff,
+            "expected pushed HandoffPayload in LiveAiSnapshot"
+        );
+
+        // 2. Submit a real pending ApprovalRequest and approve it via `decide_live_approval`.
+        let req = ApprovalRequest {
+            request_id: "req-99".to_string(),
+            run_id: run_id.clone(),
+            client: "Claude Code 2.1".to_string(),
+            tier: Tier::OutOfBand,
+            subject: ApprovalSubject::Call {
+                call: ToolCall {
+                    run_id: run_id.clone(),
+                    call_id: "call-r1".to_string(),
+                    tool: ToolName::Service,
+                    host: Some("prod-web-01".to_string()),
+                    command: Some("systemctl restart nginx".to_string()),
+                    path: None,
+                    args: serde_json::json!({ "unit": "nginx", "action": "restart" }),
+                },
+                analysis: None,
+            },
+            created_at: Utc::now().to_rfc3339(),
+            expires_at: (Utc::now() + chrono::Duration::minutes(5)).to_rfc3339(),
+            reason: "service restart requires human sign-off".to_string(),
+        };
+        let req_broker = Arc::clone(&broker);
+        let outcome_task = tokio::spawn(async move { req_broker.request(req).await });
+
+        let mut approval_sock = None;
+        for _ in 0..40 {
+            if let Some(a) = plane
+                .snapshot()
+                .approvals
+                .into_iter()
+                .find(|a| a.request_id == "req-99")
+            {
+                approval_sock = Some(a.socket_path);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let approval_sock = approval_sock.expect("expected live approval in snapshot");
+
+        // Decide on a blocking thread so `run_control_io`'s nested runtime doesn't clash with #[tokio::test].
+        let decide_res = tokio::task::spawn_blocking(move || {
+            plane.decide_live_approval(approval_sock, "req-99".to_string(), true, None)
+        })
+        .await
+        .unwrap();
+        assert!(decide_res.is_ok(), "decide failed: {decide_res:?}");
+
+        let outcome = outcome_task.await.unwrap().unwrap();
+        assert!(
+            matches!(outcome, ApprovalOutcome::Approved { .. }),
+            "expected Approved outcome, got {outcome:?}"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = srv_handle.await;
     }
 }

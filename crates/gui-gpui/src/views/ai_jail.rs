@@ -11,6 +11,7 @@
 //! - Tab 3 (`Signed Audit`): Cryptographic Ed25519 + SHA-256 hash-chain verification and
 //!   recent signed audit trail inspection.
 
+use bayesian_ssh::services::ai::types::Profile;
 use bssh_gui_core::ai_control::{LiveAiSnapshot, LiveApprovalItem};
 use bssh_gui_core::events::ToastLevel;
 use gpui::{AnyElement, Context, FontWeight, Rgba, div, prelude::*, px};
@@ -352,6 +353,8 @@ fn render_live_gate_tab(
     let has_any_queue = !live_approvals.is_empty()
         || !snapshot.runs.is_empty()
         || !snapshot.grants.is_empty()
+        || !snapshot.handoffs.is_empty()
+        || !snapshot.activity.is_empty()
         || !local_proposals.is_empty();
 
     if !has_any_queue {
@@ -396,6 +399,7 @@ fn render_live_gate_tab(
             let sock_resume = run.socket_path.clone();
             let sock_stop = run.socket_path.clone();
             let client_label = run.client.clone();
+            let is_paused = run.paused_reason.is_some();
             runs_section = runs_section.child(
                 div()
                     .id(("ai-live-run", idx))
@@ -406,7 +410,11 @@ fn render_live_gate_tab(
                     .rounded(px(9.0))
                     .bg(tokens.tint(tokens.bg_base, 0.56))
                     .border_1()
-                    .border_color(tokens.tint(tokens.accent_sage, 0.30))
+                    .border_color(if is_paused {
+                        tokens.tint(tokens.status_err, 0.45)
+                    } else {
+                        tokens.tint(tokens.accent_sage, 0.30)
+                    })
                     .child(
                         div()
                             .flex()
@@ -421,7 +429,14 @@ fn render_live_gate_tab(
                                     .items_center()
                                     .gap(px(6.0))
                                     .min_w_0()
-                                    .child(status_dot(tokens.status_ok, 6.0))
+                                    .child(status_dot(
+                                        if is_paused {
+                                            tokens.status_err
+                                        } else {
+                                            tokens.status_ok
+                                        },
+                                        6.0,
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(11.5))
@@ -431,8 +446,29 @@ fn render_live_gate_tab(
                                             .child(run.client.clone()),
                                     ),
                             )
-                            .child(pill_chip(run.policy.clone(), tokens.accent_steel, tokens)),
+                            .child(pill_chip(
+                                if is_paused {
+                                    "PAUSED".to_string()
+                                } else {
+                                    run.policy.clone()
+                                },
+                                if is_paused {
+                                    tokens.status_err
+                                } else {
+                                    tokens.accent_steel
+                                },
+                                tokens,
+                            )),
                     )
+                    .when_some(run.paused_reason.clone(), |el, reason| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(tokens.status_err)
+                                .truncate()
+                                .child(format!("Circuit breaker: {reason}")),
+                        )
+                    })
                     .child(
                         div()
                             .font_family(FONT_MONO)
@@ -510,6 +546,128 @@ fn render_live_gate_tab(
         }
 
         left_scroll = left_scroll.child(runs_section);
+    }
+
+    // 1b. Live Agent Handoffs section (`handoff_session` pushed over IPC)
+    if !snapshot.handoffs.is_empty() {
+        let mut handoffs_section = div().flex().flex_col().gap(px(6.0)).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(section_eyebrow("AGENT HANDOFFS", tokens))
+                .child(pill_chip(
+                    format!("{}", snapshot.handoffs.len()),
+                    tokens.accent_sage,
+                    tokens,
+                )),
+        );
+
+        for (idx, handoff) in snapshot.handoffs.iter().enumerate() {
+            let h_accept = handoff.clone();
+            let h_dismiss = handoff.handoff_id.clone();
+            handoffs_section = handoffs_section.child(
+                div()
+                    .id(("ai-live-handoff", idx))
+                    .flex()
+                    .flex_col()
+                    .p(px(10.0))
+                    .gap(px(5.0))
+                    .rounded(px(9.0))
+                    .bg(tokens.tint(tokens.accent_sage, 0.08))
+                    .border_1()
+                    .border_color(tokens.tint(tokens.accent_sage, 0.34))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.accent_sage)
+                                    .truncate()
+                                    .child(handoff.host.clone()),
+                            )
+                            .child(pill_chip("PRE-FILL", tokens.text_muted, tokens)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(tokens.text_primary)
+                            .child(handoff.summary.clone()),
+                    )
+                    .when_some(handoff.suggested_command.clone(), |el, cmd| {
+                        el.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(tokens.bg_base)
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.0))
+                                .text_color(tokens.text_secondary)
+                                .truncate()
+                                .child(format!("$ {cmd}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                primary_cta_button(
+                                    ("ai-handoff-open", idx),
+                                    "Open & Pre-fill",
+                                    tokens,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _ev, window, cx| {
+                                        match this.core.accept_ai_handoff(&h_accept) {
+                                            Ok(msg) => {
+                                                this.push_toast_with_level(
+                                                    ToastLevel::Success,
+                                                    msg,
+                                                );
+                                                window.focus(&this.focus_handle, cx);
+                                            }
+                                            Err(err) => this.push_toast_with_level(
+                                                ToastLevel::Error,
+                                                format!("Handoff failed: {err}"),
+                                            ),
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                ghost_button(
+                                    ("ai-handoff-dismiss", idx),
+                                    "Dismiss",
+                                    tokens.text_muted,
+                                    tokens,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _ev, _window, cx| {
+                                        this.core.ai_control.dismiss_handoff(&h_dismiss);
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        left_scroll = left_scroll.child(handoffs_section);
     }
 
     // 2. Pending Approval Queue (live Unix socket requests + any legacy local proposals)
@@ -1031,6 +1189,40 @@ fn render_live_approval_detail(
                         cx.notify();
                     })),
                 )
+                .when_some(item.grant_tool, |row, grant_tool| {
+                    let sock_grant = item.socket_path.clone();
+                    let req_grant = item.request_id.clone();
+                    let host_grant = item.host.clone();
+                    row.child(
+                        tinted_button(
+                            "ai-live-grant-btn",
+                            "Approve + 15m Grant",
+                            tokens.ai_amber,
+                            tokens,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            match this.core.ai_control.decide_live_approval_with_grant(
+                                sock_grant.clone(),
+                                req_grant.clone(),
+                                grant_tool,
+                                host_grant.clone(),
+                                15,
+                            ) {
+                                Ok(()) => this.push_toast_with_level(
+                                    ToastLevel::Success,
+                                    format!(
+                                        "Approved + issued 15m grant for {grant_tool:?} on {host_grant}"
+                                    ),
+                                ),
+                                Err(err) => this.push_toast_with_level(
+                                    ToastLevel::Error,
+                                    format!("Grant approval failed: {err}"),
+                                ),
+                            }
+                            cx.notify();
+                        })),
+                    )
+                })
                 .child(
                     primary_cta_button("ai-live-approve-btn", "Approve Once", tokens).on_click(
                         cx.listener(move |this, _ev, _window, cx| {
@@ -1062,45 +1254,58 @@ fn render_connected_idle_detail(
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
-    sculpted_card(tokens)
+    let header = div()
         .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
+        .flex_row()
         .items_center()
-        .justify_center()
-        .p(px(28.0))
+        .justify_between()
         .gap(px(12.0))
+        .pb(px(10.0))
+        .border_b_1()
+        .border_color(tokens.border_subtle)
+        .flex_shrink_0()
         .child(
             div()
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .w(px(44.0))
-                .h(px(44.0))
-                .rounded(px(12.0))
-                .bg(tokens.tint(tokens.status_ok, 0.14))
-                .border_1()
-                .border_color(tokens.tint(tokens.status_ok, 0.34))
-                .child(icon("check", 20.0, tokens.status_ok)),
-        )
-        .child(
-            div()
-                .text_size(px(14.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.text_primary)
-                .child(format!(
-                    "{} Active MCP Agent(s) Monitored — Queue Clear",
-                    snapshot.runs.len()
-                )),
-        )
-        .child(
-            div()
-                .max_w(px(460.0))
-                .text_size(px(11.5))
-                .text_color(tokens.text_secondary)
+                .gap(px(10.0))
                 .child(
-                    "Any out-of-band command, edit_file, or change plan requiring sign-off will appear here immediately with full AST risk tags and diff previews.",
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(34.0))
+                        .h(px(34.0))
+                        .rounded(px(9.0))
+                        .bg(tokens.tint(tokens.status_ok, 0.14))
+                        .border_1()
+                        .border_color(tokens.tint(tokens.status_ok, 0.34))
+                        .child(icon("check", 16.0, tokens.status_ok)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text_primary)
+                                .child(format!(
+                                    "{} Active MCP Agent(s) Subscribed — Approval Queue Clear",
+                                    snapshot.runs.len()
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(tokens.text_secondary)
+                                .child(
+                                    "Streaming live tool calls, circuit-breaker states, and handoffs over Unix IPC.",
+                                ),
+                        ),
                 ),
         )
         .child(
@@ -1108,11 +1313,11 @@ fn render_connected_idle_detail(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .child(
                     ghost_button(
                         "ai-idle-to-sandbox",
-                        "Open Sandbox Tester",
+                        "Sandbox Tester",
                         tokens.text_primary,
                         tokens,
                     )
@@ -1124,7 +1329,7 @@ fn render_connected_idle_detail(
                 .child(
                     ghost_button(
                         "ai-idle-to-audit",
-                        "Inspect Signed Audit",
+                        "Signed Audit",
                         tokens.accent_sage,
                         tokens,
                     )
@@ -1133,7 +1338,129 @@ fn render_connected_idle_detail(
                         cx.notify();
                     })),
                 ),
-        )
+        );
+
+    let feed = if snapshot.activity.is_empty() {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .child(icon("zap", 18.0, tokens.text_muted))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(tokens.text_secondary)
+                    .child(
+                        "Waiting for live agent events — tool calls will stream here in real time.",
+                    ),
+            )
+            .into_any_element()
+    } else {
+        let mut scroll = div()
+            .id("ai-live-activity-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(5.0))
+            .overflow_y_scroll();
+
+        for (idx, ev) in snapshot.activity.iter().enumerate() {
+            let accent = match ev.severity.as_str() {
+                "ok" => tokens.status_ok,
+                "warn" => tokens.ai_amber,
+                "err" => tokens.status_err,
+                _ => tokens.accent_steel,
+            };
+            scroll = scroll.child(
+                div()
+                    .id(("ai-live-activity-row", idx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .bg(tokens.tint(tokens.bg_base, 0.54))
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.0))
+                                    .text_color(tokens.text_muted)
+                                    .whitespace_nowrap()
+                                    .child(ev.ts.clone()),
+                            )
+                            .child(pill_chip(ev.kind.clone(), accent, tokens))
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .text_color(tokens.text_primary)
+                                    .truncate()
+                                    .child(ev.summary.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.5))
+                            .text_color(tokens.text_muted)
+                            .whitespace_nowrap()
+                            .flex_shrink_0()
+                            .child(ev.client.clone()),
+                    ),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(section_eyebrow("LIVE AGENT TELEMETRY STREAM", tokens))
+                    .child(pill_chip(
+                        format!("{} events", snapshot.activity.len()),
+                        tokens.accent_sage,
+                        tokens,
+                    )),
+            )
+            .child(scroll)
+            .into_any_element()
+    };
+
+    sculpted_card(tokens)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .p(px(16.0))
+        .gap(px(12.0))
+        .child(header)
+        .child(feed)
         .into_any_element()
 }
 
@@ -1375,71 +1702,238 @@ fn render_mcp_clients_tab(
         );
     }
 
-    let config_bar = sculpted_card(tokens)
+    let active_pol_summary = ws
+        .core
+        .ai_control
+        .policies
+        .iter()
+        .find(|p| p.name == selected_policy)
+        .cloned();
+    let current_profile_str = active_pol_summary
+        .as_ref()
+        .map(|p| p.profile.as_str())
+        .unwrap_or("observe");
+    let current_tunnels = active_pol_summary.as_ref().is_some_and(|p| p.allow_tunnels);
+
+    let mut profile_switcher = div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .justify_between()
-        .gap(px(12.0))
+        .gap(px(6.0));
+    for (p_idx, (profile_enum, profile_id, label)) in [
+        (Profile::Observe, "observe", "Observe (Read-only)"),
+        (Profile::Operate, "operate", "Operate (Approve Writes)"),
+        (Profile::Oncall, "oncall", "Oncall (Fast Triage)"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let active = current_profile_str == profile_id;
+        let target_pol = selected_policy.clone();
+        profile_switcher = profile_switcher.child(
+            div()
+                .id(("ai-profile-switch", p_idx))
+                .flex()
+                .items_center()
+                .h(px(24.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
+                .bg(if active {
+                    tokens.tint(tokens.accent_sage, 0.16)
+                } else {
+                    tokens.tint(tokens.bg_base, 0.55)
+                })
+                .border_1()
+                .border_color(if active {
+                    tokens.tint(tokens.accent_sage, 0.44)
+                } else {
+                    tokens.border_subtle
+                })
+                .font_family(FONT_MONO)
+                .text_size(px(10.0))
+                .text_color(if active {
+                    tokens.accent_sage
+                } else {
+                    tokens.text_secondary
+                })
+                .cursor_pointer()
+                .hover(move |s| if active { s } else { s.bg(hover_wash) })
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    let ws_name = this.core.active_workspace.clone();
+                    match this.core.ai_control.set_policy_profile(
+                        &ws_name,
+                        &target_pol,
+                        profile_enum.clone(),
+                        None,
+                    ) {
+                        Ok(()) => this.push_toast_with_level(
+                            ToastLevel::Success,
+                            format!("Saved policy '{target_pol}' profile → {profile_id}"),
+                        ),
+                        Err(err) => this.push_toast_with_level(
+                            ToastLevel::Error,
+                            format!("Failed to save policy: {err}"),
+                        ),
+                    }
+                    cx.notify();
+                }))
+                .child(label),
+        );
+    }
+
+    let tunnels_target_pol = selected_policy.clone();
+    let tunnels_current_profile = match current_profile_str {
+        "operate" => Profile::Operate,
+        "oncall" => Profile::Oncall,
+        "yolo" => Profile::Yolo,
+        _ => Profile::Observe,
+    };
+    profile_switcher = profile_switcher.child(
+        div()
+            .id("ai-policy-tunnels-toggle")
+            .flex()
+            .items_center()
+            .h(px(24.0))
+            .px(px(9.0))
+            .rounded(px(6.0))
+            .bg(if current_tunnels {
+                tokens.tint(tokens.ai_amber, 0.14)
+            } else {
+                tokens.tint(tokens.bg_base, 0.55)
+            })
+            .border_1()
+            .border_color(if current_tunnels {
+                tokens.tint(tokens.ai_amber, 0.42)
+            } else {
+                tokens.border_subtle
+            })
+            .font_family(FONT_MONO)
+            .text_size(px(10.0))
+            .text_color(if current_tunnels {
+                tokens.ai_amber
+            } else {
+                tokens.text_muted
+            })
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_wash))
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                let ws_name = this.core.active_workspace.clone();
+                let next_tunnels = !current_tunnels;
+                match this.core.ai_control.set_policy_profile(
+                    &ws_name,
+                    &tunnels_target_pol,
+                    tunnels_current_profile.clone(),
+                    Some(next_tunnels),
+                ) {
+                    Ok(()) => this.push_toast_with_level(
+                        ToastLevel::Info,
+                        format!(
+                            "Policy '{tunnels_target_pol}' ephemeral tunnels: {}",
+                            if next_tunnels { "ENABLED" } else { "DISABLED" }
+                        ),
+                    ),
+                    Err(err) => this.push_toast_with_level(
+                        ToastLevel::Error,
+                        format!("Failed to update tunnel setting: {err}"),
+                    ),
+                }
+                cx.notify();
+            }))
+            .child(if current_tunnels {
+                "Tunnels: ON"
+            } else {
+                "Tunnels: OFF"
+            }),
+    );
+
+    let config_bar = sculpted_card(tokens)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
         .px(px(14.0))
         .py(px(10.0))
         .flex_shrink_0()
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(section_eyebrow("INSTALL TARGET POLICY", tokens))
-                .child(policy_pills),
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(section_eyebrow("INSTALL TARGET POLICY", tokens))
+                        .child(policy_pills),
+                )
+                .child(
+                    div()
+                        .id("ai-guard-hook-toggle")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded(px(7.0))
+                        .bg(if guard_enabled {
+                            tokens.tint(tokens.status_ok, 0.12)
+                        } else {
+                            tokens.tint(tokens.bg_base, 0.55)
+                        })
+                        .border_1()
+                        .border_color(if guard_enabled {
+                            tokens.tint(tokens.status_ok, 0.36)
+                        } else {
+                            tokens.border_subtle
+                        })
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if guard_enabled {
+                            tokens.status_ok
+                        } else {
+                            tokens.text_secondary
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_wash))
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.ai_install_guard = !this.ai_install_guard;
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            if guard_enabled { "shield" } else { "alert" },
+                            12.5,
+                            if guard_enabled {
+                                tokens.status_ok
+                            } else {
+                                tokens.text_muted
+                            },
+                        ))
+                        .child(if guard_enabled {
+                            "Claude Guard Hook: ON"
+                        } else {
+                            "Claude Guard Hook: OFF"
+                        }),
+                ),
         )
         .child(
             div()
-                .id("ai-guard-hook-toggle")
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded(px(7.0))
-                .bg(if guard_enabled {
-                    tokens.tint(tokens.status_ok, 0.12)
-                } else {
-                    tokens.tint(tokens.bg_base, 0.55)
-                })
-                .border_1()
-                .border_color(if guard_enabled {
-                    tokens.tint(tokens.status_ok, 0.36)
-                } else {
-                    tokens.border_subtle
-                })
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if guard_enabled {
-                    tokens.status_ok
-                } else {
-                    tokens.text_secondary
-                })
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_wash))
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.ai_install_guard = !this.ai_install_guard;
-                    cx.notify();
-                }))
-                .child(icon(
-                    if guard_enabled { "shield" } else { "alert" },
-                    12.5,
-                    if guard_enabled {
-                        tokens.status_ok
-                    } else {
-                        tokens.text_muted
-                    },
+                .justify_between()
+                .gap(px(10.0))
+                .pt(px(8.0))
+                .border_t_1()
+                .border_color(tokens.border_subtle)
+                .child(section_eyebrow(
+                    "PERSISTED PROFILE FOR SELECTED POLICY",
+                    tokens,
                 ))
-                .child(if guard_enabled {
-                    "Claude Guard Hook: ON"
-                } else {
-                    "Claude Guard Hook: OFF"
-                }),
+                .child(profile_switcher),
         );
 
     let mut clients_list = div()

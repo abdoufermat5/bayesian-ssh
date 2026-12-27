@@ -1211,6 +1211,168 @@ fn render_living_terminal_card(
         );
     }
 
+    // Optional inline Mineral-Sage AI Handoff banner pushed via MCP `handoff_session`
+    if let Some(handoff) = live_snapshot.handoffs.first().cloned() {
+        let handoff_accept = handoff.clone();
+        let handoff_dismiss_id = handoff.handoff_id.clone();
+        let cta_hover = tokens.tint(tokens.cta_bg, 0.88);
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .mx(px(14.0))
+                .mb(px(10.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .rounded(px(14.0))
+                .bg(tokens.tint(tokens.accent_sage, 0.10))
+                .border_1()
+                .border_color(tokens.tint(tokens.accent_sage, 0.36))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(8.0))
+                                .bg(tokens.tint(tokens.accent_sage, 0.16))
+                                .border_1()
+                                .border_color(tokens.tint(tokens.accent_sage, 0.36))
+                                .flex_shrink_0()
+                                .child(icon("terminal", 14.0, tokens.accent_sage)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(tokens.accent_sage)
+                                                .whitespace_nowrap()
+                                                .child(format!(
+                                                    "AI HANDOFF · {} · {}",
+                                                    handoff.host, handoff.client
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(9.5))
+                                                .text_color(tokens.text_muted)
+                                                .whitespace_nowrap()
+                                                .child("PRE-FILL ONLY"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(tokens.text_primary)
+                                        .truncate()
+                                        .child(handoff.summary.clone()),
+                                )
+                                .when_some(handoff.suggested_command.clone(), |el, cmd| {
+                                    el.child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(10.5))
+                                            .text_color(tokens.text_secondary)
+                                            .truncate()
+                                            .child(format!("$ {cmd}")),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id("mc-ai-handoff-dismiss")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .rounded_full()
+                                .bg(tokens.tint(tokens.text_primary, 0.05))
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_secondary)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_wash))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.core.ai_control.dismiss_handoff(&handoff_dismiss_id);
+                                    cx.notify();
+                                }))
+                                .child("Dismiss"),
+                        )
+                        .child(
+                            div()
+                                .id("mc-ai-handoff-accept")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .h(px(28.0))
+                                .px(px(11.0))
+                                .rounded_full()
+                                .bg(tokens.cta_bg)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.cta_fg)
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(cta_hover))
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    match this.core.accept_ai_handoff(&handoff_accept) {
+                                        Ok(msg) => {
+                                            this.push_toast(msg);
+                                            window.focus(&this.focus_handle, cx);
+                                        }
+                                        Err(err) => {
+                                            this.push_toast(format!("Handoff failed: {err}"));
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(icon("terminal", 12.0, tokens.cta_fg))
+                                .child("Open & Pre-fill"),
+                        ),
+                ),
+        );
+    }
+
     // Subtle bottom SFTP drop / telemetry strip
     let sftp_strip = div()
         .id("mc-sftp-strip")
