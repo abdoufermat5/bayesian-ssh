@@ -237,8 +237,8 @@ pub struct GpuEffectsConfig {
 impl Default for GpuEffectsConfig {
     fn default() -> Self {
         Self {
-            window_blur: true,
-            aurora_opacity: 0.05,
+            window_blur: false,
+            aurora_opacity: 0.0,
             reduced_motion: false,
             font_size_px: 13.0,
             line_height: 1.4,

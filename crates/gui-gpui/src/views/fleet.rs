@@ -3,7 +3,6 @@
 //! 2-column Spatial Host Cards with source badges (`SSH`, `PVE`, `vSphere`, `K8s`, `Docker`,
 //! `AWS SSM`), `PQ`/`CL` badges, search/filter bar, and Parallel Batch Exec matrix.
 
-use bssh_gui_core::events::WorkspaceMode;
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
@@ -216,11 +215,20 @@ pub fn render_fleet(
                                             tokens,
                                         )
                                         .on_click(
-                                            cx.listener(move |this, _ev, _window, cx| {
-                                                this.core.set_mode(WorkspaceMode::Focus);
-                                                this.push_toast(format!(
-                                                    "Opened GPU session to {item_name}"
-                                                ));
+                                            cx.listener(move |this, _ev, window, cx| {
+                                                match this.core.connect_fleet_item(item_id) {
+                                                    Ok(_) => {
+                                                        window.focus(&this.focus_handle, cx);
+                                                        this.push_toast(format!(
+                                                            "Connected to {item_name}"
+                                                        ));
+                                                    }
+                                                    Err(err) => {
+                                                        this.push_toast(format!(
+                                                            "Connect failed ({item_name}): {err}"
+                                                        ));
+                                                    }
+                                                }
                                                 cx.notify();
                                             }),
                                         ),

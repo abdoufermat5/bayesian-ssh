@@ -102,6 +102,7 @@ fn render_spotlight_modal(
     } else {
         for (idx, item) in items.iter().enumerate() {
             let host_name = item.name.clone();
+            let host_id = item.id;
             let latency_label = item
                 .latency_ms
                 .map(|ms| format!("{ms} ms"))
@@ -118,10 +119,17 @@ fn render_spotlight_modal(
                     .rounded(px(9.0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_wash))
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
                         this.core.set_overlay(OverlayKind::None);
-                        this.core.set_mode(WorkspaceMode::Focus);
-                        this.push_toast(format!("Connected to {host_name}"));
+                        match this.core.connect_fleet_item(host_id) {
+                            Ok(_) => {
+                                window.focus(&this.focus_handle, cx);
+                                this.push_toast(format!("Connected to {host_name}"));
+                            }
+                            Err(err) => {
+                                this.push_toast(format!("Connect failed ({host_name}): {err}"));
+                            }
+                        }
                         cx.notify();
                     }))
                     .child(

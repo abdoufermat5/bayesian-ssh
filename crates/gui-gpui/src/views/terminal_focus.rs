@@ -1,14 +1,11 @@
-//! Terminal Focus view (`WorkspaceMode::Focus`, Penpot 02.B & 07.B/07.C).
+//! Primary Terminal workspace (`WorkspaceMode::Focus`).
 //!
-//! Features:
-//! - Multi-split GPU terminal grid (1, 2, or 3 panes).
-//! - Smart Multi-Pane Broadcast bar with `prod` lock pill, unlock toggle, and real-time
-//!   stdout divergence alert banner.
-//! - Pair Ops E2E bar (Read-Only default, timed `Grant Input`, instant red `Revoke Input`).
-//! - OSC 133 command status + 1-click AI Error Diagnosis + Popout Detach inside each pane.
+//! Clean session tab bar + 1/2/3 split GPU terminal panes.
+//! Broadcast guardrail and Pair Ops bars stay completely hidden until explicitly toggled on.
 
-use bssh_gui_core::events::{OverlayKind, PqcBadge};
+use bssh_gui_core::events::OverlayKind;
 use bssh_gui_core::pair_ops::PeerRole;
+use bssh_gui_core::terminal::TerminalSessionSummary;
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
@@ -18,7 +15,7 @@ use crate::components::badges::{
 use crate::components::terminal_pane::{TerminalPaneSpec, render_terminal_pane};
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha};
 
-/// Renders the Terminal Focus multi-split stage.
+/// Renders the full-bleed Terminal workspace.
 pub fn render_terminal_focus(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
@@ -30,126 +27,274 @@ pub fn render_terminal_focus(
         .flex_1()
         .min_h_0()
         .w_full()
-        .px(px(14.0))
-        .py(px(6.0))
+        .px(px(10.0))
+        .py(px(8.0))
         .gap(px(8.0));
 
-    // Top control strip: Smart Multi-Pane Broadcast + Pair Ops E2E + Layout switcher
-    stage = stage.child(render_focus_control_bar(ws, tokens, cx));
+    // Clean 32px session tab & layout strip
+    stage = stage.child(render_session_tab_bar(ws, tokens, cx));
 
-    // Real-time stdout divergence alert banner when broadcast targets diverge
-    let has_divergence = ws
-        .core
-        .broadcast
-        .compute_diff()
-        .is_some_and(|d| d.divergent_count > 0);
-    if has_divergence || ws.focus_pane_count > 1 {
-        stage = stage.child(render_divergence_banner(ws, tokens, cx));
+    // Contextual Broadcast bar — ONLY shown when Broadcast is toggled ON
+    if ws.core.is_broadcast_active() {
+        stage = stage.child(render_broadcast_strip(ws, tokens, cx));
+        if let Some(diff) = ws.core.broadcast.compute_diff()
+            && diff.divergent_count > 0
+        {
+            stage = stage.child(render_divergence_banner(
+                diff.baseline_label,
+                diff.divergent_count,
+                tokens,
+                cx,
+            ));
+        }
     }
 
-    // Multi-split terminal grid
+    // Contextual Pair Ops bar — ONLY shown when a Pair Ops room is active
+    if ws.core.pair_ops.state().active {
+        stage = stage.child(render_pair_ops_strip(ws, tokens, cx));
+    }
+
+    // Main terminal pane(s)
     stage = stage.child(render_pane_grid(ws, tokens, cx));
 
     stage.into_any_element()
 }
 
-fn render_focus_control_bar(
+fn render_session_tab_bar(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
-    let locked = !ws.core.broadcast.is_prod_unlocked() && ws.broadcast_prod_locked;
-    let broadcast_on = ws.core.is_broadcast_active();
+    let active_id = ws.core.active_session_id();
+    let sessions = ws.core.sessions.list_sessions();
     let pane_count = ws.focus_pane_count;
-    let pair_write = ws
-        .core
-        .pair_ops
-        .state()
-        .peers
-        .iter()
-        .any(|p| matches!(p.role, PeerRole::CoPilot { .. }));
+    let broadcast_on = ws.core.is_broadcast_active();
+    let pair_active = ws.core.pair_ops.state().active;
+    let hover_wash = tokens.hover_wash();
 
-    let mut layout_btns = div().flex().flex_row().items_center().gap(px(4.0));
+    let mut tabs = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden();
+
+    for session in sessions {
+        let sid = session.id;
+        let is_active = active_id == Some(sid);
+        tabs = tabs.child(
+            div()
+                .id(("term-tab", sid.as_u128() as usize))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(6.0))
+                .bg(if is_active {
+                    tokens.bg_elevated
+                } else {
+                    tokens.tint(tokens.text_primary, 0.0)
+                })
+                .border_1()
+                .border_color(if is_active {
+                    tokens.border_strong
+                } else {
+                    tokens.border_subtle
+                })
+                .cursor_pointer()
+                .flex_shrink_0()
+                .hover(move |s| if is_active { s } else { s.bg(hover_wash) })
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.core.set_active_session(sid);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }))
+                .child(status_dot(
+                    if is_active {
+                        tokens.accent_sage
+                    } else {
+                        tokens.text_muted
+                    },
+                    5.0,
+                ))
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.0))
+                        .font_weight(if is_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        })
+                        .whitespace_nowrap()
+                        .child(session.title),
+                ),
+        );
+    }
+
+    tabs = tabs.child(
+        div()
+            .id("term-tab-add")
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(26.0))
+            .h(px(26.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .cursor_pointer()
+            .flex_shrink_0()
+            .hover(move |s| s.bg(hover_wash))
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                match this.core.spawn_local_shell("shell") {
+                    Ok(_) => window.focus(&this.focus_handle, cx),
+                    Err(err) => this.push_toast(format!("Failed to open shell: {err}")),
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(px(13.0))
+                    .text_color(tokens.text_secondary)
+                    .child("+"),
+            ),
+    );
+
+    let mut splits = div().flex().flex_row().items_center().gap(px(3.0));
     for count in [1usize, 2, 3] {
         let active = pane_count == count;
-        layout_btns = layout_btns.child(
+        splits = splits.child(
             div()
                 .id(("focus-layout", count))
-                .px(px(8.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
+                .px(px(7.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
                 .bg(if active {
-                    tokens.cta_bg
+                    tokens.bg_elevated
                 } else {
-                    tokens.tint(tokens.text_primary, 0.05)
+                    tokens.tint(tokens.text_primary, 0.0)
                 })
                 .border_1()
                 .border_color(if active {
-                    tokens.cta_bg
+                    tokens.border_strong
                 } else {
                     tokens.border_subtle
                 })
                 .font_family(FONT_MONO)
                 .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(if active {
-                    tokens.cta_fg
+                    tokens.text_primary
                 } else {
-                    tokens.text_secondary
+                    tokens.text_muted
                 })
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                .on_click(cx.listener(move |this, _ev, window, cx| {
                     this.focus_pane_count = count;
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }))
                 .child(format!("{count}P")),
         );
     }
 
+    let controls = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .flex_shrink_0()
+        .child(
+            ghost_button(
+                "broadcast-active-toggle",
+                if broadcast_on {
+                    "Broadcast: ON"
+                } else {
+                    "Broadcast"
+                },
+                if broadcast_on {
+                    tokens.ai_amber
+                } else {
+                    tokens.text_secondary
+                },
+                tokens,
+            )
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                let next = !this.core.is_broadcast_active();
+                this.core.set_broadcast_active(next);
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            })),
+        )
+        .child(
+            ghost_button(
+                "focus-pair-room",
+                if pair_active { "Pair: Live" } else { "Pair" },
+                if pair_active {
+                    tokens.accent_sage
+                } else {
+                    tokens.text_secondary
+                },
+                tokens,
+            )
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.toggle_overlay(OverlayKind::PairOps);
+                cx.notify();
+            })),
+        )
+        .child(div().w(px(1.0)).h(px(16.0)).bg(tokens.border_subtle))
+        .child(splits);
+
     div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .px(px(12.0))
-        .py(px(7.0))
         .gap(px(10.0))
-        .rounded(px(11.0))
-        .bg(tokens.bg_surface)
+        .flex_shrink_0()
+        .child(tabs)
+        .child(controls)
+        .into_any_element()
+}
+
+fn render_broadcast_strip(
+    ws: &BsshWorkspace,
+    tokens: &PaletteTokens,
+    cx: &mut Context<BsshWorkspace>,
+) -> AnyElement {
+    let locked = !ws.core.broadcast.is_prod_unlocked() && ws.broadcast_prod_locked;
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .bg(hex_alpha(0xC2995E, 0.10))
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.tint(tokens.ai_amber, 0.35))
         .flex_shrink_0()
         .child(
-            // Broadcast section
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .min_w_0()
-                .child(section_eyebrow("BROADCAST", tokens))
-                .child(
-                    tinted_button(
-                        "broadcast-active-toggle",
-                        if broadcast_on { "ON" } else { "OFF" },
-                        if broadcast_on {
-                            tokens.accent_sage
-                        } else {
-                            tokens.text_muted
-                        },
-                        tokens,
-                    )
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        let next = !this.core.is_broadcast_active();
-                        this.core.set_broadcast_active(next);
-                        this.push_toast(if next {
-                            "Broadcast input ON (locked prod panes skipped)"
-                        } else {
-                            "Broadcast input OFF (active pane only)"
-                        });
-                        cx.notify();
-                    })),
-                )
+                .child(status_dot(tokens.ai_amber, 6.0))
+                .child(section_eyebrow("MULTI-PANE BROADCAST ACTIVE", tokens))
                 .child(pill_chip(
                     if locked {
                         "prod LOCKED"
@@ -162,12 +307,19 @@ fn render_focus_control_bar(
                         tokens.status_err
                     },
                     tokens,
-                ))
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
                 .child(
                     tinted_button(
                         "broadcast-lock-toggle",
                         if locked {
-                            "Unlock Input"
+                            "Unlock prod"
                         } else {
                             "Re-Lock prod"
                         },
@@ -178,75 +330,108 @@ fn render_focus_control_bar(
                         },
                         tokens,
                     )
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        let currently_unlocked = this.core.broadcast.is_prod_unlocked();
-                        if currently_unlocked {
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.broadcast_prod_locked = !this.broadcast_prod_locked;
+                        if this.broadcast_prod_locked {
                             this.core.broadcast.lock_prod();
-                            this.broadcast_prod_locked = true;
-                            this.push_toast("Broadcast prod lock re-engaged");
                         } else {
-                            let _ = this.core.broadcast.unlock_prod("UNLOCK PROD");
-                            this.broadcast_prod_locked = false;
-                            this.push_toast("Broadcast prod lock unlocked for multi-pane input");
+                            this.core.broadcast.unlock_prod("UNLOCK PROD");
                         }
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     })),
                 )
                 .child(
-                    div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.5))
-                        .text_color(tokens.text_muted)
-                        .whitespace_nowrap()
-                        .child(format!(
-                            "{} targets",
-                            ws.core.broadcast.targets().len().max(pane_count)
-                        )),
+                    ghost_button(
+                        "broadcast-stop",
+                        "Stop Broadcast",
+                        tokens.text_secondary,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.core.set_broadcast_active(false);
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    })),
                 ),
         )
+        .into_any_element()
+}
+
+fn render_pair_ops_strip(
+    ws: &BsshWorkspace,
+    tokens: &PaletteTokens,
+    cx: &mut Context<BsshWorkspace>,
+) -> AnyElement {
+    let pair_write = ws
+        .core
+        .pair_ops
+        .state()
+        .peers
+        .iter()
+        .any(|p| matches!(p.role, PeerRole::CoPilot { .. }));
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .bg(tokens.bg_surface)
+        .border_1()
+        .border_color(tokens.tint(tokens.accent_sage, 0.35))
+        .flex_shrink_0()
         .child(
-            // Pair Ops inline bar + pane layout
             div()
                 .flex()
-                .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .flex_shrink_0()
+                .gap(px(8.0))
+                .child(status_dot(tokens.accent_sage, 6.0))
+                .child(section_eyebrow("PAIR OPS E2E LIVE", tokens))
                 .child(pill_chip(
                     if pair_write {
-                        "Pair: Write 5m"
+                        "Co-Pilot Write"
                     } else {
-                        "Pair: Read-Only"
+                        "Read-Only"
                     },
                     if pair_write {
                         tokens.ai_amber
                     } else {
-                        tokens.accent_steel
+                        tokens.accent_sage
                     },
                     tokens,
-                ))
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
                 .child(
-                    tinted_button("focus-pair-grant", "Grant Input", tokens.ai_amber, tokens)
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            if !this.core.pair_ops.state().active {
-                                let _ = this.core.pair_ops.start_room();
-                            }
-                            let peer_ids: Vec<_> = this
-                                .core
+                    tinted_button(
+                        "focus-pair-grant",
+                        "Grant 5m Input",
+                        tokens.accent_sage,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        let peer_ids: Vec<_> = this
+                            .core
+                            .pair_ops
+                            .state()
+                            .peers
+                            .iter()
+                            .map(|p| p.device_id)
+                            .collect();
+                        for peer_id in peer_ids {
+                            this.core
                                 .pair_ops
-                                .state()
-                                .peers
-                                .iter()
-                                .map(|p| p.device_id)
-                                .collect();
-                            for peer_id in peer_ids {
-                                this.core
-                                    .pair_ops
-                                    .grant_input(peer_id, chrono::Duration::minutes(5));
-                            }
-                            this.push_toast("Granted 5m Pair Ops input lease");
-                            cx.notify();
-                        })),
+                                .grant_input(peer_id, chrono::Duration::minutes(5));
+                        }
+                        cx.notify();
+                    })),
                 )
                 .child(
                     tinted_button(
@@ -257,104 +442,40 @@ fn render_focus_control_bar(
                     )
                     .on_click(cx.listener(|this, _ev, _window, cx| {
                         this.core.pair_ops.revoke_all_input();
-                        this.push_toast("Revoked Pair Ops input immediately");
                         cx.notify();
                     })),
-                )
-                .child(
-                    ghost_button("focus-pair-room", "Room", tokens.text_secondary, tokens)
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.core.set_overlay(OverlayKind::PairOps);
-                            cx.notify();
-                        })),
-                )
-                .child(div().w(px(1.0)).h(px(18.0)).bg(tokens.border_subtle))
-                .child(
-                    tinted_button("focus-new-shell", "+ Shell", tokens.accent_sage, tokens)
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            match this.core.spawn_local_shell("local-shell") {
-                                Ok(_) => this.push_toast("Spawned interactive local shell"),
-                                Err(err) => {
-                                    this.push_toast(format!("Failed to spawn local shell: {err}"));
-                                }
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(layout_btns),
+                ),
         )
         .into_any_element()
 }
 
 fn render_divergence_banner(
-    ws: &BsshWorkspace,
+    baseline: String,
+    divergent_count: usize,
     tokens: &PaletteTokens,
-    cx: &mut Context<BsshWorkspace>,
+    _cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
-    let summary_text = ws
-        .core
-        .broadcast
-        .compute_diff()
-        .and_then(|s| {
-            s.entries
-                .into_iter()
-                .find(|e| !e.matches_baseline)
-                .map(|e| format!("{} diverged from baseline {}", e.label, s.baseline_label))
-        })
-        .unwrap_or_else(|| {
-            "prod-db-02 stdout diverged from prod-db-01 (line 4: replication_lag=18.4ms vs 0.8ms)"
-                .to_string()
-        });
-
     div()
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
-        .px(px(12.0))
-        .py(px(7.0))
-        .rounded(px(9.0))
-        .bg(hex_alpha(0xC2995E, 0.12))
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
+        .bg(hex_alpha(0xC47070, 0.12))
         .border_1()
-        .border_color(tokens.tint(tokens.ai_amber, 0.36))
+        .border_color(tokens.tint(tokens.status_err, 0.38))
         .flex_shrink_0()
+        .child(status_dot(tokens.status_err, 6.0))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .min_w_0()
-                .child(status_dot(tokens.ai_amber, 6.0))
-                .child(
-                    div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.ai_amber)
-                        .whitespace_nowrap()
-                        .child("STDOUT DIVERGENCE"),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(11.0))
-                        .text_color(tokens.text_primary)
-                        .truncate()
-                        .child(summary_text),
-                ),
-        )
-        .child(
-            ghost_button(
-                "divergence-inspect-btn",
-                "Inspect Diff",
-                tokens.ai_amber,
-                tokens,
-            )
-            .on_click(cx.listener(|this, _ev, _window, cx| {
-                this.push_toast("Highlighted divergent stdout line across split panes");
-                cx.notify();
-            })),
+                .font_family(FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(tokens.text_primary)
+                .child(format!(
+                    "{divergent_count} pane(s) diverged from baseline {baseline}"
+                )),
         )
         .into_any_element()
 }
@@ -366,14 +487,65 @@ fn render_pane_grid(
 ) -> AnyElement {
     let active_id = ws.core.active_session_id();
     let palette = ws.core.palette();
-    let sessions = ws.core.sessions.list_sessions();
+    let all_sessions = ws.core.sessions.list_sessions();
     let count = ws.focus_pane_count.clamp(1, 3);
     let prefixes = ["focus-p1", "focus-p2", "focus-p3"];
-    let fallback = [
-        ("prod-db-01", "bastion-eu-01 (ML-KEM-768)", true),
-        ("prod-db-02", "bastion-eu-02 (ML-KEM-768)", true),
-        ("edge-legacy-01", "direct ssh (curve25519)", false),
-    ];
+
+    // Always place the currently active session in pane 0 (or visible in the split)
+    // so clicking a tab or spawning `+ Shell` immediately shows it!
+    let mut visible: Vec<TerminalSessionSummary> = Vec::with_capacity(count);
+    if let Some(aid) = active_id
+        && let Some(active_session) = all_sessions.iter().find(|s| s.id == aid)
+    {
+        visible.push(active_session.clone());
+    }
+    for s in &all_sessions {
+        if visible.len() >= count {
+            break;
+        }
+        if !visible.iter().any(|v| v.id == s.id) {
+            visible.push(s.clone());
+        }
+    }
+
+    if visible.is_empty() {
+        return div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.0))
+            .bg(tokens.bg_base)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(tokens.text_secondary)
+                            .child("No open terminal sessions"),
+                    )
+                    .child(
+                        tinted_button(
+                            "empty-open-shell",
+                            "Open Local Shell",
+                            tokens.accent_sage,
+                            tokens,
+                        )
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            let _ = this.core.spawn_local_shell("shell");
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .into_any_element();
+    }
 
     let mut grid = div()
         .flex()
@@ -381,45 +553,11 @@ fn render_pane_grid(
         .flex_1()
         .min_h_0()
         .w_full()
-        .gap(px(10.0));
+        .gap(px(8.0));
 
-    for idx in 0..count {
-        let session = sessions.get(idx);
-        let (session_id, title, route, pqc, focused, snapshot, progress, last_cmd) =
-            if let Some(s) = session {
-                (
-                    Some(s.id),
-                    s.title.clone(),
-                    s.host_uri.clone(),
-                    s.pqc.clone(),
-                    active_id == Some(s.id) || (active_id.is_none() && idx == 0),
-                    ws.core.sessions.snapshot_grid(s.id, &palette),
-                    Some(s.progress),
-                    s.last_error_block.clone(),
-                )
-            } else {
-                let (t, r, pq) = fallback[idx];
-                let badge = if pq {
-                    PqcBadge::PostQuantum {
-                        algorithm: "mlkem768x25519-sha256".to_string(),
-                    }
-                } else {
-                    PqcBadge::Classical {
-                        algorithm: "curve25519-sha256".to_string(),
-                    }
-                };
-                (
-                    None,
-                    t.to_string(),
-                    r.to_string(),
-                    badge,
-                    idx == 0,
-                    None,
-                    None,
-                    None,
-                )
-            };
-
+    for (idx, s) in visible.into_iter().enumerate() {
+        let focused = active_id == Some(s.id) || (active_id.is_none() && idx == 0);
+        let snapshot = ws.core.sessions.snapshot_grid(s.id, &palette);
         grid = grid.child(
             div()
                 .flex_1()
@@ -428,16 +566,16 @@ fn render_pane_grid(
                 .child(render_terminal_pane(
                     TerminalPaneSpec {
                         id_prefix: prefixes[idx],
-                        session_id,
-                        title,
-                        route,
-                        pqc,
+                        session_id: Some(s.id),
+                        title: s.title,
+                        route: s.host_uri,
+                        pqc: s.pqc,
                         font_size: ws.core.effects.font_size_px,
                         focused,
-                        show_popout: true,
+                        show_popout: false,
                         snapshot,
-                        progress,
-                        last_command: last_cmd,
+                        progress: Some(s.progress),
+                        last_command: s.last_error_block,
                     },
                     tokens,
                     cx,

@@ -1,15 +1,15 @@
-//! GPU monospace terminal pane with OSC 9;4 progress bar, OSC 133 command block status,
-//! 1-click AI Error Diagnosis button, and Popout Detach action.
+//! Clean GPU monospace terminal pane with natural click-to-focus, seamless grid rendering,
+//! OSC 9;4 progress bar, and OSC 133 error diagnosis footer.
 
 use bayesian_ssh::services::ai::synthesis::{ErrorDiagnosisRequest, diagnose_offline_heuristics};
 use bssh_gui_core::events::PqcBadge;
 use bssh_gui_core::osc::{CommandBlock, OscProgress, ProgressState};
 use bssh_gui_core::terminal::{TerminalCellSnapshot, TerminalGridSnapshot};
-use gpui::{AnyElement, Context, FontWeight, Rgba, div, prelude::*, px, relative};
+use gpui::{AnyElement, Context, FontWeight, MouseButton, Rgba, div, prelude::*, px, relative};
 use uuid::Uuid;
 
 use crate::app::BsshWorkspace;
-use crate::components::badges::{ghost_button, pqc_badge, status_dot, tinted_button};
+use crate::components::badges::{pqc_badge, status_dot, tinted_button};
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha};
 
 /// Props controlling a rendered terminal pane instance.
@@ -27,19 +27,21 @@ pub struct TerminalPaneSpec {
     pub last_command: Option<CommandBlock>,
 }
 
-/// Renders a sculpted GPU terminal pane.
+/// Renders a crisp GPU terminal pane. Clicking anywhere inside focuses the pane immediately.
 pub fn render_terminal_pane(
     spec: TerminalPaneSpec,
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
     let border_col = if spec.focused {
-        tokens.border_strong
+        tokens.tint(tokens.accent_sage, 0.55)
     } else {
         tokens.border_subtle
     };
+    let click_sid = spec.session_id;
 
     let mut container = div()
+        .id((spec.id_prefix, 0usize))
         .flex()
         .flex_col()
         .w_full()
@@ -47,20 +49,30 @@ pub fn render_terminal_pane(
         .min_h_0()
         .min_w_0()
         .overflow_hidden()
-        .rounded(px(12.0))
-        .bg(tokens.terminal_bg())
+        .rounded(px(8.0))
+        .bg(tokens.bg_base)
         .border_1()
-        .border_color(border_col);
+        .border_color(border_col)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _ev, window, cx| {
+                if let Some(sid) = click_sid {
+                    this.core.set_active_session(sid);
+                }
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            }),
+        );
 
-    // Header chrome
+    // Compact 30px pane header
     let mut header = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .h(px(34.0))
-        .px(px(12.0))
-        .bg(tokens.tint(tokens.bg_surface, 0.72))
+        .h(px(30.0))
+        .px(px(10.0))
+        .bg(tokens.bg_surface)
         .border_b_1()
         .border_color(tokens.border_subtle)
         .flex_shrink_0()
@@ -69,7 +81,7 @@ pub fn render_terminal_pane(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(7.0))
                 .min_w_0()
                 .child(status_dot(
                     if spec.focused {
@@ -77,14 +89,18 @@ pub fn render_terminal_pane(
                     } else {
                         tokens.text_muted
                     },
-                    6.0,
+                    5.5,
                 ))
                 .child(
                     div()
                         .font_family(FONT_MONO)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_primary)
+                        .text_color(if spec.focused {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        })
                         .whitespace_nowrap()
                         .child(spec.title.clone()),
                 )
@@ -99,19 +115,31 @@ pub fn render_terminal_pane(
                 ),
         );
 
-    if spec.show_popout {
-        let title_for_toast = spec.title.clone();
+    if let Some(sid) = spec.session_id {
+        let hover_wash = tokens.hover_wash();
         header = header.child(
-            ghost_button(
-                format!("{}-popout", spec.id_prefix),
-                "Popout Detach",
-                tokens.text_secondary,
-                tokens,
-            )
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                this.push_toast(format!("Detached {title_for_toast} into native GPU window"));
-                cx.notify();
-            })),
+            div()
+                .id((spec.id_prefix, 9usize))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_wash))
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.core.close_session_and_refocus(sid);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.0))
+                        .text_color(tokens.text_muted)
+                        .child("x"),
+                ),
         );
     }
 
@@ -124,15 +152,21 @@ pub fn render_terminal_pane(
         container = container.child(render_osc_progress_bar(prog, tokens));
     }
 
-    // Terminal grid body
+    // Seamless terminal viewport (zero horizontal striping, unique scroll ID per pane)
     let body = if let Some(ref grid) = spec.snapshot {
-        render_grid_snapshot(grid, spec.font_size, tokens)
+        render_grid_snapshot(spec.id_prefix, grid, spec.font_size, spec.focused, tokens)
     } else {
-        render_default_terminal_buffer(&spec.title, &spec.route, spec.font_size, tokens)
+        render_empty_terminal(
+            spec.id_prefix,
+            &spec.title,
+            &spec.route,
+            spec.font_size,
+            tokens,
+        )
     };
     container = container.child(body);
 
-    // Optional OSC 133 command status footer + 1-click Diagnose Error
+    // Optional OSC 133 error footer + 1-click Diagnose Error
     if let Some(ref cmd) = spec.last_command {
         container = container.child(render_osc_command_banner(
             spec.id_prefix,
@@ -157,7 +191,7 @@ fn render_osc_progress_bar(prog: &OscProgress, tokens: &PaletteTokens) -> AnyEle
 
     div()
         .w_full()
-        .h(px(2.5))
+        .h(px(2.0))
         .bg(tokens.tint(tokens.text_primary, 0.06))
         .flex_shrink_0()
         .child(div().h_full().w(relative(frac)).bg(color))
@@ -165,20 +199,22 @@ fn render_osc_progress_bar(prog: &OscProgress, tokens: &PaletteTokens) -> AnyEle
 }
 
 fn render_grid_snapshot(
+    id_prefix: &'static str,
     grid: &TerminalGridSnapshot,
     font_size: f32,
+    focused: bool,
     tokens: &PaletteTokens,
 ) -> AnyElement {
-    let line_height = (font_size * 1.48).round();
+    let line_height = (font_size * 1.38).round();
     let mut rows = div()
-        .id("term-grid-scroll")
+        .id((id_prefix, 1usize))
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .w_full()
-        .p(px(12.0))
-        .gap(px(2.0))
+        .px(px(12.0))
+        .py(px(8.0))
         .overflow_y_scroll();
 
     for (row_idx, line) in grid.lines.iter().enumerate() {
@@ -190,8 +226,8 @@ fn render_grid_snapshot(
             .font_family(FONT_MONO)
             .text_size(px(font_size));
 
-        // Coalesce consecutive cells with matching fg/bg/bold/cursor into styled runs
-        let runs = coalesce_cells(line, grid.cursor_row == row_idx, grid.cursor_col, tokens);
+        let show_cursor = focused && grid.cursor_row == row_idx;
+        let runs = coalesce_cells(line, show_cursor, grid.cursor_col, tokens);
         for run in runs {
             let mut span = div()
                 .text_color(run.fg)
@@ -221,15 +257,32 @@ struct StyledRun {
     bold: bool,
 }
 
+fn is_base_bg(bg: Rgba, base: Rgba) -> bool {
+    (bg.r - base.r).abs() < 0.02 && (bg.g - base.g).abs() < 0.02 && (bg.b - base.b).abs() < 0.02
+}
+
 fn coalesce_cells(
     cells: &[TerminalCellSnapshot],
     has_cursor_row: bool,
     cursor_col: usize,
     tokens: &PaletteTokens,
 ) -> Vec<StyledRun> {
+    // Trim trailing default-background spaces past cursor to avoid unneeded spans.
+    let mut last_visible = cells
+        .iter()
+        .rposition(|c| {
+            let (r, g, b, a) = c.bg.as_f32_rgba();
+            c.ch != ' ' || (a > 0.01 && !is_base_bg(Rgba { r, g, b, a }, tokens.bg_base))
+        })
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if has_cursor_row {
+        last_visible = last_visible.max((cursor_col + 1).min(cells.len()));
+    }
+
     let mut runs: Vec<StyledRun> = Vec::new();
 
-    for (col_idx, cell) in cells.iter().enumerate() {
+    for (col_idx, cell) in cells.iter().take(last_visible).enumerate() {
         let is_cursor = has_cursor_row && col_idx == cursor_col;
         let fg = if is_cursor {
             tokens.bg_base
@@ -241,8 +294,9 @@ fn coalesce_cells(
             Some(tokens.accent_sage)
         } else {
             let (r, g, b, a) = cell.bg.as_f32_rgba();
-            if a > 0.01 {
-                Some(Rgba { r, g, b, a })
+            let candidate = Rgba { r, g, b, a };
+            if a > 0.01 && !is_base_bg(candidate, tokens.bg_base) {
+                Some(candidate)
             } else {
                 None
             }
@@ -279,136 +333,36 @@ fn coalesce_cells(
     runs
 }
 
-fn render_default_terminal_buffer(
+fn render_empty_terminal(
+    id_prefix: &'static str,
     title: &str,
     route: &str,
     font_size: f32,
     tokens: &PaletteTokens,
 ) -> AnyElement {
-    let lines: Vec<(&'static str, &str, Rgba)> = vec![
-        (
-            "OK",
-            "handshake: ML-KEM-768 + X25519 hybrid key exchange verified (14.2 ms)",
-            tokens.status_ok,
-        ),
-        ("ROUTE", route, tokens.accent_steel),
-        (
-            "CMD",
-            "bssh@prod-db:~$ systemctl status postgresql@16 --no-pager -l",
-            tokens.text_primary,
-        ),
-        (
-            "OUT",
-            "  active (running) · wal_level=logical · replication_lag=0.8ms · pqc_mux=on",
-            tokens.text_secondary,
-        ),
-        (
-            "CMD",
-            "bssh@prod-db:~$ pg_isready -h 127.0.0.1 -p 5432",
-            tokens.text_primary,
-        ),
-        (
-            "OUT",
-            "  127.0.0.1:5432 - accepting connections",
-            tokens.status_ok,
-        ),
-        (
-            "CMD",
-            "bssh@prod-db:~$ tail -n 2 /var/log/postgresql/pg.log",
-            tokens.text_primary,
-        ),
-        (
-            "ERR",
-            "  ERROR: role \"analytics_ro\" password authentication failed (SCRAM-SHA-256)",
-            tokens.status_err,
-        ),
-    ];
-
-    let mut body = div()
-        .id("term-default-scroll")
+    div()
+        .id((id_prefix, 2usize))
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .w_full()
-        .p(px(12.0))
-        .gap(px(4.0))
+        .p(px(16.0))
+        .gap(px(6.0))
         .font_family(FONT_MONO)
         .text_size(px(font_size))
-        .overflow_y_scroll();
-
-    for (tag, text, color) in lines {
-        let gutter_color = match tag {
-            "OK" => tokens.status_ok,
-            "ERR" => tokens.status_err,
-            "ROUTE" => tokens.accent_steel,
-            "CMD" => tokens.accent_sage,
-            _ => tokens.text_muted,
-        };
-        body = body.child(
+        .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .w(px(42.0))
-                        .flex_shrink_0()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(gutter_color)
-                        .child(tag),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(color)
-                        .whitespace_nowrap()
-                        .child(text.to_string()),
-                ),
-        );
-    }
-
-    // Active prompt with block cursor
-    body = body.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .pt(px(4.0))
-            .child(
-                div()
-                    .w(px(42.0))
-                    .flex_shrink_0()
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens.accent_sage)
-                    .child("133;A"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_color(tokens.accent_sage)
-                            .child(format!("bssh@{title}:~$ ")),
-                    )
-                    .child(
-                        div()
-                            .w(px(8.0))
-                            .h(px(font_size + 2.0))
-                            .rounded(px(1.5))
-                            .bg(tokens.accent_sage),
-                    ),
-            ),
-    );
-
-    body.into_any_element()
+                .text_color(tokens.text_secondary)
+                .child(format!("{title} · {route}")),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(tokens.text_muted)
+                .child("Click + Shell or press ^K to connect to a host."),
+        )
+        .into_any_element()
 }
 
 fn render_osc_command_banner(
@@ -418,33 +372,41 @@ fn render_osc_command_banner(
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
-    let failed = cmd.exit_code.map(|code| code != 0).unwrap_or(false);
-    let accent = if failed {
+    let failed = cmd.exit_code.unwrap_or(0) != 0;
+    let status_color = if failed {
         tokens.status_err
     } else {
         tokens.status_ok
     };
-    let status_text = match cmd.exit_code {
-        Some(0) => "OSC 133 · exit 0".to_string(),
-        Some(code) => format!("OSC 133 · exit {code}"),
-        None => "OSC 133 · running".to_string(),
+    let exit_text = match cmd.exit_code {
+        Some(0) => "exit 0".to_string(),
+        Some(code) => format!("exit {code}"),
+        None => "running".to_string(),
     };
+    let duration_text = cmd
+        .finished_at
+        .map(|done| {
+            let ms = (done - cmd.started_at).num_milliseconds().max(0);
+            format!("{ms} ms")
+        })
+        .unwrap_or_else(|| "live".to_string());
 
-    let mut bar = div()
+    let mut row = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .px(px(12.0))
+        .px(px(10.0))
         .py(px(6.0))
+        .gap(px(8.0))
         .bg(if failed {
-            hex_alpha(0xC47070, 0.12)
+            hex_alpha(0xC47070, 0.10)
         } else {
-            tokens.tint(tokens.bg_surface, 0.65)
+            tokens.bg_surface
         })
         .border_t_1()
         .border_color(if failed {
-            tokens.tint(tokens.status_err, 0.34)
+            tokens.tint(tokens.status_err, 0.35)
         } else {
             tokens.border_subtle
         })
@@ -456,31 +418,41 @@ fn render_osc_command_banner(
                 .items_center()
                 .gap(px(8.0))
                 .min_w_0()
-                .child(status_dot(accent, 6.0))
                 .child(
                     div()
                         .font_family(FONT_MONO)
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(accent)
+                        .text_color(status_color)
                         .whitespace_nowrap()
-                        .child(status_text),
+                        .child(exit_text),
                 )
                 .child(
                     div()
                         .font_family(FONT_MONO)
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .text_color(tokens.text_secondary)
                         .truncate()
                         .child(cmd.command.clone()),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.0))
+                        .text_color(tokens.text_muted)
+                        .whitespace_nowrap()
+                        .child(duration_text),
                 ),
         );
 
     if failed {
-        let fallback_cmd = cmd.clone();
-        bar = bar.child(
+        let cmd_text = cmd.command.clone();
+        let exit_code = cmd.exit_code.unwrap_or(1);
+        let output_tail = cmd.output_tail.clone();
+        let cwd = cmd.cwd.clone();
+        row = row.child(
             tinted_button(
-                format!("{id_prefix}-diagnose-btn"),
+                format!("{id_prefix}-diagnose-err"),
                 "Diagnose Error",
                 tokens.ai_amber,
                 tokens,
@@ -490,37 +462,24 @@ fn render_osc_command_banner(
                     .and_then(|sid| this.core.diagnose_last_error(sid))
                     .unwrap_or_else(|| {
                         let req = ErrorDiagnosisRequest {
-                            command: fallback_cmd.command.clone(),
-                            exit_code: fallback_cmd.exit_code.unwrap_or(1),
-                            cwd: fallback_cmd.cwd.clone(),
+                            command: cmd_text.clone(),
+                            exit_code,
+                            cwd: cwd.clone(),
                             host_os: None,
-                            host_kind: Some("ssh".to_string()),
-                            output_tail: fallback_cmd.output_tail.clone(),
+                            host_kind: None,
+                            output_tail: output_tail.clone(),
                         };
                         diagnose_offline_heuristics(&req, &[])
                     });
                 this.push_toast(format!(
-                    "Diagnosed: {} ({} secrets redacted)",
+                    "Diagnosis: {} ({} secrets redacted)",
                     result.root_cause, result.redactions_applied
                 ));
                 this.last_diagnosis = Some(result);
                 cx.notify();
             })),
         );
-    } else {
-        let duration_label = match cmd.finished_at {
-            Some(done) => format!("{} ms", (done - cmd.started_at).num_milliseconds().max(0)),
-            None => "running".to_string(),
-        };
-        bar = bar.child(
-            div()
-                .font_family(FONT_MONO)
-                .text_size(px(10.0))
-                .text_color(tokens.text_muted)
-                .whitespace_nowrap()
-                .child(duration_label),
-        );
     }
 
-    bar.into_any_element()
+    row.into_any_element()
 }

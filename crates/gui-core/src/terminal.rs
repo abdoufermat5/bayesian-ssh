@@ -224,6 +224,126 @@ impl SessionManager {
         Ok(id)
     }
 
+    /// Spawns a local PTY running `ssh` to a remote target (`user@host`, optional port).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors open_virtual_session parameters for direct SSH launch"
+    )]
+    pub fn open_ssh_session(
+        &self,
+        title: String,
+        host_uri: String,
+        ssh_destination: &str,
+        port: Option<u16>,
+        pqc: PqcBadge,
+        is_prod: bool,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Uuid> {
+        let safe_cols = cols.max(20);
+        let safe_rows = rows.max(5);
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: safe_rows,
+                cols: safe_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("failed to open SSH PTY")?;
+
+        let mut cmd = CommandBuilder::new("ssh");
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        if let Some(p) = port {
+            cmd.arg("-p");
+            cmd.arg(p.to_string());
+        }
+        cmd.arg(ssh_destination);
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .context("failed to spawn ssh inside PTY")?;
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .context("failed to clone SSH PTY reader")?;
+        let writer = pair
+            .master
+            .take_writer()
+            .context("failed to acquire SSH PTY writer")?;
+
+        let id = Uuid::new_v4();
+        let size = TermSize {
+            columns: safe_cols as usize,
+            screen_lines: safe_rows as usize,
+        };
+        let state = SessionState {
+            id,
+            title,
+            host_uri,
+            pqc,
+            is_prod,
+            popped_out: false,
+            mux_attached: false,
+            term: Term::new(Config::default(), &size, VoidListener),
+            parser: Processor::new(),
+            osc: OscTracker::new(),
+            pty: Some(PtyHandle {
+                master: pair.master,
+                writer,
+                child,
+            }),
+        };
+
+        let bus = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.order.push(id);
+            guard.sessions.insert(id, state);
+            guard.bus.clone()
+        };
+
+        let manager = self.clone();
+        thread::Builder::new()
+            .name(format!("bssh-ssh-pty-{id}"))
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => manager.feed_output(id, &buf[..n]),
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let exit_code = {
+                    let mut guard = manager
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard
+                        .sessions
+                        .get_mut(&id)
+                        .and_then(|s| s.pty.as_mut())
+                        .and_then(|pty| pty.child.wait().ok())
+                        .map(|status| status.exit_code() as i32)
+                };
+                bus.emit(CoreEvent::SessionExited {
+                    session_id: id,
+                    exit_code,
+                });
+            })
+            .context("failed to spawn SSH PTY reader thread")?;
+
+        Ok(id)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "public contract signature shared with gui-gpui"

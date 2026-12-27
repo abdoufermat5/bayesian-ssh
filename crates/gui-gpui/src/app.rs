@@ -16,7 +16,7 @@ use crate::components::badges::{ghost_button, pill_chip, risk_badge, section_eye
 use crate::components::dock::render_dock;
 use crate::components::overlays::render_active_overlay;
 use crate::components::top_bar::render_top_bar;
-use crate::theme_bridge::{FONT_MONO, FONT_UI, PaletteTokens, PqcPolicy, hex_alpha, shadow_island};
+use crate::theme_bridge::{FONT_MONO, FONT_UI, PaletteTokens, PqcPolicy, shadow_island};
 use crate::views::ai_jail::render_ai_jail;
 use crate::views::files::render_files;
 use crate::views::fleet::render_fleet;
@@ -86,8 +86,10 @@ pub struct BsshWorkspace {
 impl BsshWorkspace {
     /// Bootstraps the workspace from `AppCore::bootstrap()` and focuses the root key context.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let core = AppCore::bootstrap();
+        let mut core = AppCore::bootstrap();
         let mut rx = core.bus.subscribe();
+        // Open a real interactive local shell on launch so the user can type immediately.
+        let _ = core.spawn_local_shell("shell");
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -153,7 +155,7 @@ impl BsshWorkspace {
             fleet_source_filter: "All",
             fleet_pq_only: false,
             batch_selected_hosts: Vec::new(),
-            focus_pane_count: 2,
+            focus_pane_count: 1,
             broadcast_prod_locked: true,
             wire_route_mode: false,
             selected_topology_node: None,
@@ -219,20 +221,13 @@ impl BsshWorkspace {
                         .spotlight_filter(&self.spotlight_query, self.spotlight_pq_only);
                     if let Some(target) = filtered.first() {
                         let name = target.name.clone();
-                        let uri = target.host_uri.clone();
-                        if let Some(session) = self
-                            .core
-                            .sessions
-                            .list_sessions()
-                            .into_iter()
-                            .find(|s| s.title == name || s.host_uri == uri)
-                        {
-                            self.core.set_active_session(session.id);
+                        let fleet_id = target.id;
+                        match self.core.connect_fleet_item(fleet_id) {
+                            Ok(_) => self.push_toast(format!("Connected to {name}")),
+                            Err(err) => self.push_toast(format!("Connect failed ({name}): {err}")),
                         }
                         self.core.set_overlay(OverlayKind::None);
-                        self.core.set_mode(WorkspaceMode::Focus);
                         self.spotlight_query.clear();
-                        self.push_toast(format!("Connected to {name}"));
                     } else {
                         self.push_toast("No matching hosts for Spotlight query");
                     }
@@ -411,16 +406,6 @@ impl BsshWorkspace {
 impl Render for BsshWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = PaletteTokens::from_palette(self.core.palette());
-        let bg_base = if self.core.effects.window_blur {
-            tokens.tint(tokens.bg_base, 0.84)
-        } else {
-            tokens.bg_base
-        };
-        let aurora_alpha = if self.core.effects.reduced_motion {
-            (self.core.effects.aurora_opacity * 0.5).clamp(0.0, 0.25)
-        } else {
-            self.core.effects.aurora_opacity.clamp(0.0, 0.45)
-        };
 
         let mut root = div()
             .id("bssh-workspace-root")
@@ -490,31 +475,9 @@ impl Render for BsshWorkspace {
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .bg(bg_base)
+            .bg(tokens.bg_base)
             .font_family(FONT_UI)
             .text_color(tokens.text_primary)
-            // Quiet ambient corner wash (sage-teal + steel only — zero violet/pink)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(-140.0))
-                    .left(px(-120.0))
-                    .w(px(520.0))
-                    .h(px(340.0))
-                    .rounded_full()
-                    .bg(hex_alpha(0x67A89E, aurora_alpha * 0.22)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(-160.0))
-                    .right(px(-100.0))
-                    .w(px(500.0))
-                    .h(px(320.0))
-                    .rounded_full()
-                    .bg(hex_alpha(0x7C9BB8, aurora_alpha * 0.18)),
-            )
-            // Foreground Spatial Canvas chrome
             .child(render_top_bar(self, &tokens, cx))
             .child(self.render_stage(&tokens, cx))
             .child(render_dock(self, &tokens, cx));

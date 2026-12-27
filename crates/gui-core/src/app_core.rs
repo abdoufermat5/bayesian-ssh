@@ -273,7 +273,7 @@ impl AppCore {
             bus,
             theme: ThemeId::default(),
             effects: GpuEffectsConfig::default(),
-            mode: WorkspaceMode::default(),
+            mode: WorkspaceMode::Focus,
             overlay: OverlayKind::None,
             sessions,
             topology,
@@ -326,9 +326,75 @@ impl AppCore {
         self.broadcast_active = active;
     }
 
-    /// Spawns a real interactive local PTY shell, focuses it, and switches to Focus mode.
+    /// Spawns a real interactive local PTY shell, focuses it, and switches to Terminal mode.
     pub fn spawn_local_shell(&mut self, title: impl Into<String>) -> Result<Uuid> {
-        let id = self.sessions.open_local_shell(title.into(), 100, 28)?;
+        let id = self.sessions.open_local_shell(title.into(), 120, 34)?;
+        self.active_session = Some(id);
+        self.set_mode(WorkspaceMode::Focus);
+        Ok(id)
+    }
+
+    /// Closes a terminal session and refocuses the next remaining session if any.
+    pub fn close_session_and_refocus(&mut self, id: Uuid) {
+        self.sessions.close_session(id);
+        if self.active_session == Some(id) {
+            self.active_session = self.sessions.list_sessions().first().map(|s| s.id);
+        }
+    }
+
+    /// Connects to a fleet host: spawns a real `ssh` PTY for `ssh://` targets, or focuses/creates
+    /// a session tab for hypervisor/container/cloud targets.
+    pub fn connect_fleet_item(&mut self, fleet_id: Uuid) -> Result<Uuid> {
+        let Some(item) = self.fleet.iter().find(|f| f.id == fleet_id).cloned() else {
+            anyhow::bail!("fleet host not found");
+        };
+
+        if let Some(existing) = self
+            .sessions
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.host_uri == item.host_uri)
+        {
+            self.active_session = Some(existing.id);
+            self.set_mode(WorkspaceMode::Focus);
+            return Ok(existing.id);
+        }
+
+        if let Some(rest) = item.host_uri.strip_prefix("ssh://") {
+            let (dest, port) = match rest.rsplit_once(':') {
+                Some((host_part, port_str)) if port_str.parse::<u16>().is_ok() => {
+                    (host_part, port_str.parse::<u16>().ok())
+                }
+                _ => (rest, None),
+            };
+            let id = self.sessions.open_ssh_session(
+                item.name.clone(),
+                item.host_uri.clone(),
+                dest,
+                port,
+                item.pqc.clone(),
+                item.is_prod,
+                120,
+                34,
+            )?;
+            self.active_session = Some(id);
+            self.set_mode(WorkspaceMode::Focus);
+            return Ok(id);
+        }
+
+        let banner = format!(
+            "bssh target: {} ({})\r\nroute: {} · status: ready\r\n",
+            item.name, item.source_kind, item.host_uri
+        );
+        let id = self.sessions.open_virtual_session(
+            item.name,
+            item.host_uri,
+            item.pqc,
+            item.is_prod,
+            120,
+            34,
+            &banner,
+        );
         self.active_session = Some(id);
         self.set_mode(WorkspaceMode::Focus);
         Ok(id)

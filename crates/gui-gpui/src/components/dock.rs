@@ -1,291 +1,211 @@
-//! Adaptive 6-Mode Floating Dock (Penpot Pages 02–07).
+//! Quiet 26px bottom studio status bar (replaces the old collapsed Focus/Unfocus dock trap).
 //!
-//! - In non-Focus modes: renders the centered glass pill with `Canvas`, `Fleet`, `Files`,
-//!   `AI Jail`, `Trust`, `Replay`, plus a quick `Focus` toggle.
-//! - In `WorkspaceMode::Focus`: collapses into a quiet minimal Focus Pill; clicking expands
-//!   back to the Spatial Canvas.
+//! Displays active session telemetry, OSC 7 working directory, PQC posture, Broadcast / Pair Ops
+//! live state, and active theme without ever hiding navigation or trapping focus.
 
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
+use bssh_gui_core::pair_ops::PeerRole;
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
-use crate::components::badges::{key_cap, pqc_badge, status_dot};
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, shadow_island};
+use crate::components::badges::{pqc_badge, status_dot};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, theme_label};
 
-struct DockItem {
-    mode: WorkspaceMode,
-    label: &'static str,
-    shortcut: &'static str,
-}
-
-const DOCK_ITEMS: [DockItem; 6] = [
-    DockItem {
-        mode: WorkspaceMode::Canvas,
-        label: "Canvas",
-        shortcut: "^1",
-    },
-    DockItem {
-        mode: WorkspaceMode::Fleet,
-        label: "Fleet",
-        shortcut: "^2",
-    },
-    DockItem {
-        mode: WorkspaceMode::Files,
-        label: "Files",
-        shortcut: "^3",
-    },
-    DockItem {
-        mode: WorkspaceMode::AiJail,
-        label: "AI Jail",
-        shortcut: "^4",
-    },
-    DockItem {
-        mode: WorkspaceMode::Trust,
-        label: "Trust",
-        shortcut: "^5",
-    },
-    DockItem {
-        mode: WorkspaceMode::Replay,
-        label: "Replay",
-        shortcut: "^6",
-    },
-];
-
-/// Renders the bottom centered adaptive dock or collapsed Focus pill.
+/// Renders the whisper-quiet 26px bottom status bar.
 pub fn render_dock(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
-    let content = if matches!(ws.core.mode, WorkspaceMode::Focus) {
-        render_collapsed_focus_pill(ws, tokens, cx)
-    } else {
-        render_expanded_dock(ws, tokens, cx)
-    };
-
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w_full()
-        .px(px(16.0))
-        .pb(px(12.0))
-        .pt(px(4.0))
-        .flex_shrink_0()
-        .child(content)
-        .into_any_element()
-}
-
-fn render_collapsed_focus_pill(
-    ws: &BsshWorkspace,
-    tokens: &PaletteTokens,
-    cx: &mut Context<BsshWorkspace>,
-) -> AnyElement {
-    let active_session = ws.active_session();
-    let title = active_session
+    let active = ws.active_session();
+    let session_title = active
         .as_ref()
         .map(|s| s.title.clone())
-        .unwrap_or_else(|| "Terminal Focus".to_string());
-    let badge = active_session.map(|s| s.pqc).unwrap_or_default();
-    let panes = ws.focus_pane_count;
+        .unwrap_or_else(|| "No active session".to_string());
+    let cwd = active
+        .as_ref()
+        .and_then(|s| s.cwd.clone())
+        .unwrap_or_default();
+    let pqc = active.map(|s| s.pqc).unwrap_or_default();
+
+    let pqc_pct = ws.core.pqc_summary.readiness_percent;
+    let pqc_color = if pqc_pct >= 90.0 {
+        tokens.status_ok
+    } else if pqc_pct >= 70.0 {
+        tokens.ai_amber
+    } else {
+        tokens.status_err
+    };
+
+    let broadcast_on = ws.core.is_broadcast_active();
+    let pair_state = ws.core.pair_ops.state();
+    let pair_write = pair_state
+        .peers
+        .iter()
+        .any(|p| matches!(p.role, PeerRole::CoPilot { .. }));
+    let pair_label = if pair_write {
+        "Pair: Write"
+    } else if pair_state.active {
+        "Pair: RO"
+    } else {
+        "Pair: Off"
+    };
+    let pair_color = if pair_write {
+        tokens.ai_amber
+    } else if pair_state.active {
+        tokens.accent_sage
+    } else {
+        tokens.text_muted
+    };
+
     let hover_wash = tokens.hover_wash();
 
-    div()
-        .id("collapsed-focus-dock")
+    let mut left = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(10.0))
-        .h(px(34.0))
-        .px(px(12.0))
-        .rounded_full()
-        .bg(tokens.bg_glass)
-        .border_1()
-        .border_color(tokens.border_strong)
-        .shadow(shadow_island())
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_wash))
-        .on_click(cx.listener(|this, _ev, _window, cx| {
-            this.core.set_mode(WorkspaceMode::Canvas);
-            cx.notify();
-        }))
-        .child(status_dot(tokens.accent_sage, 6.0))
+        .min_w_0()
+        .child(status_dot(tokens.accent_sage, 5.5))
         .child(
             div()
                 .font_family(FONT_MONO)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.text_primary)
-                .whitespace_nowrap()
-                .child(title),
-        )
-        .child(pqc_badge(&badge, tokens))
-        .child(
-            div()
-                .font_family(FONT_MONO)
-                .text_size(px(10.0))
-                .text_color(tokens.text_muted)
-                .whitespace_nowrap()
-                .child(format!("{panes} pane{}", if panes == 1 { "" } else { "s" })),
-        )
-        .child(div().w(px(1.0)).h(px(14.0)).bg(tokens.border_subtle))
-        .child(
-            div()
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(tokens.text_secondary)
+                .text_color(tokens.text_primary)
                 .whitespace_nowrap()
-                .child("Expand Dock"),
+                .child(session_title),
         )
-        .into_any_element()
-}
+        .child(pqc_badge(&pqc, tokens));
 
-fn render_expanded_dock(
-    ws: &BsshWorkspace,
-    tokens: &PaletteTokens,
-    cx: &mut Context<BsshWorkspace>,
-) -> AnyElement {
-    let pending_ai = ws
-        .core
-        .ai_proposals
-        .iter()
-        .filter(|p| p.approved.is_none())
-        .count();
-    let mut dock = div()
+    if !cwd.is_empty() {
+        left = left.child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(10.5))
+                .text_color(tokens.text_muted)
+                .truncate()
+                .child(cwd),
+        );
+    }
+
+    let mut right = div()
         .flex()
         .flex_row()
         .items_center()
-        .h(px(46.0))
-        .px(px(6.0))
-        .gap(px(4.0))
-        .rounded(px(16.0))
-        .bg(tokens.bg_glass)
-        .border_1()
-        .border_color(tokens.border_subtle)
-        .shadow(shadow_island());
+        .gap(px(10.0))
+        .flex_shrink_0();
 
-    for (idx, item) in DOCK_ITEMS.iter().enumerate() {
-        let is_active = ws.core.mode == item.mode;
-        let is_ai = matches!(item.mode, WorkspaceMode::AiJail);
-        let bg = if is_active {
-            tokens.cta_bg
-        } else {
-            tokens.tint(tokens.text_primary, 0.0)
-        };
-        let fg = if is_active {
-            tokens.cta_fg
-        } else {
-            tokens.text_secondary
-        };
-        let hover_bg = if is_active {
-            tokens.cta_bg
-        } else {
-            tokens.hover_wash()
-        };
-        let mode = item.mode;
-
-        let mut btn = div()
-            .id(("dock-mode", idx))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .h(px(34.0))
-            .px(px(11.0))
-            .rounded(px(11.0))
-            .bg(bg)
-            .border_1()
-            .border_color(if is_active {
-                tokens.tint(tokens.cta_bg, 0.95)
-            } else {
-                tokens.tint(tokens.text_primary, 0.0)
-            })
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                this.core.set_mode(mode);
-                this.core.set_overlay(OverlayKind::None);
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(if is_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(fg)
-                    .whitespace_nowrap()
-                    .child(item.label),
-            );
-
-        if is_ai && pending_ai > 0 {
-            btn = btn.child(
-                div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded_full()
-                    .bg(if is_active {
-                        tokens.tint(tokens.cta_fg, 0.16)
-                    } else {
-                        tokens.tint(tokens.ai_amber, 0.20)
-                    })
-                    .font_family(FONT_MONO)
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(if is_active {
-                        tokens.cta_fg
-                    } else {
-                        tokens.ai_amber
-                    })
-                    .child(format!("{pending_ai}")),
-            );
-        } else if !is_active {
-            btn = btn.child(key_cap(item.shortcut, tokens));
-        }
-
-        dock = dock.child(btn);
+    if broadcast_on {
+        right = right.child(
+            div()
+                .id("status-broadcast-pill")
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .bg(tokens.tint(tokens.ai_amber, 0.14))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.core.set_broadcast_active(false);
+                    cx.notify();
+                }))
+                .child(status_dot(tokens.ai_amber, 5.0))
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.ai_amber)
+                        .child("BROADCAST ON"),
+                ),
+        );
     }
 
-    let hover_wash = tokens.hover_wash();
-    dock = dock
+    right = right
         .child(
             div()
-                .w(px(1.0))
-                .h(px(20.0))
-                .mx(px(4.0))
-                .bg(tokens.border_subtle),
-        )
-        .child(
-            div()
-                .id("dock-focus-toggle")
+                .id("status-pair-btn")
                 .flex()
                 .items_center()
                 .gap(px(5.0))
-                .h(px(34.0))
-                .px(px(11.0))
-                .rounded(px(11.0))
-                .bg(tokens.tint(tokens.accent_sage, 0.12))
-                .border_1()
-                .border_color(tokens.tint(tokens.accent_sage, 0.30))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_wash))
                 .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.core.set_mode(WorkspaceMode::Focus);
-                    this.core.set_overlay(OverlayKind::None);
+                    this.toggle_overlay(OverlayKind::PairOps);
                     cx.notify();
                 }))
-                .child(status_dot(tokens.accent_sage, 5.5))
+                .child(status_dot(pair_color, 5.0))
                 .child(
                     div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.accent_sage)
-                        .whitespace_nowrap()
-                        .child("Focus"),
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.5))
+                        .text_color(pair_color)
+                        .child(pair_label),
+                ),
+        )
+        .child(
+            div()
+                .id("status-pqc-btn")
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_wash))
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.core.set_mode(WorkspaceMode::Trust);
+                    cx.notify();
+                }))
+                .child(status_dot(pqc_color, 5.0))
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.5))
+                        .text_color(tokens.text_secondary)
+                        .child(format!("Fleet {pqc_pct:.0}% PQ")),
+                ),
+        )
+        .child(
+            div()
+                .id("status-theme-btn")
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_wash))
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.core.set_mode(WorkspaceMode::Settings);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(tokens.text_muted)
+                        .child(theme_label(ws.core.theme)),
                 ),
         );
 
-    dock.into_any_element()
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .h(px(26.0))
+        .px(px(14.0))
+        .bg(tokens.bg_surface)
+        .border_t_1()
+        .border_color(tokens.border_subtle)
+        .flex_shrink_0()
+        .child(left)
+        .child(right)
+        .into_any_element()
 }
