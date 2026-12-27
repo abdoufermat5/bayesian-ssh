@@ -2,12 +2,18 @@
 
 use crate::config::{AppConfig, HostKeyPolicy};
 use crate::database::Database;
+use crate::services::pqc::audit::{probe_host_kex, summarize_fleet};
+use crate::services::pqc::ssh_kex::KexClassification;
 use crate::ui::{Glyph, KvList, Style, Tone, heading};
 use anyhow::Result;
 use chrono::Utc;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+const MAX_CONCURRENT_PQC_PROBES: usize = 16;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuditSeverity {
@@ -23,7 +29,17 @@ pub struct AuditFinding {
     pub remediation: String,
 }
 
-pub async fn execute(fix: bool, config: AppConfig) -> Result<()> {
+pub async fn execute(
+    fix: bool,
+    pqc: bool,
+    timeout: u64,
+    json: bool,
+    config: AppConfig,
+) -> Result<()> {
+    if pqc {
+        return execute_pqc_audit(timeout, json, config).await;
+    }
+
     let style = Style::terminal();
 
     if fix {
@@ -239,6 +255,149 @@ pub async fn execute(fix: bool, config: AppConfig) -> Result<()> {
     Ok(())
 }
 
+/// Returns true for out-of-band URI targets (`pve://`, `vsphere://`, `k8s://`,
+/// `docker://`, `ssm://`, etc.) that should not be TCP-probed as SSH hosts.
+fn is_uri_only_target(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    if let Some((scheme, _)) = lower.split_once("://") {
+        !scheme.is_empty() && scheme != "ssh"
+    } else {
+        false
+    }
+}
+
+async fn execute_pqc_audit(timeout: u64, json: bool, config: AppConfig) -> Result<()> {
+    let database = Database::new(&config)?;
+    let connections = database.list_connections(None, false)?;
+
+    let mut targets = Vec::with_capacity(connections.len());
+    let mut skipped = 0usize;
+    for conn in connections {
+        if is_uri_only_target(&conn.host) {
+            skipped += 1;
+        } else {
+            targets.push((conn.host, conn.port));
+        }
+    }
+
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PQC_PROBES));
+    let timeout_dur = Duration::from_secs(timeout);
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (host, port) in targets {
+        let sem = Arc::clone(&semaphore);
+        join_set.spawn(async move {
+            let permit = sem.acquire_owned().await;
+            let result = probe_host_kex(&host, port, timeout_dur).await;
+            drop(permit);
+            result
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(probe_result) = res {
+            results.push(probe_result);
+        }
+    }
+    results.sort_by(|a, b| a.host.cmp(&b.host).then(a.port.cmp(&b.port)));
+
+    let report = summarize_fleet(&results);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    let style = Style::terminal();
+    let meta = format!("env: {} · timeout: {}s", config.environment, timeout);
+    println!(
+        "{}",
+        heading(&style, "Post-Quantum KEX Readiness Report", Some(&meta))
+    );
+
+    let readiness_tone = if report.total_hosts == 0 {
+        Tone::Dim
+    } else if report.readiness_percent >= 80.0 {
+        Tone::Ok
+    } else if report.readiness_percent >= 40.0 {
+        Tone::Warn
+    } else {
+        Tone::Bad
+    };
+
+    let mut summary = KvList::new();
+    summary.push(
+        "Readiness",
+        style.paint(readiness_tone, &format!("{:.1}%", report.readiness_percent)),
+    );
+    summary.push("Total hosts", report.total_hosts.to_string());
+    summary.push(
+        "Post-Quantum",
+        style.paint(Tone::Ok, &report.pq_count.to_string()),
+    );
+    summary.push(
+        "Classical",
+        style.paint(Tone::Warn, &report.classical_count.to_string()),
+    );
+    summary.push(
+        "Unreachable",
+        style.paint(Tone::Dim, &report.unreachable_count.to_string()),
+    );
+    if skipped > 0 {
+        summary.push("Skipped URIs", skipped.to_string());
+    }
+    println!("{}", summary.render(&style).trim_end_matches('\n'));
+
+    if !report.results.is_empty() {
+        println!("\n{}", style.paint(Tone::Strong, "Hosts"));
+        for r in &report.results {
+            if !r.reachable {
+                let err = r.error.as_deref().unwrap_or("unreachable");
+                println!(
+                    "  {} {}:{} {}",
+                    style.mark(Glyph::Bad),
+                    r.host,
+                    r.port,
+                    style.paint(Tone::Dim, err)
+                );
+                continue;
+            }
+            let (mark, tone, alg) = match &r.best_kex {
+                KexClassification::PostQuantum { algorithm } => {
+                    (style.mark(Glyph::Ok), Tone::Ok, algorithm.as_str())
+                }
+                KexClassification::Classical { algorithm } => {
+                    (style.mark(Glyph::Ask), Tone::Warn, algorithm.as_str())
+                }
+                KexClassification::Unknown => (style.mark(Glyph::Bad), Tone::Bad, "unknown"),
+            };
+            println!(
+                "  {} {}:{} {}",
+                mark,
+                r.host,
+                r.port,
+                style.paint(tone, alg)
+            );
+        }
+    }
+
+    if !report.remediation_queue.is_empty() {
+        println!("\n{}", style.paint(Tone::Strong, "Remediation Queue"));
+        for target in &report.remediation_queue {
+            println!("  {} {target}", style.mark(Glyph::Ask));
+        }
+        println!(
+            "  {}",
+            style.paint(
+                Tone::Dim,
+                "Upgrade OpenSSH to 9.9+ (mlkem768x25519-sha256) or 9.0+ (sntrup761x25519-sha512@openssh.com)."
+            )
+        );
+    }
+
+    Ok(())
+}
+
 /// Files in `~/.ssh` that are not private keys and are conventionally
 /// world-readable (0644), so they must not be reported or chmod-ed as keys.
 fn is_private_key_candidate(path: &Path) -> bool {
@@ -305,7 +464,7 @@ pub fn fix_permissions(config: &AppConfig) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_private_key_candidate;
+    use super::{is_private_key_candidate, is_uri_only_target};
     use std::path::Path;
 
     #[test]
@@ -321,6 +480,23 @@ mod tests {
         }
         for name in ["id_ed25519", "id_rsa", "work_key", "deploy.pem"] {
             assert!(is_private_key_candidate(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn uri_only_targets_are_skipped_by_pqc_audit() {
+        for target in [
+            "pve://node01/lxc/104",
+            "vsphere://vcenter/vm-12",
+            "k8s://prod/default/pod-0",
+            "docker://app",
+            "ssm://i-0123456789abcdef0",
+            "iap://proj/zone/vm",
+        ] {
+            assert!(is_uri_only_target(target), "{target}");
+        }
+        for host in ["web-prod.example.com", "10.0.1.5", "::1", "ssh://web01"] {
+            assert!(!is_uri_only_target(host), "{host}");
         }
     }
 }

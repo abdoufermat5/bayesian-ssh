@@ -48,7 +48,8 @@ Remote Execution, Transfers & Tunnels:
 
 Sessions & Insights:
   history      Show past SSH session history (timestamps, durations, exit codes)
-  replay       Replay a recorded SSH session in the terminal
+  replay       Replay a recorded SSH session or export a redacted Markdown runbook
+  mux          Generate resilient remote multiplexer probe or attach commands (bssh-mux/tmux/screen)
   stats        Show usage statistics (total connections, sessions, top hosts)
   why          Explain the predictive ranking score of a connection in the current context
   workspace    Manage saved Desktop Console workspace layouts (list, remove)
@@ -64,6 +65,7 @@ Teams, Organizations & AI:
   teams        Share connections with your team through an end-to-end encrypted vault
   org          Manage organizations: owners, teams, billing
   ai           Let AI agents operate servers safely (MCP proxy with policy, approvals and audit)
+  diagnose     Diagnose a failed command with pre-dispatch secret redaction (OSC 133 / offline)
 
 Security, Diagnostics & Setup:
   ping         Test SSH reachability of a saved connection (single or multi-host)
@@ -73,7 +75,7 @@ Security, Diagnostics & Setup:
   credentials  Manage stored SSH passwords (set, list, forget, unlock, lock)
   config       View or update global application settings
   env          Manage multi-environment profiles (separate connection databases)
-  desktop      Launch the Tauri desktop GUI (runs detached in the background) [alias: gui]
+  desktop      Launch the desktop GUI (GPUI v3 by default, --legacy for Tauri) [alias: gui]
   completions  Generate shell completion script for bash, zsh, fish, or powershell
   help         Print this message or the help of the given subcommand(s)";
 

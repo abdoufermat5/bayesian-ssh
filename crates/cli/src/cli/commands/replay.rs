@@ -2,23 +2,23 @@
 
 use crate::config::AppConfig;
 use crate::database::Database;
+use crate::services::ai::synthesis::{parse_asciicast_v2, synthesize_runbook_offline};
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const MAX_IDLE_CAP_SECS: f64 = 86_400.0;
 
-pub async fn execute(session: String, speed: f64, idle_cap: f64, config: AppConfig) -> Result<()> {
-    if !speed.is_finite() || speed <= 0.0 {
-        anyhow::bail!("--speed must be a positive number (got {speed})");
-    }
-    if !idle_cap.is_finite() || idle_cap < 0.0 {
-        anyhow::bail!("--idle-cap must be a non-negative number (got {idle_cap})");
-    }
-    let idle_cap = idle_cap.min(MAX_IDLE_CAP_SECS);
-
+pub async fn execute(
+    session: String,
+    speed: f64,
+    idle_cap: f64,
+    runbook: bool,
+    out: Option<PathBuf>,
+    config: AppConfig,
+) -> Result<()> {
     let db = Database::new(&config)?;
     let (_, raw_path) = db
         .recording_path(&session)?
@@ -32,6 +32,45 @@ pub async fn execute(session: String, speed: f64, idle_cap: f64, config: AppConf
             path.display()
         );
     }
+
+    if runbook {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read recording '{}'", path.display()))?;
+        let cast = parse_asciicast_v2(&raw)
+            .with_context(|| format!("failed to parse asciicast '{}'", path.display()))?;
+        let synthesized = synthesize_runbook_offline(&cast, &[]);
+
+        if let Some(out_path) = out {
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create output directory '{}'", parent.display())
+                })?;
+            }
+            std::fs::write(&out_path, &synthesized.markdown)
+                .with_context(|| format!("failed to write runbook to '{}'", out_path.display()))?;
+            println!(
+                "Wrote runbook '{}' to {} ({} snippet(s) extracted, {} secret(s) redacted).",
+                synthesized.title,
+                out_path.display(),
+                synthesized.snippets.len(),
+                synthesized.redactions_applied
+            );
+        } else {
+            print!("{}", synthesized.markdown);
+            if !synthesized.markdown.ends_with('\n') {
+                println!();
+            }
+        }
+        return Ok(());
+    }
+
+    if !speed.is_finite() || speed <= 0.0 {
+        anyhow::bail!("--speed must be a positive number (got {speed})");
+    }
+    if !idle_cap.is_finite() || idle_cap < 0.0 {
+        anyhow::bail!("--idle-cap must be a non-negative number (got {idle_cap})");
+    }
+    let idle_cap = idle_cap.min(MAX_IDLE_CAP_SECS);
 
     let file = File::open(path)
         .with_context(|| format!("failed to open recording '{}'", path.display()))?;

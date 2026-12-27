@@ -62,6 +62,7 @@ impl Cli {
                 | Commands::Forward { .. }
                 | Commands::Proxy { .. },
             ) => true,
+            Some(Commands::Audit { pqc: true, .. }) => true,
             Some(Commands::Tunnel { command }) => matches!(command, TunnelCommands::Up { .. }),
             Some(Commands::Snippet { command }) => matches!(command, SnippetCommands::Run { .. }),
             _ => false,
@@ -260,7 +261,12 @@ impl Cli {
                 commands::config::execute(args, config).await
             }
             Commands::Stats => commands::stats::execute(config).await,
-            Commands::Audit { fix } => commands::audit::execute(fix, config).await,
+            Commands::Audit {
+                fix,
+                pqc,
+                timeout,
+                json,
+            } => commands::audit::execute(fix, pqc, timeout, json, config).await,
             Commands::Key { command } => match command {
                 KeyCommands::List => commands::key::execute_list().await,
                 KeyCommands::Generate { name, key_type } => {
@@ -319,8 +325,12 @@ impl Cli {
                 session,
                 speed,
                 idle_cap,
-            } => commands::replay::execute(session, speed, idle_cap, config).await,
-            Commands::Desktop => commands::desktop::execute(config).await,
+                runbook,
+                out,
+            } => commands::replay::execute(session, speed, idle_cap, runbook, out, config).await,
+            Commands::Desktop { legacy, gpui } => {
+                commands::desktop::execute(legacy, gpui, config).await
+            }
             Commands::Exec {
                 target,
                 all,
@@ -406,6 +416,25 @@ impl Cli {
             } => commands::close::execute(target, all, cleanup, force, config).await,
             Commands::Snippet { command } => commands::snippet::execute(command, config).await,
             Commands::Why { target } => commands::why::execute(target, config).await,
+            Commands::Diagnose {
+                command,
+                exit_code,
+                output,
+                cwd,
+                host,
+                json,
+            } => {
+                let args = commands::diagnose::DiagnoseArgs {
+                    command,
+                    exit_code,
+                    output,
+                    cwd,
+                    host,
+                    json,
+                };
+                commands::diagnose::execute(args).await
+            }
+            Commands::Mux { command } => commands::mux::execute(command).await,
         }
     }
 }
@@ -430,6 +459,8 @@ mod tests {
             vec!["bssh", "snippet", "list"],
             vec!["bssh", "history"],
             vec!["bssh", "audit"],
+            vec!["bssh", "diagnose", "-c", "ls", "-e", "1"],
+            vec!["bssh", "mux", "probe"],
         ] {
             let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
             assert!(
@@ -449,6 +480,7 @@ mod tests {
             vec!["bssh", "snippet", "run", "disk", "web"],
             vec!["bssh", "replay", "abcdef12"],
             vec!["bssh", "proxy", "web", "-D", "1080"],
+            vec!["bssh", "audit", "--pqc"],
         ] {
             let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
             assert!(cli.requires_tokio(), "expected {args:?} to require Tokio");

@@ -10,6 +10,7 @@ use super::source::SourceCommands;
 use super::teams::TeamsCommands;
 use super::tunnel::TunnelCommands;
 use super::workspace::WorkspaceCommands;
+use crate::cli::commands::mux::MuxCommands;
 use crate::cli::parser_ai::AiCommands;
 use clap::Subcommand;
 
@@ -284,6 +285,15 @@ pub enum Commands {
         /// Automatically repair overly permissive file and directory permissions
         #[arg(short = 'f', long)]
         fix: bool,
+        /// Probe saved SSH hosts for post-quantum key exchange (ML-KEM / sntrup761) readiness
+        #[arg(long)]
+        pqc: bool,
+        /// Per-host probe timeout in seconds for --pqc
+        #[arg(long, default_value_t = 5, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=600))]
+        timeout: u64,
+        /// Emit the --pqc report as JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Manage SSH keys (list, generate, copy public keys to remote servers)
@@ -628,15 +638,29 @@ pub enum Commands {
         /// Cap idle pauses to at most this many seconds
         #[arg(long, default_value_t = 2.0, value_name = "SECONDS")]
         idle_cap: f64,
+        /// Synthesize a redacted Markdown runbook from the recording instead of playing it back
+        #[arg(long)]
+        runbook: bool,
+        /// Write the synthesized runbook Markdown to this file (requires --runbook)
+        #[arg(short = 'o', long, value_name = "PATH", requires = "runbook")]
+        out: Option<std::path::PathBuf>,
     },
 
-    /// Launch the Tauri desktop GUI (runs detached in the background)
+    /// Launch the desktop GUI (GPUI by default, or legacy Tauri; runs detached in the background)
     #[command(
         display_order = 607,
         alias = "gui",
-        long_about = "Launch the bayesian-ssh desktop GUI application in the background (detached from terminal)."
+        long_about = "Launch the bayesian-ssh desktop GUI application in the background (detached from terminal).\n\
+            Prefers the native GPUI desktop binary when available, falling back to the legacy Tauri GUI."
     )]
-    Desktop,
+    Desktop {
+        /// Launch the legacy Tauri desktop GUI only
+        #[arg(long, conflicts_with = "gpui")]
+        legacy: bool,
+        /// Launch the native GPUI desktop GUI only
+        #[arg(long, conflicts_with = "legacy")]
+        gpui: bool,
+    },
 
     /// Run a command on remote host(s) and print output locally
     #[command(
@@ -885,6 +909,53 @@ pub enum Commands {
     Why {
         /// Connection name, alias, or ID
         target: String,
+    },
+
+    /// Diagnose a failed command offline with automatic secret redaction
+    #[command(
+        display_order = 305,
+        long_about = "Analyze a failed command and its output using deterministic offline heuristics.\n\
+            All command text, paths, and output are automatically scrubbed of secrets before analysis.\n\n\
+            Examples:\n\
+              bssh diagnose --command 'systemctl restart nginx' --exit-code 1 --output 'Failed to start nginx.service'\n\
+              bssh diagnose --command 'curl http://127.0.0.1:8080' --exit-code 7 --output 'Connection refused' --json"
+    )]
+    Diagnose {
+        /// Command string that failed
+        #[arg(short = 'c', long, value_name = "CMD")]
+        command: String,
+        /// Exit code returned by the command
+        #[arg(short = 'e', long, value_name = "CODE", allow_hyphen_values = true)]
+        exit_code: i32,
+        /// Captured stderr/stdout tail (reads stdin if omitted and stdin is piped)
+        #[arg(short = 'o', long, value_name = "TEXT")]
+        output: Option<String>,
+        /// Working directory when the command ran
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
+        /// Target host label for context
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+        /// Emit the structured diagnosis as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remote session multiplexer helpers (probe snippet and safe attach commands)
+    #[command(
+        display_order = 208,
+        long_about = "Generate POSIX shell snippets for remote session multiplexing.\n\n\
+            `bssh mux probe` checks for `bssh-mux`, `tmux`, and `screen` in priority order.\n\
+            `bssh mux attach` prints a POSIX single-quoted attach-or-create command with a\n\
+            sanitized `bssh-<slug>` session name.\n\n\
+            Examples:\n\
+              bssh mux probe\n\
+              bssh mux attach web-prod --backend tmux\n\
+              bssh mux attach db01 --backend screen"
+    )]
+    Mux {
+        #[command(subcommand)]
+        command: MuxCommands,
     },
 }
 
