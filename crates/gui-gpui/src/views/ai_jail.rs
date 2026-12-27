@@ -13,7 +13,7 @@
 
 use bayesian_ssh::services::ai::types::Profile;
 use bssh_gui_core::ai_control::{LiveAiSnapshot, LiveApprovalItem};
-use bssh_gui_core::events::ToastLevel;
+use bssh_gui_core::events::{ToastLevel, WorkspaceMode};
 use gpui::{AnyElement, Context, FontWeight, Rgba, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
@@ -2197,6 +2197,122 @@ fn render_sandbox_tester_tab(
         );
     }
 
+    let synth_state = ws.core.ai_control.synthesis_state();
+    let provider_label = ws.core.ai_control.llm_backend_label();
+    let synth_card = sculpted_card(tokens)
+        .flex()
+        .flex_col()
+        .p(px(12.0))
+        .gap(px(8.0))
+        .flex_shrink_0()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon("sparkles", 13.0, tokens.ai_amber))
+                        .child(section_eyebrow(
+                            "NATURAL-LANGUAGE COMMAND SYNTHESIZER",
+                            tokens,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(pill_chip(provider_label, tokens.accent_steel, tokens))
+                        .child(
+                            ghost_button(
+                                "ai-synth-config-btn",
+                                "Configure Provider",
+                                tokens.text_secondary,
+                                tokens,
+                            )
+                            .on_click(cx.listener(
+                                |this, _ev, _window, cx| {
+                                    this.sync_llm_form_from_core();
+                                    this.core.set_mode(WorkspaceMode::Settings);
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        render_text_field(
+                            "ai-intent-input",
+                            &ws.ai_intent_field,
+                            ws.ai_intent_focused,
+                            Some("sparkles"),
+                            tokens,
+                        )
+                        .on_click(cx.listener(|this, _ev, window, cx| {
+                            this.ai_intent_focused = true;
+                            this.ai_sandbox_focused = false;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        })),
+                    ),
+                )
+                .child(
+                    primary_cta_button(
+                        "ai-intent-synth-btn",
+                        if synth_state.synth_busy {
+                            "Synthesizing…"
+                        } else {
+                            "Synthesize"
+                        },
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.trigger_command_synthesis();
+                        cx.notify();
+                    })),
+                ),
+        )
+        .when_some(synth_state.latest_synth, |el, res| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(tokens.text_secondary)
+                            .truncate()
+                            .child(res.explanation),
+                    )
+                    .child(pill_chip(
+                        if res.used_llm {
+                            format!("LLM · {} redacted", res.redactions_applied)
+                        } else {
+                            format!("Offline · {} redacted", res.redactions_applied)
+                        },
+                        tokens.accent_sage,
+                        tokens,
+                    )),
+            )
+        });
+
     let input_card = sculpted_card(tokens)
         .flex()
         .flex_col()
@@ -2233,16 +2349,45 @@ fn render_sandbox_tester_tab(
                         )
                         .on_click(cx.listener(|this, _ev, window, cx| {
                             this.ai_sandbox_focused = true;
+                            this.ai_intent_focused = false;
                             window.focus(&this.focus_handle, cx);
                             cx.notify();
                         })),
                     ),
                 )
                 .child(
+                    tinted_button(
+                        "ai-sandbox-prefill",
+                        "Pre-fill Terminal",
+                        tokens.accent_sage,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        let cmd = this.ai_sandbox_field.value.clone();
+                        if this.core.prefill_command_safe(&cmd) {
+                            this.core.set_mode(WorkspaceMode::Canvas);
+                            this.ai_sandbox_focused = false;
+                            this.ai_intent_focused = false;
+                            this.push_toast_with_level(
+                                ToastLevel::Success,
+                                "Pre-filled command in active terminal (not auto-executed)",
+                            );
+                            window.focus(&this.focus_handle, cx);
+                        } else {
+                            this.push_toast_with_level(
+                                ToastLevel::Warning,
+                                "No active terminal session or command is empty",
+                            );
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(
                     ghost_button("ai-sandbox-clear", "Clear", tokens.text_muted, tokens).on_click(
                         cx.listener(|this, _ev, _window, cx| {
                             this.ai_sandbox_field.clear();
                             this.ai_sandbox_focused = true;
+                            this.ai_intent_focused = false;
                             cx.notify();
                         }),
                     ),
@@ -2485,6 +2630,7 @@ fn render_sandbox_tester_tab(
         .flex_1()
         .min_h_0()
         .gap(px(10.0))
+        .child(synth_card)
         .child(input_card)
         .child(verdict_card)
         .child(

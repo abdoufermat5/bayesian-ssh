@@ -123,6 +123,10 @@ pub struct AiConfig {
     /// edit that source can add or remove them. Every tag still counts toward
     /// `approval.two-person`, which can only make a decision stricter.
     pub trusted_tag_sources: Vec<String>,
+    /// Optional local/BYOK LLM backend for terminal error diagnosis, command synthesis, and runbooks.
+    /// Stores API keys strictly by environment variable name — never raw secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_backend: Option<crate::services::ai::synthesis::LlmBackend>,
 }
 
 impl Default for AiConfig {
@@ -132,6 +136,7 @@ impl Default for AiConfig {
             record_output: true,
             approval_timeout_secs: 300,
             trusted_tag_sources: Vec::new(),
+            llm_backend: None,
         }
     }
 }

@@ -905,9 +905,9 @@ impl AppCore {
         }
     }
 
-    /// Diagnoses the session's last OSC 133 error block (or falls back to any session's
-    /// latest error block) using offline heuristics with mandatory secret redaction.
-    pub fn diagnose_last_error(&self, session_id: Uuid) -> Option<ErrorDiagnosisResult> {
+    /// Builds an [`ErrorDiagnosisRequest`] from the session's last OSC 133 error block
+    /// (falling back to any session's latest error block).
+    pub fn build_diagnosis_request(&self, session_id: Uuid) -> Option<ErrorDiagnosisRequest> {
         let sessions = self.sessions.list_sessions();
         let target = sessions.iter().find(|s| s.id == session_id);
         let block = target
@@ -922,15 +922,38 @@ impl AppCore {
                 "ssh".to_string()
             }
         });
-        let req = ErrorDiagnosisRequest {
+        Some(ErrorDiagnosisRequest {
             command: block.command,
             exit_code: block.exit_code.unwrap_or(1),
             cwd: block.cwd,
             host_os: None,
             host_kind,
             output_tail: block.output_tail,
-        };
+        })
+    }
+
+    /// Diagnoses the session's last OSC 133 error block synchronously using offline heuristics
+    /// with mandatory secret redaction.
+    pub fn diagnose_last_error(&self, session_id: Uuid) -> Option<ErrorDiagnosisResult> {
+        let req = self.build_diagnosis_request(session_id)?;
         Some(diagnose_offline_heuristics(&req, &[]))
+    }
+
+    /// Pre-fills a single-line command into the active terminal session WITHOUT appending
+    /// a newline (never auto-executes). Returns `true` if written to a live session.
+    pub fn prefill_command_safe(&mut self, command: &str) -> bool {
+        let single_line = command.replace(['\r', '\n'], " ");
+        let trimmed = single_line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(active_id) = self.active_session {
+            self.sessions
+                .write_input(active_id, trimmed.as_bytes())
+                .is_ok()
+        } else {
+            false
+        }
     }
 
     /// Synthesizes a redacted Markdown runbook from the selected replay entry and writes it

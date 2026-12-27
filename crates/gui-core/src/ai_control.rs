@@ -31,6 +31,11 @@ use bayesian_ssh::services::ai::ipc::{HandoffPayload, ServerMsg};
 use bayesian_ssh::services::ai::policy::{self, DefaultPolicyEngine};
 use bayesian_ssh::services::ai::redact::SecretRedactor;
 use bayesian_ssh::services::ai::store::AiStore;
+use bayesian_ssh::services::ai::synthesis::{
+    CommandSynthRequest, CommandSynthResult, ErrorDiagnosisRequest, ErrorDiagnosisResult,
+    LlmBackend, diagnose_command_error, diagnose_offline_heuristics, synthesize_command_offline,
+    synthesize_shell_command, test_llm_backend,
+};
 use bayesian_ssh::services::ai::types::{
     AiEvent, Analyzer, ApprovalOutcome, ApprovalRequest, ApprovalSubject, Decision, Grant,
     HostFacts, Policy, PolicyEngine, Profile, Redactor, RiskTag, StepAction, Tier, ToolCall,
@@ -180,15 +185,30 @@ pub struct CommandSandboxPreview {
     pub verdict_reason: String,
 }
 
+/// Async synthesis & LLM probe state shared between background worker threads and GPUI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AiSynthesisState {
+    pub diagnosis_busy: bool,
+    pub latest_diagnosis: Option<ErrorDiagnosisResult>,
+    pub synth_busy: bool,
+    pub latest_synth: Option<CommandSynthResult>,
+    pub synth_revision: u64,
+    pub test_busy: bool,
+    pub last_test: Option<(bool, String)>,
+}
+
 /// Shared background control-socket subscriber + static AI/MCP state for the active workspace.
 pub struct AiControlPlane {
     live: Arc<Mutex<LiveAiSnapshot>>,
+    synthesis: Arc<Mutex<AiSynthesisState>>,
+    bus: EventBus,
     watched_ai_dir: Arc<Mutex<PathBuf>>,
     stop_flag: Arc<AtomicBool>,
     pub mcp_clients: Vec<McpClientStatus>,
     pub policies: Vec<PolicySummary>,
     resolved_policies: HashMap<String, Policy>,
     pub selected_policy: String,
+    pub llm_backend: Option<LlmBackend>,
     pub audit_summary: AuditChainSummary,
     pub audit_entries: Vec<AuditLogLine>,
 }
@@ -222,6 +242,7 @@ impl AiControlPlane {
         let bg_live = Arc::clone(&live);
         let bg_dir = Arc::clone(&watched_ai_dir);
         let bg_stop = Arc::clone(&stop_flag);
+        let bg_bus = bus.clone();
 
         let _ = thread::Builder::new()
             .name("bssh-ai-control-subscriber".to_string())
@@ -232,17 +253,20 @@ impl AiControlPlane {
                 else {
                     return;
                 };
-                rt.block_on(run_control_supervisor(bg_dir, bg_live, bg_stop, bus));
+                rt.block_on(run_control_supervisor(bg_dir, bg_live, bg_stop, bg_bus));
             });
 
         Self {
             live,
+            synthesis: Arc::new(Mutex::new(AiSynthesisState::default())),
+            bus,
             watched_ai_dir,
             stop_flag,
             mcp_clients: Vec::new(),
             policies: Vec::new(),
             resolved_policies: HashMap::new(),
             selected_policy: "default".to_string(),
+            llm_backend: None,
             audit_summary: AuditChainSummary::default(),
             audit_entries: Vec::new(),
         }
@@ -253,6 +277,8 @@ impl AiControlPlane {
     pub fn inert() -> Self {
         Self {
             live: Arc::new(Mutex::new(LiveAiSnapshot::default())),
+            synthesis: Arc::new(Mutex::new(AiSynthesisState::default())),
+            bus: EventBus::new(),
             watched_ai_dir: Arc::new(Mutex::new(PathBuf::from("/tmp/bssh-test-ai"))),
             stop_flag: Arc::new(AtomicBool::new(true)),
             mcp_clients: Vec::new(),
@@ -268,6 +294,7 @@ impl AiControlPlane {
                 policy::builtin_profile(Profile::Observe),
             )]),
             selected_policy: "default".to_string(),
+            llm_backend: None,
             audit_summary: AuditChainSummary {
                 entries: 0,
                 ok: true,
@@ -355,6 +382,7 @@ impl AiControlPlane {
         }
         self.policies = policies;
         self.resolved_policies = resolved;
+        self.llm_backend = config.ai.llm_backend.clone();
         if !self.policies.iter().any(|p| p.name == self.selected_policy) {
             self.selected_policy = "default".to_string();
         }
@@ -419,6 +447,241 @@ impl AiControlPlane {
         config.save()?;
         self.refresh_policies_and_audit(workspace);
         Ok(())
+    }
+
+    /// Returns a snapshot of async LLM synthesis / diagnosis / connectivity test state.
+    pub fn synthesis_state(&self) -> AiSynthesisState {
+        self.synthesis
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|p| p.into_inner().clone())
+    }
+
+    /// Clears the stored latest error diagnosis card.
+    pub fn clear_diagnosis(&self) {
+        if let Ok(mut guard) = self.synthesis.lock() {
+            guard.latest_diagnosis = None;
+            guard.diagnosis_busy = false;
+        }
+    }
+
+    /// Returns a concise human-readable label for the configured LLM provider.
+    pub fn llm_backend_label(&self) -> String {
+        match &self.llm_backend {
+            None => "Offline Heuristics".to_string(),
+            Some(LlmBackend::Ollama { model, .. }) => format!("Ollama · {model}"),
+            Some(LlmBackend::OpenAiCompatible {
+                model, api_key_env, ..
+            }) => format!("OpenAI-Compat · {model} (${api_key_env})"),
+            Some(LlmBackend::Anthropic {
+                model, api_key_env, ..
+            }) => format!("Anthropic · {model} (${api_key_env})"),
+            Some(LlmBackend::LocalMcp { .. }) => "Local MCP".to_string(),
+        }
+    }
+
+    /// Checks whether the configured BYOK API-key env var is present (without reading its value).
+    pub fn llm_env_var_status(&self) -> Option<(String, bool)> {
+        match &self.llm_backend {
+            Some(LlmBackend::OpenAiCompatible { api_key_env, .. })
+            | Some(LlmBackend::Anthropic { api_key_env, .. }) => {
+                let present = std::env::var(api_key_env)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false);
+                Some((api_key_env.clone(), present))
+            }
+            _ => None,
+        }
+    }
+
+    /// Persists the workspace LLM synthesis backend (`None` = offline heuristics; BYOK stores
+    /// strictly the environment variable name, never raw API key material).
+    pub fn set_llm_backend(&mut self, workspace: &str, backend: Option<LlmBackend>) -> Result<()> {
+        let mut config = AppConfig::load(Some(workspace.to_string()))?;
+        config.ai.llm_backend = backend.clone();
+        config.save()?;
+        self.llm_backend = backend;
+        if let Ok(mut guard) = self.synthesis.lock() {
+            guard.last_test = None;
+        }
+        Ok(())
+    }
+
+    /// Runs a non-blocking connectivity test against the configured `LlmBackend`.
+    pub fn test_llm_connection_async(&self) {
+        let Some(backend) = self.llm_backend.clone() else {
+            if let Ok(mut guard) = self.synthesis.lock() {
+                guard.test_busy = false;
+                guard.last_test = Some((true, "Offline heuristics active (zero network)".into()));
+            }
+            self.bus.emit(CoreEvent::Toast {
+                level: ToastLevel::Info,
+                message: "Offline heuristics mode requires no external connection".to_string(),
+            });
+            self.bus.emit(CoreEvent::AiControlUpdated);
+            return;
+        };
+
+        let synth = Arc::clone(&self.synthesis);
+        let bus = self.bus.clone();
+        if let Ok(mut guard) = synth.lock() {
+            guard.test_busy = true;
+            guard.last_test = None;
+        }
+        bus.emit(CoreEvent::AiControlUpdated);
+
+        let _ = thread::Builder::new()
+            .name("bssh-ai-llm-test".to_string())
+            .spawn(move || {
+                let res = run_control_io_value(async move { test_llm_backend(&backend).await });
+                let (ok, msg) = match res {
+                    Ok(reply) => (true, format!("Connected ({reply})")),
+                    Err(err) => (false, format!("{err}")),
+                };
+                if let Ok(mut guard) = synth.lock() {
+                    guard.test_busy = false;
+                    guard.last_test = Some((ok, msg.clone()));
+                }
+                bus.emit(CoreEvent::Toast {
+                    level: if ok {
+                        ToastLevel::Success
+                    } else {
+                        ToastLevel::Error
+                    },
+                    message: format!("AI Provider test: {msg}"),
+                });
+                bus.emit(CoreEvent::AiControlUpdated);
+            });
+    }
+
+    /// Diagnoses a failed terminal command asynchronously using the configured LLM provider
+    /// (with 100% pre-dispatch secret redaction and automatic offline heuristic fallback).
+    pub fn diagnose_error_async(&self, req: ErrorDiagnosisRequest) {
+        // Populate instant offline baseline immediately so the UI feels zero-latency.
+        let instant = diagnose_offline_heuristics(&req, &[]);
+        let Some(backend) = self.llm_backend.clone() else {
+            if let Ok(mut guard) = self.synthesis.lock() {
+                guard.diagnosis_busy = false;
+                guard.latest_diagnosis = Some(instant.clone());
+            }
+            self.bus.emit(CoreEvent::Toast {
+                level: ToastLevel::Info,
+                message: format!(
+                    "Diagnosis: {} ({} secrets redacted)",
+                    instant.root_cause, instant.redactions_applied
+                ),
+            });
+            self.bus.emit(CoreEvent::AiControlUpdated);
+            return;
+        };
+
+        let synth = Arc::clone(&self.synthesis);
+        let bus = self.bus.clone();
+        let label = self.llm_backend_label();
+        if let Ok(mut guard) = synth.lock() {
+            guard.diagnosis_busy = true;
+            guard.latest_diagnosis = Some(instant.clone());
+        }
+        bus.emit(CoreEvent::Toast {
+            level: ToastLevel::Info,
+            message: format!("Analyzing error with {label}…"),
+        });
+        bus.emit(CoreEvent::AiControlUpdated);
+
+        let _ = thread::Builder::new()
+            .name("bssh-ai-diagnose".to_string())
+            .spawn(move || {
+                let res = run_control_io_value(async move {
+                    diagnose_command_error(Some(&backend), &req, &[]).await
+                });
+                match res {
+                    Ok(diag) => {
+                        let toast_msg = format!(
+                            "AI Diagnosis: {} ({} secrets redacted)",
+                            diag.root_cause, diag.redactions_applied
+                        );
+                        if let Ok(mut guard) = synth.lock() {
+                            guard.diagnosis_busy = false;
+                            guard.latest_diagnosis = Some(diag);
+                        }
+                        bus.emit(CoreEvent::Toast {
+                            level: ToastLevel::Success,
+                            message: toast_msg,
+                        });
+                    }
+                    Err(err) => {
+                        if let Ok(mut guard) = synth.lock() {
+                            guard.diagnosis_busy = false;
+                            guard.latest_diagnosis = Some(instant);
+                        }
+                        bus.emit(CoreEvent::Toast {
+                            level: ToastLevel::Warning,
+                            message: format!("LLM unavailable ({err}); showing offline diagnosis"),
+                        });
+                    }
+                }
+                bus.emit(CoreEvent::AiControlUpdated);
+            });
+    }
+
+    /// Synthesizes a shell command from natural language asynchronously (falls back cleanly
+    /// to offline heuristics if no provider is configured or the provider is unreachable).
+    pub fn synthesize_command_async(&self, req: CommandSynthRequest) {
+        if req.intent.trim().is_empty() {
+            return;
+        }
+        let Some(backend) = self.llm_backend.clone() else {
+            let res = synthesize_command_offline(&req, &[]);
+            if let Ok(mut guard) = self.synthesis.lock() {
+                guard.synth_busy = false;
+                guard.latest_synth = Some(res);
+                guard.synth_revision = guard.synth_revision.wrapping_add(1);
+            }
+            self.bus.emit(CoreEvent::AiControlUpdated);
+            return;
+        };
+
+        let synth = Arc::clone(&self.synthesis);
+        let bus = self.bus.clone();
+        if let Ok(mut guard) = synth.lock() {
+            guard.synth_busy = true;
+        }
+        bus.emit(CoreEvent::AiControlUpdated);
+
+        let _ = thread::Builder::new()
+            .name("bssh-ai-synth".to_string())
+            .spawn(move || {
+                let fallback_req = req.clone();
+                let res = run_control_io_value(async move {
+                    synthesize_shell_command(Some(&backend), &req, &[]).await
+                });
+                match res {
+                    Ok(out) => {
+                        if let Ok(mut guard) = synth.lock() {
+                            guard.synth_busy = false;
+                            guard.latest_synth = Some(out);
+                            guard.synth_revision = guard.synth_revision.wrapping_add(1);
+                        }
+                        bus.emit(CoreEvent::Toast {
+                            level: ToastLevel::Success,
+                            message: "Synthesized command loaded into AST Sandbox".to_string(),
+                        });
+                    }
+                    Err(err) => {
+                        let fallback = synthesize_command_offline(&fallback_req, &[]);
+                        if let Ok(mut guard) = synth.lock() {
+                            guard.synth_busy = false;
+                            guard.latest_synth = Some(fallback);
+                            guard.synth_revision = guard.synth_revision.wrapping_add(1);
+                        }
+                        bus.emit(CoreEvent::Toast {
+                            level: ToastLevel::Warning,
+                            message: format!("LLM unavailable ({err}); used offline synthesis"),
+                        });
+                    }
+                }
+                bus.emit(CoreEvent::AiControlUpdated);
+            });
     }
 
     /// Installs or uninstalls the `bssh` MCP server entry in a detected AI client config.

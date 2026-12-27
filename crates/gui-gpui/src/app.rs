@@ -8,7 +8,9 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use bayesian_ssh::services::ai::synthesis::ErrorDiagnosisResult;
+use bayesian_ssh::services::ai::synthesis::{
+    CommandSynthRequest, ErrorDiagnosisResult, LlmBackend,
+};
 use bssh_gui_core::app_core::AppCore;
 use bssh_gui_core::events::{CoreEvent, OverlayKind, ToastLevel, WorkspaceMode};
 use bssh_gui_core::terminal::TerminalSessionSummary;
@@ -133,7 +135,13 @@ pub struct BsshWorkspace {
     pub ai_jail_tab: usize,
     pub ai_sandbox_field: TextFieldState,
     pub ai_sandbox_focused: bool,
+    pub ai_intent_field: TextFieldState,
+    pub ai_intent_focused: bool,
+    pub ai_synth_applied_rev: u64,
     pub ai_install_guard: bool,
+    pub llm_provider_kind: usize,
+    pub llm_fields: [TextFieldState; 3],
+    pub llm_active_field: Option<usize>,
     pub selected_replay_index: usize,
     pub replay_progress: f32,
     pub replay_playing: bool,
@@ -218,6 +226,20 @@ impl BsshWorkspace {
                 let ok = this
                     .update(cx, |ws, cx| {
                         let mut dirty = needs_repaint;
+                        let synth_state = ws.core.ai_control.synthesis_state();
+                        if synth_state.latest_diagnosis != ws.last_diagnosis
+                            && synth_state.latest_diagnosis.is_some()
+                        {
+                            ws.last_diagnosis = synth_state.latest_diagnosis;
+                            dirty = true;
+                        }
+                        if synth_state.synth_revision > ws.ai_synth_applied_rev
+                            && let Some(res) = synth_state.latest_synth
+                        {
+                            ws.ai_sandbox_field.set_value(res.command);
+                            ws.ai_synth_applied_rev = synth_state.synth_revision;
+                            dirty = true;
+                        }
                         for (level, msg) in toast_updates.drain(..) {
                             ws.toasts.push(level, msg);
                             dirty = true;
@@ -247,6 +269,8 @@ impl BsshWorkspace {
         let onboarding_open = core.should_show_onboarding();
         let onboarding_ssh_preview = core.ssh_config_preview();
         let active_ws_name = core.active_workspace.clone();
+        let (llm_provider_kind, llm_fields) =
+            llm_form_from_backend(core.ai_control.llm_backend.as_ref());
 
         Self {
             core,
@@ -291,7 +315,15 @@ impl BsshWorkspace {
                 "systemctl status nginx",
             ),
             ai_sandbox_focused: false,
+            ai_intent_field: TextFieldState::new(
+                "Describe a command in plain language (e.g. show listening TCP ports)...",
+            ),
+            ai_intent_focused: false,
+            ai_synth_applied_rev: 0,
             ai_install_guard: true,
+            llm_provider_kind,
+            llm_fields,
+            llm_active_field: None,
             selected_replay_index: 0,
             replay_progress: 0.58,
             replay_playing: false,
@@ -481,6 +513,9 @@ impl BsshWorkspace {
                 self.hovered_topology_node = None;
                 self.selected_ai_index = 0;
                 self.ai_sandbox_focused = false;
+                self.ai_intent_focused = false;
+                self.llm_active_field = None;
+                self.sync_llm_form_from_core();
                 self.selected_replay_index = 0;
                 self.replay_playing = false;
                 self.last_diagnosis = None;
@@ -721,6 +756,122 @@ impl BsshWorkspace {
         self.wake_animations();
     }
 
+    /// Synchronizes the Settings LLM provider form inputs from `self.core.ai_control.llm_backend`.
+    pub fn sync_llm_form_from_core(&mut self) {
+        let (kind, fields) = llm_form_from_backend(self.core.ai_control.llm_backend.as_ref());
+        self.llm_provider_kind = kind;
+        self.llm_fields = fields;
+    }
+
+    /// Switches the selected LLM provider kind in Settings and loads sensible defaults.
+    pub fn select_llm_provider_kind(&mut self, kind: usize) {
+        self.llm_provider_kind = kind.min(3);
+        self.llm_active_field = None;
+        match self.llm_provider_kind {
+            1 => {
+                self.llm_fields[0].set_value("http://127.0.0.1:11434");
+                self.llm_fields[1].set_value("llama3.2");
+                self.llm_fields[2].clear();
+            }
+            2 => {
+                self.llm_fields[0].set_value("https://api.openai.com");
+                self.llm_fields[1].set_value("gpt-4o-mini");
+                self.llm_fields[2].set_value("OPENAI_API_KEY");
+            }
+            3 => {
+                self.llm_fields[0].set_value("https://api.anthropic.com");
+                self.llm_fields[1].set_value("claude-sonnet-4-20250514");
+                self.llm_fields[2].set_value("ANTHROPIC_API_KEY");
+            }
+            _ => {}
+        }
+    }
+
+    /// Validates and persists the Settings LLM provider form to the active workspace's `config.json`.
+    pub fn save_llm_provider_settings(&mut self) {
+        let endpoint = self.llm_fields[0].value.trim().to_string();
+        let model = self.llm_fields[1].value.trim().to_string();
+        let api_key_env = self.llm_fields[2].value.trim().to_string();
+
+        let backend = match self.llm_provider_kind {
+            0 => None,
+            1 => {
+                if endpoint.is_empty() || model.is_empty() {
+                    self.push_toast_with_level(
+                        ToastLevel::Warning,
+                        "Ollama requires both an endpoint URL and a model name",
+                    );
+                    return;
+                }
+                Some(LlmBackend::Ollama { endpoint, model })
+            }
+            2 => {
+                if endpoint.is_empty() || model.is_empty() || api_key_env.is_empty() {
+                    self.push_toast_with_level(
+                        ToastLevel::Warning,
+                        "OpenAI-Compatible requires endpoint, model, and API key env-var name",
+                    );
+                    return;
+                }
+                Some(LlmBackend::OpenAiCompatible {
+                    endpoint,
+                    model,
+                    api_key_env,
+                })
+            }
+            _ => {
+                if endpoint.is_empty() || model.is_empty() || api_key_env.is_empty() {
+                    self.push_toast_with_level(
+                        ToastLevel::Warning,
+                        "Anthropic requires endpoint, model, and API key env-var name",
+                    );
+                    return;
+                }
+                Some(LlmBackend::Anthropic {
+                    endpoint,
+                    model,
+                    api_key_env,
+                })
+            }
+        };
+
+        let ws_name = self.core.active_workspace.clone();
+        match self.core.ai_control.set_llm_backend(&ws_name, backend) {
+            Ok(()) => {
+                let label = self.core.ai_control.llm_backend_label();
+                self.push_toast_with_level(
+                    ToastLevel::Success,
+                    format!("Saved AI provider for '{ws_name}': {label}"),
+                );
+            }
+            Err(err) => {
+                self.push_toast_with_level(
+                    ToastLevel::Error,
+                    format!("Failed to save AI provider: {err}"),
+                );
+            }
+        }
+    }
+
+    /// Triggers async natural-language command synthesis from `self.ai_intent_field`.
+    pub fn trigger_command_synthesis(&mut self) {
+        let intent = self.ai_intent_field.value.trim().to_string();
+        if intent.is_empty() {
+            self.push_toast_with_level(ToastLevel::Warning, "Enter an intent to synthesize");
+            return;
+        }
+        let cwd = self
+            .active_session()
+            .and_then(|s| s.last_error_block.and_then(|b| b.cwd));
+        self.core
+            .ai_control
+            .synthesize_command_async(CommandSynthRequest {
+                intent,
+                host_os: Some("linux".to_string()),
+                cwd,
+            });
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -863,18 +1014,70 @@ impl BsshWorkspace {
             return;
         }
 
-        // 3b. AI Jail Sandbox Tester input routing
-        if self.core.mode == WorkspaceMode::AiJail
-            && self.ai_jail_tab == 2
-            && self.ai_sandbox_focused
-        {
-            if ks.key == "escape" {
-                self.ai_sandbox_focused = false;
-                cx.notify();
-            } else {
-                let clip = cx.read_from_clipboard().and_then(|item| item.text());
-                if self.ai_sandbox_field.handle_key(ks, clip) {
+        // 3b. AI Jail Sandbox Tester & NL Command Synthesizer input routing
+        if self.core.mode == WorkspaceMode::AiJail && self.ai_jail_tab == 2 {
+            if self.ai_intent_focused {
+                match ks.key.as_str() {
+                    "escape" => {
+                        self.ai_intent_focused = false;
+                        cx.notify();
+                    }
+                    "enter" => {
+                        self.trigger_command_synthesis();
+                        cx.notify();
+                    }
+                    _ => {
+                        let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                        if self.ai_intent_field.handle_key(ks, clip) {
+                            cx.notify();
+                        }
+                    }
+                }
+                return;
+            }
+            if self.ai_sandbox_focused {
+                if ks.key == "escape" {
+                    self.ai_sandbox_focused = false;
                     cx.notify();
+                } else {
+                    let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                    if self.ai_sandbox_field.handle_key(ks, clip) {
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+        }
+
+        // 3c. Settings AI Provider input routing
+        if self.core.mode == WorkspaceMode::Settings
+            && let Some(idx) = self.llm_active_field
+        {
+            let max_fields = if self.llm_provider_kind == 1 { 2 } else { 3 };
+            match ks.key.as_str() {
+                "escape" => {
+                    self.llm_active_field = None;
+                    cx.notify();
+                }
+                "tab" => {
+                    let next = if ks.modifiers.shift {
+                        (idx + max_fields - 1) % max_fields
+                    } else {
+                        (idx + 1) % max_fields
+                    };
+                    self.llm_active_field = Some(next);
+                    cx.notify();
+                }
+                "enter" => {
+                    self.save_llm_provider_settings();
+                    self.llm_active_field = None;
+                    cx.notify();
+                }
+                _ => {
+                    let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                    if self.llm_fields[idx.min(2)].handle_key(ks, clip) {
+                        cx.notify();
+                    }
                 }
             }
             return;
@@ -926,7 +1129,11 @@ impl BsshWorkspace {
                             .items_center()
                             .gap(px(8.0))
                             .child(section_eyebrow("AI ERROR DIAGNOSIS", tokens))
-                            .child(risk_badge(&diag.risk_level, tokens)),
+                            .child(risk_badge(&diag.risk_level, tokens))
+                            .when(
+                                self.core.ai_control.synthesis_state().diagnosis_busy,
+                                |el| el.child(pill_chip("LLM analyzing…", tokens.ai_amber, tokens)),
+                            ),
                     )
                     .child(
                         ghost_button(
@@ -937,6 +1144,7 @@ impl BsshWorkspace {
                         )
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.last_diagnosis = None;
+                            this.core.ai_control.clear_diagnosis();
                             cx.notify();
                         })),
                     ),
@@ -956,6 +1164,7 @@ impl BsshWorkspace {
             );
 
         if let Some(ref fix) = diag.suggested_fix {
+            let fix_cmd = extract_inline_command(fix);
             card = card.child(
                 div()
                     .px(px(10.0))
@@ -969,13 +1178,50 @@ impl BsshWorkspace {
                     .text_color(tokens.text_primary)
                     .child(fix.clone()),
             );
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(pill_chip(
+                        format!("{} secrets redacted", diag.redactions_applied),
+                        tokens.status_ok,
+                        tokens,
+                    ))
+                    .child(
+                        ghost_button(
+                            "diagnosis-prefill-fix",
+                            "Pre-fill Fix",
+                            tokens.ai_amber,
+                            tokens,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _ev, window, cx| {
+                                if this.core.prefill_command_safe(&fix_cmd) {
+                                    this.last_diagnosis = None;
+                                    this.core.ai_control.clear_diagnosis();
+                                    this.push_toast("Pre-filled suggested fix (not auto-executed)");
+                                    window.focus(&this.focus_handle, cx);
+                                } else {
+                                    this.push_toast_with_level(
+                                        ToastLevel::Warning,
+                                        "No active terminal session to pre-fill",
+                                    );
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            );
+        } else {
+            card = card.child(div().flex().flex_row().items_center().child(pill_chip(
+                format!("{} secrets redacted", diag.redactions_applied),
+                tokens.status_ok,
+                tokens,
+            )));
         }
-
-        card = card.child(div().flex().flex_row().items_center().child(pill_chip(
-            format!("{} secrets redacted", diag.redactions_applied),
-            tokens.status_ok,
-            tokens,
-        )));
 
         Some(card.into_any_element())
     }
@@ -1116,9 +1362,20 @@ impl Render for BsshWorkspace {
                         cx.notify();
                     } else if this.core.mode == WorkspaceMode::AiJail
                         && this.ai_jail_tab == 2
+                        && this.ai_intent_focused
+                    {
+                        paste_into_field(&mut this.ai_intent_field, text);
+                        cx.notify();
+                    } else if this.core.mode == WorkspaceMode::AiJail
+                        && this.ai_jail_tab == 2
                         && this.ai_sandbox_focused
                     {
                         paste_into_field(&mut this.ai_sandbox_field, text);
+                        cx.notify();
+                    } else if this.core.mode == WorkspaceMode::Settings
+                        && let Some(idx) = this.llm_active_field
+                    {
+                        paste_into_field(&mut this.llm_fields[idx.min(2)], text);
                         cx.notify();
                     } else if this.core.overlay == OverlayKind::None
                         && matches!(this.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
@@ -1136,6 +1393,8 @@ impl Render for BsshWorkspace {
                     || this.core.overlay != OverlayKind::None
                     || this.fleet_search_focused
                     || this.ai_sandbox_focused
+                    || this.ai_intent_focused
+                    || this.llm_active_field.is_some()
                     || !this.toasts.is_empty()
                     || this.last_diagnosis.is_some();
                 if this.add_host_open {
@@ -1148,11 +1407,16 @@ impl Render for BsshWorkspace {
                     this.core.set_overlay(OverlayKind::None);
                 } else if this.fleet_search_focused {
                     this.fleet_search_focused = false;
+                } else if this.ai_intent_focused {
+                    this.ai_intent_focused = false;
                 } else if this.ai_sandbox_focused {
                     this.ai_sandbox_focused = false;
+                } else if this.llm_active_field.is_some() {
+                    this.llm_active_field = None;
                 } else {
                     this.toasts.clear();
                     this.last_diagnosis = None;
+                    this.core.ai_control.clear_diagnosis();
                 }
                 if !dismissed_ui
                     && matches!(this.core.mode, WorkspaceMode::Canvas | WorkspaceMode::Focus)
@@ -1229,10 +1493,14 @@ impl Render for BsshWorkspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ModeSettings, window, cx| {
+                this.sync_llm_form_from_core();
                 this.core.set_mode(WorkspaceMode::Settings);
                 this.core.set_overlay(OverlayKind::None);
                 this.add_host_open = false;
                 this.fleet_search_focused = false;
+                this.ai_sandbox_focused = false;
+                this.ai_intent_focused = false;
+                this.llm_active_field = None;
                 this.dock_hovered = false;
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
@@ -1410,4 +1678,63 @@ pub(crate) fn keystroke_to_terminal_bytes(ks: &Keystroke) -> Option<Vec<u8>> {
             }
         }
     }
+}
+
+fn llm_form_from_backend(backend: Option<&LlmBackend>) -> (usize, [TextFieldState; 3]) {
+    match backend {
+        Some(LlmBackend::Ollama { endpoint, model }) => (
+            1,
+            [
+                TextFieldState::with_value("http://127.0.0.1:11434", endpoint.clone()),
+                TextFieldState::with_value("llama3.2", model.clone()),
+                TextFieldState::new("Not used for local Ollama"),
+            ],
+        ),
+        Some(LlmBackend::OpenAiCompatible {
+            endpoint,
+            model,
+            api_key_env,
+        }) => (
+            2,
+            [
+                TextFieldState::with_value("https://api.openai.com", endpoint.clone()),
+                TextFieldState::with_value("gpt-4o-mini", model.clone()),
+                TextFieldState::with_value("OPENAI_API_KEY", api_key_env.clone()),
+            ],
+        ),
+        Some(LlmBackend::Anthropic {
+            endpoint,
+            model,
+            api_key_env,
+        }) => (
+            3,
+            [
+                TextFieldState::with_value("https://api.anthropic.com", endpoint.clone()),
+                TextFieldState::with_value("claude-sonnet-4-20250514", model.clone()),
+                TextFieldState::with_value("ANTHROPIC_API_KEY", api_key_env.clone()),
+            ],
+        ),
+        _ => (
+            0,
+            [
+                TextFieldState::with_value("http://127.0.0.1:11434", "http://127.0.0.1:11434"),
+                TextFieldState::with_value("llama3.2", "llama3.2"),
+                TextFieldState::with_value("OPENAI_API_KEY", "OPENAI_API_KEY"),
+            ],
+        ),
+    }
+}
+
+/// Extracts the first backtick-quoted command from a prose suggestion if present,
+/// otherwise returns the trimmed suggestion string directly.
+fn extract_inline_command(fix: &str) -> String {
+    if let Some(start) = fix.find('`')
+        && let Some(end_rel) = fix[start + 1..].find('`')
+    {
+        let inner = fix[start + 1..start + 1 + end_rel].trim();
+        if !inner.is_empty() {
+            return inner.to_string();
+        }
+    }
+    fix.trim().to_string()
 }

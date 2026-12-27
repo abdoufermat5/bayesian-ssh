@@ -1,7 +1,7 @@
 //! Minimal GPU terminal pane chrome wrapping `TerminalElement` with 28px header,
 //! copy-selection action, OSC 9;4 progress bar, and OSC 133 error diagnosis footer.
 
-use bayesian_ssh::services::ai::synthesis::{ErrorDiagnosisRequest, diagnose_offline_heuristics};
+use bayesian_ssh::services::ai::synthesis::ErrorDiagnosisRequest;
 use bssh_gui_core::events::PqcBadge;
 use bssh_gui_core::osc::{CommandBlock, OscProgress, ProgressState};
 use bssh_gui_core::terminal::SessionManager;
@@ -443,25 +443,21 @@ fn render_osc_command_banner(
                 tokens,
             )
             .on_click(cx.listener(move |this, _ev, _window, cx| {
-                let result = this
+                let req = this
                     .core
-                    .diagnose_last_error(session_id)
-                    .unwrap_or_else(|| {
-                        let req = ErrorDiagnosisRequest {
-                            command: cmd_text.clone(),
-                            exit_code,
-                            cwd: cwd.clone(),
-                            host_os: None,
-                            host_kind: None,
-                            output_tail: output_tail.clone(),
-                        };
-                        diagnose_offline_heuristics(&req, &[])
+                    .build_diagnosis_request(session_id)
+                    .unwrap_or_else(|| ErrorDiagnosisRequest {
+                        command: cmd_text.clone(),
+                        exit_code,
+                        cwd: cwd.clone(),
+                        host_os: None,
+                        host_kind: None,
+                        output_tail: output_tail.clone(),
                     });
-                this.push_toast(format!(
-                    "Diagnosis: {} ({} secrets redacted)",
-                    result.root_cause, result.redactions_applied
-                ));
-                this.last_diagnosis = Some(result);
+                this.core.ai_control.diagnose_error_async(req);
+                if let Some(instant) = this.core.ai_control.synthesis_state().latest_diagnosis {
+                    this.last_diagnosis = Some(instant);
+                }
                 cx.notify();
             })),
         );

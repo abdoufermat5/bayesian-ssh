@@ -13,9 +13,9 @@ pub mod theme;
 pub mod topology;
 
 pub use ai_control::{
-    AiControlPlane, AuditChainSummary, AuditLogLine, CommandSandboxPreview, LiveActivityItem,
-    LiveAiRun, LiveAiSnapshot, LiveApprovalItem, LiveGrantItem, LiveHandoffItem, McpClientStatus,
-    PolicySummary, analyze_command_against_policy,
+    AiControlPlane, AiSynthesisState, AuditChainSummary, AuditLogLine, CommandSandboxPreview,
+    LiveActivityItem, LiveAiRun, LiveAiSnapshot, LiveApprovalItem, LiveGrantItem, LiveHandoffItem,
+    McpClientStatus, PolicySummary, analyze_command_against_policy,
 };
 pub use app_core::{
     AiProposalItem, AppCore, FleetItem, PqcReadinessSummary, ReplayEntry, SnippetEntry,
