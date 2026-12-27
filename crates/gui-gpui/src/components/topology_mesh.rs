@@ -760,8 +760,16 @@ impl Element for TopologyMeshElement {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
+        let t_prepaint = std::time::Instant::now();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let layout = self.compute_layout(bounds, window);
+        tracing::debug!(
+            target: "bssh_perf",
+            prepaint_ms = format_args!("{:.2}", t_prepaint.elapsed().as_secs_f64() * 1000.0),
+            nodes = layout.nodes.len(),
+            edges = layout.edges.len(),
+            "TopologyMeshElement::prepaint"
+        );
         TopologyMeshPrepaint {
             hitbox,
             nodes: layout.nodes,

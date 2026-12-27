@@ -170,10 +170,13 @@ pub struct AppCore {
 
 impl AppCore {
     pub fn bootstrap() -> Self {
+        let t_total = std::time::Instant::now();
         let bus = EventBus::new();
         let sessions = SessionManager::new(bus.clone());
         let active_workspace = AppConfig::active_env();
+        let t_ai = std::time::Instant::now();
         let ai_control = AiControlPlane::start(&active_workspace, bus.clone());
+        let ai_ms = t_ai.elapsed().as_secs_f64() * 1000.0;
         let mut core = Self {
             bus,
             theme: ThemeId::default(),
@@ -199,9 +202,24 @@ impl AppCore {
             active_session: None,
             broadcast_active: false,
         };
+        let t_db = std::time::Instant::now();
         core.reload_from_db();
+        let db_ms = t_db.elapsed().as_secs_f64() * 1000.0;
+        let t_ws = std::time::Instant::now();
         core.refresh_workspaces();
+        let ws_ms = t_ws.elapsed().as_secs_f64() * 1000.0;
+        let t_keys = std::time::Instant::now();
         core.refresh_local_ssh_keys();
+        let keys_ms = t_keys.elapsed().as_secs_f64() * 1000.0;
+        tracing::debug!(
+            target: "bssh_perf",
+            total_ms = format_args!("{:.2}", t_total.elapsed().as_secs_f64() * 1000.0),
+            ai_control_ms = format_args!("{ai_ms:.2}"),
+            reload_db_ms = format_args!("{db_ms:.2}"),
+            workspaces_ms = format_args!("{ws_ms:.2}"),
+            ssh_keys_ms = format_args!("{keys_ms:.2}"),
+            "AppCore::bootstrap"
+        );
         core
     }
 
@@ -534,9 +552,12 @@ impl AppCore {
             })
             .collect();
 
+        let t_cast = std::time::Instant::now();
         let history = db
             .session_history(None, 50, None, false)
             .unwrap_or_default();
+        let history_query_ms = t_cast.elapsed().as_secs_f64() * 1000.0;
+        let t_previews = std::time::Instant::now();
         let mut bayesian = ExtendedBayesianEngine::new();
         let mut replays = Vec::new();
         for entry in history {
@@ -564,6 +585,14 @@ impl AppCore {
                 });
             }
         }
+        tracing::debug!(
+            target: "bssh_perf",
+            history_query_ms = format_args!("{history_query_ms:.2}"),
+            cast_previews_ms = format_args!("{:.2}", t_previews.elapsed().as_secs_f64() * 1000.0),
+            replays = replays.len(),
+            connections = connections.len(),
+            "AppCore::reload_from_db history+replays"
+        );
 
         self.topology =
             build_topology_from_connections(&connections, &db_tunnels, default_bastion.as_deref());

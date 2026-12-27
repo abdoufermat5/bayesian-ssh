@@ -2,11 +2,15 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use futures_util::future::select;
+use tokio::sync::Notify;
 
 use bayesian_ssh::services::ai::synthesis::{
     CommandSynthRequest, ErrorDiagnosisResult, LlmBackend,
@@ -15,9 +19,10 @@ use bssh_gui_core::app_core::AppCore;
 use bssh_gui_core::events::{CoreEvent, OverlayKind, ToastLevel, WorkspaceMode};
 use bssh_gui_core::terminal::TerminalSessionSummary;
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, FontWeight, KeyBinding,
-    KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseMoveEvent, ObjectFit, Task, Window,
-    WindowHandle, actions, div, img, prelude::*, px, size,
+    AnyElement, App, Bounds, ClipboardItem, Context, DevicePixels, FocusHandle, FontWeight,
+    ImageSource, KeyBinding, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseMoveEvent,
+    ObjectFit, RenderImage, SvgSize, Task, Window, WindowHandle, actions, div, img, prelude::*, px,
+    size,
 };
 use uuid::Uuid;
 
@@ -151,13 +156,16 @@ pub struct BsshWorkspace {
     pub term_selection: Option<TermSelection>,
     pub selecting_terminal: Option<(Uuid, (usize, usize))>,
     pub detached_windows: HashMap<Uuid, WindowHandle<DetachedTerminalWindow>>,
+    aurora_bg: Option<Arc<RenderImage>>,
     pub animation_wake: Arc<AtomicBool>,
+    animation_notify: Arc<Notify>,
     _event_loop_task: Task<()>,
 }
 
 impl BsshWorkspace {
     /// Bootstraps the workspace from `AppCore::bootstrap()` and focuses the root key context.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let t_new = std::time::Instant::now();
         let mut core = AppCore::bootstrap();
         let mut rx = core.bus.subscribe();
         // Ensure the user can type immediately in a live local shell on launch,
@@ -171,44 +179,87 @@ impl BsshWorkspace {
 
         let animation_wake = Arc::new(AtomicBool::new(true));
         let loop_wake = Arc::clone(&animation_wake);
+        let animation_notify = Arc::new(Notify::new());
+        let loop_notify = Arc::clone(&animation_notify);
 
         let _event_loop_task = cx.spawn(async move |this, cx| {
+            let mut last_event_paint = Instant::now() - Duration::from_secs(1);
+            let handle_event =
+                |ev: CoreEvent,
+                 needs_repaint: &mut bool,
+                 toast_updates: &mut Vec<(ToastLevel, String)>| match ev {
+                    CoreEvent::SessionOutput { .. }
+                    | CoreEvent::CommandFinished { .. }
+                    | CoreEvent::ThemeChanged(_)
+                    | CoreEvent::ModeChanged(_)
+                    | CoreEvent::PairOpsUpdated
+                    | CoreEvent::AiControlUpdated
+                    | CoreEvent::BroadcastDivergence { .. } => {
+                        *needs_repaint = true;
+                    }
+                    CoreEvent::SessionExited { exit_code, .. } => {
+                        *needs_repaint = true;
+                        let (level, msg) = match exit_code {
+                            Some(0) => (
+                                ToastLevel::Info,
+                                "Shell session closed: exited cleanly (0)".to_string(),
+                            ),
+                            Some(code) => (
+                                ToastLevel::Warning,
+                                format!("Shell session exited: status {code}"),
+                            ),
+                            None => (ToastLevel::Warning, "Shell session exited".to_string()),
+                        };
+                        toast_updates.push((level, msg));
+                    }
+                    CoreEvent::Toast { level, message } => {
+                        *needs_repaint = true;
+                        toast_updates.push((level, message));
+                    }
+                };
+
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
                 let mut needs_repaint = false;
                 let mut toast_updates: Vec<(ToastLevel, String)> = Vec::new();
+
+                if loop_wake.load(Ordering::Acquire) {
+                    // Active animation/toast: pace frames at 60fps while also coalescing events.
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                } else {
+                    // Completely idle: sleep asynchronously until either a CoreEvent arrives
+                    // or wake_animations() fires — zero timers, zero idle CPU wakeups.
+                    let notified = loop_notify.notified();
+                    let mut notified = pin!(notified);
+                    notified.as_mut().enable();
+                    if !loop_wake.load(Ordering::Acquire) {
+                        let recv_fut = pin!(rx.recv());
+                        match select(recv_fut, notified).await {
+                            futures_util::future::Either::Left((res, _)) => match res {
+                                Ok(ev) => handle_event(ev, &mut needs_repaint, &mut toast_updates),
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    needs_repaint = true;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                            },
+                            futures_util::future::Either::Right(((), _)) => {}
+                        }
+                        // Pace continuous high-throughput PTY bursts to ~120fps max so fast
+                        // output coalesces without starving the UI thread.
+                        let elapsed = last_event_paint.elapsed();
+                        if needs_repaint && elapsed < Duration::from_millis(8) {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(8) - elapsed)
+                                .await;
+                        }
+                    }
+                }
+
+                // Drain any additional events queued during sleep or burst.
                 loop {
                     match rx.try_recv() {
-                        Ok(CoreEvent::SessionOutput { .. })
-                        | Ok(CoreEvent::CommandFinished { .. })
-                        | Ok(CoreEvent::ThemeChanged(_))
-                        | Ok(CoreEvent::ModeChanged(_))
-                        | Ok(CoreEvent::PairOpsUpdated)
-                        | Ok(CoreEvent::AiControlUpdated)
-                        | Ok(CoreEvent::BroadcastDivergence { .. }) => {
-                            needs_repaint = true;
-                        }
-                        Ok(CoreEvent::SessionExited { exit_code, .. }) => {
-                            needs_repaint = true;
-                            let (level, msg) = match exit_code {
-                                Some(0) => (
-                                    ToastLevel::Info,
-                                    "Shell session closed: exited cleanly (0)".to_string(),
-                                ),
-                                Some(code) => (
-                                    ToastLevel::Warning,
-                                    format!("Shell session exited: status {code}"),
-                                ),
-                                None => (ToastLevel::Warning, "Shell session exited".to_string()),
-                            };
-                            toast_updates.push((level, msg));
-                        }
-                        Ok(CoreEvent::Toast { level, message }) => {
-                            needs_repaint = true;
-                            toast_updates.push((level, message));
-                        }
+                        Ok(ev) => handle_event(ev, &mut needs_repaint, &mut toast_updates),
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
                             needs_repaint = true;
                         }
@@ -216,7 +267,8 @@ impl BsshWorkspace {
                         Err(tokio::sync::broadcast::error::TryRecvError::Closed) => return,
                     }
                 }
-                let ui_animating = loop_wake.load(Ordering::Relaxed);
+
+                let ui_animating = loop_wake.load(Ordering::Acquire);
                 if !needs_repaint && toast_updates.is_empty() && !ui_animating {
                     if this.upgrade().is_none() {
                         return;
@@ -254,7 +306,7 @@ impl BsshWorkspace {
                             dirty = true;
                         }
                         let still_active = !ws.toasts.is_empty() || !ws.motion.is_idle();
-                        ws.animation_wake.store(still_active, Ordering::Relaxed);
+                        ws.animation_wake.store(still_active, Ordering::Release);
                         if dirty {
                             cx.notify();
                         }
@@ -263,14 +315,50 @@ impl BsshWorkspace {
                 if !ok {
                     return;
                 }
+                if needs_repaint {
+                    last_event_paint = Instant::now();
+                }
             }
         });
 
         let onboarding_open = core.should_show_onboarding();
+        let t_ssh_cfg = std::time::Instant::now();
         let onboarding_ssh_preview = core.ssh_config_preview();
+        let ssh_cfg_ms = t_ssh_cfg.elapsed().as_secs_f64() * 1000.0;
+        tracing::debug!(
+            target: "bssh_perf",
+            total_ms = format_args!("{:.2}", t_new.elapsed().as_secs_f64() * 1000.0),
+            ssh_config_preview_ms = format_args!("{ssh_cfg_ms:.2}"),
+            "BsshWorkspace::new"
+        );
         let active_ws_name = core.active_workspace.clone();
         let (llm_provider_kind, llm_fields) =
             llm_form_from_backend(core.ai_control.llm_backend.as_ref());
+
+        // Pre-rasterize the soft ambient aurora radial gradient at 180x112 (~257x fewer pixels
+        // than GPUI's default 2x 1440x900 = 2880x1800 SVG rasterization); GPU bilinearly upscales it.
+        let t_aurora = Instant::now();
+        let aurora_bg = cx
+            .asset_source()
+            .load("bg/aurora.svg")
+            .ok()
+            .flatten()
+            .and_then(|bytes| {
+                let renderer = cx.svg_renderer();
+                let parsed = renderer.parse_svg(&bytes).ok()?;
+                renderer
+                    .render_parsed(
+                        &parsed,
+                        SvgSize::ExactSize(size(DevicePixels(180), DevicePixels(112))),
+                    )
+                    .ok()
+            });
+        tracing::debug!(
+            target: "bssh_perf",
+            aurora_ms = format_args!("{:.2}", t_aurora.elapsed().as_secs_f64() * 1000.0),
+            cached = aurora_bg.is_some(),
+            "BsshWorkspace::aurora_preraster"
+        );
 
         Self {
             core,
@@ -333,7 +421,9 @@ impl BsshWorkspace {
             term_selection: None,
             selecting_terminal: None,
             detached_windows: HashMap::new(),
+            aurora_bg,
             animation_wake,
+            animation_notify,
             _event_loop_task,
         }
     }
@@ -437,7 +527,8 @@ impl BsshWorkspace {
     /// Wakes the 60fps animation/toast ticker whenever a UI transition or toast begins.
     #[inline]
     pub fn wake_animations(&self) {
-        self.animation_wake.store(true, Ordering::Relaxed);
+        self.animation_wake.store(true, Ordering::Release);
+        self.animation_notify.notify_one();
     }
 
     /// Clamps a saved pixel sidebar width against the live window viewport so panels never crush.
@@ -905,7 +996,7 @@ impl BsshWorkspace {
                 }
                 _ => {
                     let idx = self.add_host_active_field.min(5);
-                    let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                    let clip = clipboard_for_paste(ks, cx);
                     if self.add_host_fields[idx].handle_key(ks, clip) {
                         cx.notify();
                     }
@@ -927,7 +1018,7 @@ impl BsshWorkspace {
                     cx.notify();
                 }
                 _ if self.new_workspace_focused => {
-                    let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                    let clip = clipboard_for_paste(ks, cx);
                     if self.new_workspace_field.handle_key(ks, clip) {
                         cx.notify();
                     }
@@ -952,7 +1043,7 @@ impl BsshWorkspace {
                     cx.notify();
                 }
                 _ if self.onboarding_ws_focused && self.onboarding_step == 0 => {
-                    let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                    let clip = clipboard_for_paste(ks, cx);
                     if self.onboarding_workspace_field.handle_key(ks, clip) {
                         cx.notify();
                     }
@@ -991,7 +1082,7 @@ impl BsshWorkspace {
                     cx.notify();
                 }
                 _ => {
-                    let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                    let clip = clipboard_for_paste(ks, cx);
                     if self.spotlight_field.handle_key(ks, clip) {
                         cx.notify();
                     }
@@ -1006,7 +1097,7 @@ impl BsshWorkspace {
                 self.fleet_search_focused = false;
                 cx.notify();
             } else {
-                let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                let clip = clipboard_for_paste(ks, cx);
                 if self.fleet_search_field.handle_key(ks, clip) {
                     cx.notify();
                 }
@@ -1027,7 +1118,7 @@ impl BsshWorkspace {
                         cx.notify();
                     }
                     _ => {
-                        let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                        let clip = clipboard_for_paste(ks, cx);
                         if self.ai_intent_field.handle_key(ks, clip) {
                             cx.notify();
                         }
@@ -1040,7 +1131,7 @@ impl BsshWorkspace {
                     self.ai_sandbox_focused = false;
                     cx.notify();
                 } else {
-                    let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                    let clip = clipboard_for_paste(ks, cx);
                     if self.ai_sandbox_field.handle_key(ks, clip) {
                         cx.notify();
                     }
@@ -1074,7 +1165,7 @@ impl BsshWorkspace {
                     cx.notify();
                 }
                 _ => {
-                    let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                    let clip = clipboard_for_paste(ks, cx);
                     if self.llm_fields[idx.min(2)].handle_key(ks, clip) {
                         cx.notify();
                     }
@@ -1242,6 +1333,7 @@ impl BsshWorkspace {
 
 impl Render for BsshWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t_render = std::time::Instant::now();
         let viewport_w = window.viewport_size().width.as_f32();
         if viewport_w > 100.0 {
             self.last_viewport_width = viewport_w;
@@ -1549,13 +1641,16 @@ impl Render for BsshWorkspace {
                 }),
             );
 
-        if !tokens.is_light() && !self.core.effects.reduced_motion {
+        if !tokens.is_light()
+            && !self.core.effects.reduced_motion
+            && let Some(aurora) = &self.aurora_bg
+        {
             root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .overflow_hidden()
-                    .child(img("bg/aurora.svg").size_full().object_fit(ObjectFit::Fill)),
+                div().absolute().inset_0().overflow_hidden().child(
+                    img(ImageSource::Render(Arc::clone(aurora)))
+                        .size_full()
+                        .object_fit(ObjectFit::Fill),
+                ),
             );
         }
 
@@ -1591,6 +1686,12 @@ impl Render for BsshWorkspace {
             root = root.child(toast_stack);
         }
 
+        tracing::debug!(
+            target: "bssh_perf",
+            render_ms = format_args!("{:.2}", t_render.elapsed().as_secs_f64() * 1000.0),
+            mode = ?self.core.mode,
+            "BsshWorkspace::render"
+        );
         root
     }
 }
@@ -1604,6 +1705,23 @@ fn default_add_host_fields() -> [TextFieldState; 6] {
         TextFieldState::new("ops@bastion.example.com"),
         TextFieldState::new("prod, eu-west, postgres"),
     ]
+}
+
+/// Returns `true` only for explicit Ctrl/Cmd+V paste chords.
+#[inline]
+fn is_paste_keystroke(ks: &Keystroke) -> bool {
+    (ks.modifiers.control || ks.modifiers.platform)
+        && !ks.modifiers.alt
+        && ks.key.eq_ignore_ascii_case("v")
+}
+
+/// Reads the system clipboard only on explicit Ctrl/Cmd+V paste chords, avoiding
+/// a synchronous Wayland/X11 clipboard IPC round-trip on every normal keystroke.
+#[inline]
+fn clipboard_for_paste(ks: &Keystroke, cx: &Context<BsshWorkspace>) -> Option<String> {
+    is_paste_keystroke(ks)
+        .then(|| cx.read_from_clipboard().and_then(|item| item.text()))
+        .flatten()
 }
 
 fn paste_into_field(field: &mut TextFieldState, text: String) {
@@ -1737,4 +1855,47 @@ fn extract_inline_command(fix: &str) -> String {
         }
     }
     fix.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_guard_skips_regular_typing_and_matches_ctrl_or_cmd_v() {
+        let regular_a = Keystroke {
+            modifiers: Modifiers::default(),
+            key: "a".to_string(),
+            key_char: Some("a".to_string()),
+        };
+        assert!(!is_paste_keystroke(&regular_a));
+
+        let regular_v = Keystroke {
+            modifiers: Modifiers::default(),
+            key: "v".to_string(),
+            key_char: Some("v".to_string()),
+        };
+        assert!(!is_paste_keystroke(&regular_v));
+
+        let ctrl_v = Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            key: "v".to_string(),
+            key_char: None,
+        };
+        assert!(is_paste_keystroke(&ctrl_v));
+
+        let alt_ctrl_v = Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                alt: true,
+                ..Modifiers::default()
+            },
+            key: "v".to_string(),
+            key_char: None,
+        };
+        assert!(!is_paste_keystroke(&alt_ctrl_v));
+    }
 }

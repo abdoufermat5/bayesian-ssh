@@ -50,33 +50,46 @@ impl DetachedTerminalWindow {
         window.focus(&focus_handle, cx);
 
         let _event_loop_task = cx.spawn(async move |this, cx| {
+            let mut last_paint = std::time::Instant::now() - Duration::from_secs(1);
+            let is_relevant = |ev: CoreEvent| match ev {
+                CoreEvent::SessionOutput {
+                    session_id: sid, ..
+                }
+                | CoreEvent::CommandFinished {
+                    session_id: sid, ..
+                }
+                | CoreEvent::SessionExited {
+                    session_id: sid, ..
+                } => sid == session_id,
+                CoreEvent::ThemeChanged(_) => true,
+                _ => false,
+            };
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let mut needs_repaint = false;
+                let mut needs_repaint = match rx.recv().await {
+                    Ok(ev) => is_relevant(ev),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                };
+                if needs_repaint {
+                    let elapsed = last_paint.elapsed();
+                    if elapsed < Duration::from_millis(8) {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(8) - elapsed)
+                            .await;
+                    }
+                }
                 loop {
                     match rx.try_recv() {
-                        Ok(CoreEvent::SessionOutput {
-                            session_id: sid, ..
-                        })
-                        | Ok(CoreEvent::CommandFinished {
-                            session_id: sid, ..
-                        })
-                        | Ok(CoreEvent::SessionExited {
-                            session_id: sid, ..
-                        }) if sid == session_id => {
-                            needs_repaint = true;
-                        }
-                        Ok(CoreEvent::ThemeChanged(_)) => {
-                            needs_repaint = true;
+                        Ok(ev) => {
+                            if is_relevant(ev) {
+                                needs_repaint = true;
+                            }
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
                             needs_repaint = true;
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                         Err(tokio::sync::broadcast::error::TryRecvError::Closed) => return,
-                        Ok(_) => {}
                     }
                 }
                 if needs_repaint {
@@ -84,6 +97,7 @@ impl DetachedTerminalWindow {
                     if !ok {
                         return;
                     }
+                    last_paint = std::time::Instant::now();
                 } else if this.upgrade().is_none() {
                     return;
                 }
