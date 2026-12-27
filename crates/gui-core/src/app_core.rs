@@ -1,5 +1,12 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::database::Database;
+use bayesian_ssh::services::ai::synthesis::{
+    ErrorDiagnosisRequest, ErrorDiagnosisResult, SynthesizedRunbook, diagnose_offline_heuristics,
+    parse_asciicast_v2, synthesize_runbook_offline,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -90,6 +97,7 @@ pub struct AppCore {
     pub tunnels: Vec<TunnelEntry>,
     pub snippets: Vec<SnippetEntry>,
     active_session: Option<Uuid>,
+    broadcast_active: bool,
 }
 
 impl AppCore {
@@ -279,6 +287,7 @@ impl AppCore {
             tunnels,
             snippets,
             active_session: Some(db_session),
+            broadcast_active: false,
         }
     }
 
@@ -307,6 +316,134 @@ impl AppCore {
 
     pub fn set_active_session(&mut self, id: Uuid) {
         self.active_session = Some(id);
+    }
+
+    pub fn is_broadcast_active(&self) -> bool {
+        self.broadcast_active
+    }
+
+    pub fn set_broadcast_active(&mut self, active: bool) {
+        self.broadcast_active = active;
+    }
+
+    /// Spawns a real interactive local PTY shell, focuses it, and switches to Focus mode.
+    pub fn spawn_local_shell(&mut self, title: impl Into<String>) -> Result<Uuid> {
+        let id = self.sessions.open_local_shell(title.into(), 100, 28)?;
+        self.active_session = Some(id);
+        self.set_mode(WorkspaceMode::Focus);
+        Ok(id)
+    }
+
+    /// Sends raw terminal input bytes either to all unlocked broadcast targets
+    /// (when broadcast mode is active) or to the active session. Returns target count.
+    pub fn send_input_active(&mut self, bytes: &[u8]) -> usize {
+        if bytes.is_empty() {
+            return 0;
+        }
+        if self.broadcast_active {
+            let mut sent = 0usize;
+            for target_id in self.broadcast.dispatchable_targets() {
+                if self.sessions.write_input(target_id, bytes).is_ok() {
+                    sent += 1;
+                }
+            }
+            sent
+        } else if let Some(active_id) = self.active_session {
+            usize::from(self.sessions.write_input(active_id, bytes).is_ok())
+        } else {
+            0
+        }
+    }
+
+    /// Diagnoses the session's last OSC 133 error block (or falls back to any session's
+    /// latest error block) using offline heuristics with mandatory secret redaction.
+    pub fn diagnose_last_error(&self, session_id: Uuid) -> Option<ErrorDiagnosisResult> {
+        let sessions = self.sessions.list_sessions();
+        let target = sessions.iter().find(|s| s.id == session_id);
+        let block = target
+            .and_then(|s| s.last_error_block.clone())
+            .or_else(|| sessions.iter().find_map(|s| s.last_error_block.clone()))?;
+        let host_kind = target.map(|s| {
+            if s.host_uri.starts_with("k8s://") {
+                "kubernetes".to_string()
+            } else if s.host_uri.starts_with("local://") {
+                "local".to_string()
+            } else {
+                "ssh".to_string()
+            }
+        });
+        let req = ErrorDiagnosisRequest {
+            command: block.command,
+            exit_code: block.exit_code.unwrap_or(1),
+            cwd: block.cwd,
+            host_os: None,
+            host_kind,
+            output_tail: block.output_tail,
+        };
+        Some(diagnose_offline_heuristics(&req, &[]))
+    }
+
+    /// Synthesizes a redacted Markdown runbook from the selected replay entry and writes it
+    /// to `~/.local/share/bayesian-ssh/runbooks/<safe-slug>.md`.
+    pub fn export_replay_runbook(
+        &self,
+        replay_idx: usize,
+    ) -> Result<(PathBuf, SynthesizedRunbook)> {
+        let data_dir = dirs::data_local_dir()
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .ok_or_else(|| anyhow!("unable to locate local data directory for runbook export"))?;
+        let runbooks_dir = data_dir.join("bayesian-ssh").join("runbooks");
+        self.export_replay_runbook_to_dir(replay_idx, &runbooks_dir)
+    }
+
+    fn export_replay_runbook_to_dir(
+        &self,
+        replay_idx: usize,
+        runbooks_dir: &Path,
+    ) -> Result<(PathBuf, SynthesizedRunbook)> {
+        let entry = self
+            .replays
+            .get(replay_idx)
+            .ok_or_else(|| anyhow!("replay index {replay_idx} out of bounds"))?;
+
+        let header = serde_json::json!({
+            "version": 2,
+            "width": 100,
+            "height": 28,
+            "title": format!("{} ({})", entry.host, entry.recorded_at),
+        });
+        let mut cast_doc = format!("{header}\n");
+        let mut ts = 0.2_f64;
+        for line in &entry.preview_lines {
+            let payload = if line.ends_with('\n') {
+                line.clone()
+            } else {
+                format!("{line}\r\n")
+            };
+            let ev = serde_json::json!([ts, "o", payload]);
+            cast_doc.push_str(&format!("{ev}\n"));
+            ts += 0.5;
+        }
+        if entry.preview_lines.is_empty() {
+            let ev = serde_json::json!([0.1, "o", format!("$ # replay for {}\r\n", entry.host)]);
+            cast_doc.push_str(&format!("{ev}\n"));
+        }
+
+        let cast = parse_asciicast_v2(&cast_doc).context("parsing synthetic asciicast v2")?;
+        let runbook = synthesize_runbook_offline(&cast, &[]);
+
+        std::fs::create_dir_all(runbooks_dir).with_context(|| {
+            format!(
+                "failed to create runbooks directory {}",
+                runbooks_dir.display()
+            )
+        })?;
+        let slug = slugify_filename(&format!("{}-{}", entry.host, entry.recorded_at));
+        let path = runbooks_dir.join(format!("{slug}.md"));
+        std::fs::write(&path, &runbook.markdown)
+            .with_context(|| format!("failed to write runbook {}", path.display()))?;
+
+        Ok((path, runbook))
     }
 
     pub fn spotlight_filter(&self, query: &str, pq_only: bool) -> Vec<FleetItem> {
@@ -504,6 +641,26 @@ fn compute_pqc_summary(fleet: &[FleetItem]) -> PqcReadinessSummary {
     }
 }
 
+fn slugify_filename(raw: &str) -> String {
+    let mut slug = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "replay".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,5 +691,103 @@ mod tests {
         let before = core.tunnels[0].active;
         core.toggle_tunnel(tunnel_id);
         assert_eq!(core.tunnels[0].active, !before);
+    }
+
+    #[test]
+    fn send_input_active_respects_broadcast_and_prod_lock() {
+        let mut core = AppCore::bootstrap();
+        let palette = core.palette();
+        let active_id = core.active_session_id().expect("active session");
+        assert_eq!(core.send_input_active(b"echo single\r\n"), 1);
+
+        let active_snap = core
+            .sessions
+            .snapshot_grid(active_id, &palette)
+            .expect("active snapshot");
+        let active_text: String = active_snap
+            .lines
+            .iter()
+            .map(|row| row.iter().map(|c| c.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(active_text.contains("echo single"));
+
+        // Broadcast enabled with prod locked should hit only unlocked target (bastion-eu).
+        core.set_broadcast_active(true);
+        let dispatchable = core.broadcast.dispatchable_targets();
+        assert_eq!(dispatchable.len(), 1);
+        let sent_locked = core.send_input_active(b"uptime\r\n");
+        assert_eq!(sent_locked, 1);
+
+        let bastion_id = dispatchable[0];
+        assert_ne!(bastion_id, active_id);
+        let bastion_snap = core
+            .sessions
+            .snapshot_grid(bastion_id, &palette)
+            .expect("bastion snapshot");
+        let bastion_text: String = bastion_snap
+            .lines
+            .iter()
+            .map(|row| row.iter().map(|c| c.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(bastion_text.contains("uptime"));
+
+        // After unlocking prod, broadcast reaches all 3 seeded targets.
+        assert!(core.broadcast.unlock_prod("UNLOCK PROD"));
+        assert_eq!(core.send_input_active(b"whoami\r\n"), 3);
+    }
+
+    #[test]
+    fn diagnose_last_error_redacts_secrets() {
+        let core = AppCore::bootstrap();
+        let active_id = core.active_session_id().expect("active session");
+        core.sessions.feed_output(
+            active_id,
+            b"\x1b]133;A\x07\x1b]133;B\x07psql postgres://admin:superSecretPw@db/app\x1b]133;C\x07Connection refused\n\x1b]133;D;2\x07",
+        );
+
+        let diag = core
+            .diagnose_last_error(active_id)
+            .expect("expected diagnosis result");
+        assert_eq!(diag.root_cause, "Connection refused");
+        assert!(diag.redactions_applied >= 1);
+        assert!(!diag.explanation.contains("superSecretPw"));
+        assert!(
+            diag.suggested_fix
+                .as_deref()
+                .is_none_or(|fix| !fix.contains("superSecretPw"))
+        );
+    }
+
+    #[test]
+    fn export_replay_runbook_writes_redacted_markdown() {
+        let mut core = AppCore::bootstrap();
+        core.replays.push(ReplayEntry {
+            id: Uuid::new_v4(),
+            host: "staging-api".into(),
+            recorded_at: "2026-12-27 10:00 UTC".into(),
+            duration_secs: 60,
+            pqc_signed: true,
+            preview_lines: vec![
+                "$ systemctl restart api".into(),
+                "$ export DB_URL=postgres://svc:topSecretValue@db:5432/api".into(),
+            ],
+        });
+        let idx = core.replays.len() - 1;
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let (path, runbook) = core
+            .export_replay_runbook_to_dir(idx, tmp.path())
+            .expect("export succeeds");
+        assert!(path.exists());
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("md"));
+
+        let written = std::fs::read_to_string(&path).expect("read exported runbook");
+        assert!(written.contains("# Runbook: staging-api"));
+        assert!(written.contains("systemctl restart api"));
+        assert!(!written.contains("topSecretValue"));
+        assert!(runbook.redactions_applied >= 1);
+        assert_eq!(runbook.snippets.len(), 2);
     }
 }

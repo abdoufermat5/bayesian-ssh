@@ -1,10 +1,12 @@
 //! GPU monospace terminal pane with OSC 9;4 progress bar, OSC 133 command block status,
 //! 1-click AI Error Diagnosis button, and Popout Detach action.
 
-use bssh_gui_core::events::{PqcBadge, WorkspaceMode};
+use bayesian_ssh::services::ai::synthesis::{ErrorDiagnosisRequest, diagnose_offline_heuristics};
+use bssh_gui_core::events::PqcBadge;
 use bssh_gui_core::osc::{CommandBlock, OscProgress, ProgressState};
 use bssh_gui_core::terminal::{TerminalCellSnapshot, TerminalGridSnapshot};
 use gpui::{AnyElement, Context, FontWeight, Rgba, div, prelude::*, px, relative};
+use uuid::Uuid;
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{ghost_button, pqc_badge, status_dot, tinted_button};
@@ -13,6 +15,7 @@ use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha};
 /// Props controlling a rendered terminal pane instance.
 pub struct TerminalPaneSpec {
     pub id_prefix: &'static str,
+    pub session_id: Option<Uuid>,
     pub title: String,
     pub route: String,
     pub pqc: PqcBadge,
@@ -131,7 +134,13 @@ pub fn render_terminal_pane(
 
     // Optional OSC 133 command status footer + 1-click Diagnose Error
     if let Some(ref cmd) = spec.last_command {
-        container = container.child(render_osc_command_banner(spec.id_prefix, cmd, tokens, cx));
+        container = container.child(render_osc_command_banner(
+            spec.id_prefix,
+            spec.session_id,
+            cmd,
+            tokens,
+            cx,
+        ));
     }
 
     container.into_any_element()
@@ -404,6 +413,7 @@ fn render_default_terminal_buffer(
 
 fn render_osc_command_banner(
     id_prefix: &'static str,
+    session_id: Option<Uuid>,
     cmd: &CommandBlock,
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
@@ -467,6 +477,7 @@ fn render_osc_command_banner(
         );
 
     if failed {
+        let fallback_cmd = cmd.clone();
         bar = bar.child(
             tinted_button(
                 format!("{id_prefix}-diagnose-btn"),
@@ -474,9 +485,25 @@ fn render_osc_command_banner(
                 tokens.ai_amber,
                 tokens,
             )
-            .on_click(cx.listener(|this, _ev, _window, cx| {
-                this.core.set_mode(WorkspaceMode::AiJail);
-                this.push_toast("Opened AI Jail with error diagnosis proposal");
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                let result = session_id
+                    .and_then(|sid| this.core.diagnose_last_error(sid))
+                    .unwrap_or_else(|| {
+                        let req = ErrorDiagnosisRequest {
+                            command: fallback_cmd.command.clone(),
+                            exit_code: fallback_cmd.exit_code.unwrap_or(1),
+                            cwd: fallback_cmd.cwd.clone(),
+                            host_os: None,
+                            host_kind: Some("ssh".to_string()),
+                            output_tail: fallback_cmd.output_tail.clone(),
+                        };
+                        diagnose_offline_heuristics(&req, &[])
+                    });
+                this.push_toast(format!(
+                    "Diagnosed: {} ({} secrets redacted)",
+                    result.root_cause, result.redactions_applied
+                ));
+                this.last_diagnosis = Some(result);
                 cx.notify();
             })),
         );

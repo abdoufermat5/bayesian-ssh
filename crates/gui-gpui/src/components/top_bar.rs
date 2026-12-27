@@ -12,7 +12,7 @@ use bssh_gui_core::pair_ops::PeerRole;
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
-use crate::components::badges::{key_cap, pqc_badge, status_dot};
+use crate::components::badges::{key_cap, pqc_badge, status_dot, tinted_button};
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, shadow_island, theme_label};
 
 /// Renders the sculpted 3-Island floating top bar with zero fixed sidebar.
@@ -273,7 +273,22 @@ fn render_session_spotlight_island(
         );
     }
 
-    row = row.child(tabs);
+    row = row.child(tabs).child(
+        tinted_button("topbar-new-shell", "+ Shell", tokens.accent_sage, tokens).on_click(
+            cx.listener(|this, _ev, _window, cx| {
+                match this.core.spawn_local_shell("local-shell") {
+                    Ok(_) => {
+                        this.core.set_overlay(OverlayKind::None);
+                        this.push_toast("Spawned interactive local shell");
+                    }
+                    Err(err) => {
+                        this.push_toast(format!("Failed to spawn local shell: {err}"));
+                    }
+                }
+                cx.notify();
+            }),
+        ),
+    );
     row.into_any_element()
 }
 

@@ -120,7 +120,6 @@ pub fn render_replay(
             )
         });
     let current_sec = (duration_secs as f32 * progress).round() as u64;
-    let export_title = title.clone();
     let pq_badge = PqcBadge::PostQuantum {
         algorithm: "mlkem768x25519-sha256".to_string(),
     };
@@ -230,9 +229,21 @@ pub fn render_replay(
                         .child(
                             primary_cta_button("replay-export-md", "Export Runbook (MD)", tokens)
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    this.push_toast(format!(
-                                        "Exported Markdown runbook from {export_title}"
-                                    ));
+                                    match this.core.export_replay_runbook(selected_idx) {
+                                        Ok((path, runbook)) => {
+                                            this.push_toast(format!(
+                                                "Saved {} ({} snippets, {} redacted)",
+                                                path.display(),
+                                                runbook.snippets.len(),
+                                                runbook.redactions_applied
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            this.push_toast(format!(
+                                                "Runbook export failed: {err}"
+                                            ));
+                                        }
+                                    }
                                     cx.notify();
                                 })),
                         ),

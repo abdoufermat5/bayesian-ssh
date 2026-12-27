@@ -76,6 +76,7 @@ pub fn render_mission_control(
                 .child(render_terminal_pane(
                     TerminalPaneSpec {
                         id_prefix: "mc-term",
+                        session_id: active_session.as_ref().map(|s| s.id),
                         title: term_title,
                         route: term_route,
                         pqc: term_pqc,

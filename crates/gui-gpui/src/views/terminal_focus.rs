@@ -59,6 +59,7 @@ fn render_focus_control_bar(
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
     let locked = !ws.core.broadcast.is_prod_unlocked() && ws.broadcast_prod_locked;
+    let broadcast_on = ws.core.is_broadcast_active();
     let pane_count = ws.focus_pane_count;
     let pair_write = ws
         .core
@@ -127,6 +128,28 @@ fn render_focus_control_bar(
                 .gap(px(8.0))
                 .min_w_0()
                 .child(section_eyebrow("BROADCAST", tokens))
+                .child(
+                    tinted_button(
+                        "broadcast-active-toggle",
+                        if broadcast_on { "ON" } else { "OFF" },
+                        if broadcast_on {
+                            tokens.accent_sage
+                        } else {
+                            tokens.text_muted
+                        },
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        let next = !this.core.is_broadcast_active();
+                        this.core.set_broadcast_active(next);
+                        this.push_toast(if next {
+                            "Broadcast input ON (locked prod panes skipped)"
+                        } else {
+                            "Broadcast input OFF (active pane only)"
+                        });
+                        cx.notify();
+                    })),
+                )
                 .child(pill_chip(
                     if locked {
                         "prod LOCKED"
@@ -246,6 +269,18 @@ fn render_focus_control_bar(
                         })),
                 )
                 .child(div().w(px(1.0)).h(px(18.0)).bg(tokens.border_subtle))
+                .child(
+                    tinted_button("focus-new-shell", "+ Shell", tokens.accent_sage, tokens)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            match this.core.spawn_local_shell("local-shell") {
+                                Ok(_) => this.push_toast("Spawned interactive local shell"),
+                                Err(err) => {
+                                    this.push_toast(format!("Failed to spawn local shell: {err}"));
+                                }
+                            }
+                            cx.notify();
+                        })),
+                )
                 .child(layout_btns),
         )
         .into_any_element()
@@ -350,37 +385,40 @@ fn render_pane_grid(
 
     for idx in 0..count {
         let session = sessions.get(idx);
-        let (title, route, pqc, focused, snapshot, progress, last_cmd) = if let Some(s) = session {
-            (
-                s.title.clone(),
-                s.host_uri.clone(),
-                s.pqc.clone(),
-                active_id == Some(s.id) || (active_id.is_none() && idx == 0),
-                ws.core.sessions.snapshot_grid(s.id, &palette),
-                Some(s.progress),
-                s.last_error_block.clone(),
-            )
-        } else {
-            let (t, r, pq) = fallback[idx];
-            let badge = if pq {
-                PqcBadge::PostQuantum {
-                    algorithm: "mlkem768x25519-sha256".to_string(),
-                }
+        let (session_id, title, route, pqc, focused, snapshot, progress, last_cmd) =
+            if let Some(s) = session {
+                (
+                    Some(s.id),
+                    s.title.clone(),
+                    s.host_uri.clone(),
+                    s.pqc.clone(),
+                    active_id == Some(s.id) || (active_id.is_none() && idx == 0),
+                    ws.core.sessions.snapshot_grid(s.id, &palette),
+                    Some(s.progress),
+                    s.last_error_block.clone(),
+                )
             } else {
-                PqcBadge::Classical {
-                    algorithm: "curve25519-sha256".to_string(),
-                }
+                let (t, r, pq) = fallback[idx];
+                let badge = if pq {
+                    PqcBadge::PostQuantum {
+                        algorithm: "mlkem768x25519-sha256".to_string(),
+                    }
+                } else {
+                    PqcBadge::Classical {
+                        algorithm: "curve25519-sha256".to_string(),
+                    }
+                };
+                (
+                    None,
+                    t.to_string(),
+                    r.to_string(),
+                    badge,
+                    idx == 0,
+                    None,
+                    None,
+                    None,
+                )
             };
-            (
-                t.to_string(),
-                r.to_string(),
-                badge,
-                idx == 0,
-                None,
-                None,
-                None,
-            )
-        };
 
         grid = grid.child(
             div()
@@ -390,6 +428,7 @@ fn render_pane_grid(
                 .child(render_terminal_pane(
                     TerminalPaneSpec {
                         id_prefix: prefixes[idx],
+                        session_id,
                         title,
                         route,
                         pqc,
