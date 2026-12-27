@@ -10,6 +10,7 @@ pub mod exec;
 pub mod analyzer;
 pub mod effects;
 pub mod redact;
+pub mod synthesis;
 // Policy, approvals, runs
 pub mod approval;
 pub mod control_client;
