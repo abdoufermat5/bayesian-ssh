@@ -12,7 +12,8 @@ pub mod theme;
 pub mod topology;
 
 pub use app_core::{
-    AiProposalItem, AppCore, FleetItem, PqcReadinessSummary, ReplayEntry, SnippetEntry, TunnelEntry,
+    AiProposalItem, AppCore, FleetItem, PqcReadinessSummary, ReplayEntry, SnippetEntry,
+    TunnelEntry, WorkspaceSummary,
 };
 pub use bayesian::{ExtendedBayesianEngine, PredictedAction};
 pub use broadcast::{

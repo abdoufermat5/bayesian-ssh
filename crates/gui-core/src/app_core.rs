@@ -6,11 +6,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::database::Database;
-use bayesian_ssh::models::{Connection, Snippet, SnippetRisk, Tunnel, TunnelKind};
+use bayesian_ssh::models::{
+    Connection, Snippet, SnippetRisk, Source, SourceKind, Tunnel, TunnelKind,
+};
 use bayesian_ssh::services::ai::synthesis::{
     ErrorDiagnosisRequest, ErrorDiagnosisResult, SynthesizedRunbook, diagnose_offline_heuristics,
     parse_asciicast_v2, strip_ansi_escapes, synthesize_runbook_offline,
 };
+use bayesian_ssh::services::inventory::{InventoryProvider, ssh_config::SshConfigProvider};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -37,6 +40,8 @@ pub struct FleetItem {
     pub latency_ms: Option<u32>,
     pub tags: Vec<String>,
     pub is_prod: bool,
+    #[serde(default)]
+    pub bastion: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,12 +92,22 @@ pub struct SnippetEntry {
     pub tags: Vec<String>,
 }
 
+/// Summary of an isolated Bayesian SSH environment/workspace stored under `environments/<name>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSummary {
+    pub name: String,
+    pub host_count: usize,
+    pub is_active: bool,
+}
+
 pub struct AppCore {
     pub bus: EventBus,
     pub theme: ThemeId,
     pub effects: GpuEffectsConfig,
     pub mode: WorkspaceMode,
     pub overlay: OverlayKind,
+    pub active_workspace: String,
+    pub workspaces: Vec<WorkspaceSummary>,
     pub sessions: SessionManager,
     pub topology: TopologyGraph,
     pub broadcast: BroadcastController,
@@ -105,6 +120,7 @@ pub struct AppCore {
     pub replays: Vec<ReplayEntry>,
     pub tunnels: Vec<TunnelEntry>,
     pub snippets: Vec<SnippetEntry>,
+    pub local_ssh_keys: Vec<(String, String)>,
     active_session: Option<Uuid>,
     broadcast_active: bool,
 }
@@ -113,14 +129,17 @@ impl AppCore {
     pub fn bootstrap() -> Self {
         let bus = EventBus::new();
         let sessions = SessionManager::new(bus.clone());
+        let active_workspace = AppConfig::active_env();
         let mut core = Self {
             bus,
             theme: ThemeId::default(),
             effects: GpuEffectsConfig::default(),
             mode: WorkspaceMode::Focus,
             overlay: OverlayKind::None,
+            active_workspace,
+            workspaces: Vec::new(),
             sessions,
-            topology: build_topology_from_connections(&[], &[]),
+            topology: build_topology_from_connections(&[], &[], None),
             broadcast: BroadcastController::new(),
             bayesian: ExtendedBayesianEngine::new(),
             pair_ops: PairOpsSession::default(),
@@ -131,24 +150,226 @@ impl AppCore {
             replays: Vec::new(),
             tunnels: Vec::new(),
             snippets: Vec::new(),
+            local_ssh_keys: Vec::new(),
             active_session: None,
             broadcast_active: false,
         };
         core.reload_from_db();
+        core.refresh_workspaces();
+        core.refresh_local_ssh_keys();
         core
     }
 
+    /// Scans `~/.config/bayesian-ssh/environments/` and refreshes workspace metadata and host counts.
+    pub fn refresh_workspaces(&mut self) {
+        let active = AppConfig::active_env();
+        self.active_workspace = active.clone();
+
+        let mut names: HashSet<String> = HashSet::new();
+        names.insert("default".to_string());
+        names.insert(active.clone());
+
+        if let Some(envs_dir) = environments_root_dir()
+            && let Ok(entries) = std::fs::read_dir(&envs_dir)
+        {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|ft| ft.is_dir())
+                    && let Some(name) = entry.file_name().to_str()
+                    && AppConfig::validate_env_name(name).is_ok()
+                {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+
+        let mut sorted: Vec<String> = names.into_iter().collect();
+        sorted.sort_by(|a, b| match (a.as_str(), b.as_str()) {
+            ("default", "default") => std::cmp::Ordering::Equal,
+            ("default", _) => std::cmp::Ordering::Less,
+            (_, "default") => std::cmp::Ordering::Greater,
+            _ => a.cmp(b),
+        });
+
+        self.workspaces = sorted
+            .into_iter()
+            .map(|name| {
+                let is_active = name == self.active_workspace;
+                let host_count = if is_active {
+                    self.fleet.len()
+                } else {
+                    count_hosts_for_env(&name)
+                };
+                WorkspaceSummary {
+                    name,
+                    host_count,
+                    is_active,
+                }
+            })
+            .collect();
+    }
+
+    /// Switches the active workspace environment and reloads its isolated SQLite database.
+    pub fn switch_workspace(&mut self, name: &str) -> Result<()> {
+        let trimmed = name.trim();
+        AppConfig::validate_env_name(trimmed)?;
+        AppConfig::set_active_env(trimmed)?;
+        let _ = AppConfig::load(Some(trimmed.to_string()))?;
+        self.active_workspace = trimmed.to_string();
+        self.reload_from_db();
+        self.refresh_workspaces();
+        self.bus.emit(CoreEvent::Toast {
+            level: ToastLevel::Success,
+            message: format!("Switched workspace: {trimmed}"),
+        });
+        Ok(())
+    }
+
+    /// Creates a new isolated workspace environment and activates it immediately.
+    pub fn create_workspace(&mut self, name: &str) -> Result<()> {
+        let trimmed = name.trim();
+        AppConfig::validate_env_name(trimmed)?;
+        let _ = AppConfig::load(Some(trimmed.to_string()))?;
+        AppConfig::set_active_env(trimmed)?;
+        self.active_workspace = trimmed.to_string();
+        self.reload_from_db();
+        self.refresh_workspaces();
+        self.bus.emit(CoreEvent::Toast {
+            level: ToastLevel::Success,
+            message: format!("Created workspace: {trimmed}"),
+        });
+        Ok(())
+    }
+
+    /// Probes `~/.ssh/config` and returns `(path, discoverable_host_count)` without modifying storage.
+    pub fn ssh_config_preview(&self) -> (PathBuf, usize) {
+        let path = dirs::home_dir()
+            .map(|h| h.join(".ssh/config"))
+            .unwrap_or_else(|| PathBuf::from("~/.ssh/config"));
+        if !path.exists() {
+            return (path, 0);
+        }
+        let source = Source::new(
+            "ssh-config".to_string(),
+            SourceKind::SshConfig,
+            serde_json::json!({ "path": path.to_string_lossy() }),
+        );
+        let count = SshConfigProvider
+            .fetch(&source)
+            .map(|hosts| hosts.len())
+            .unwrap_or(0);
+        (path, count)
+    }
+
+    /// Imports hosts discovered from `~/.ssh/config` into the active workspace database.
+    ///
+    /// Skips host aliases that already exist in the workspace and returns the count added.
+    pub fn import_ssh_config(&mut self) -> Result<usize> {
+        let path = dirs::home_dir()
+            .map(|h| h.join(".ssh/config"))
+            .unwrap_or_else(|| PathBuf::from("~/.ssh/config"));
+        if !path.exists() {
+            bail!("SSH config not found at {}", path.display());
+        }
+        let source = Source::new(
+            "ssh-config".to_string(),
+            SourceKind::SshConfig,
+            serde_json::json!({ "path": path.to_string_lossy() }),
+        );
+        let discovered = SshConfigProvider.fetch(&source)?;
+        let db = open_db()?;
+        let existing_names: HashSet<String> = db
+            .list_connections(None, false)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| c.name.to_ascii_lowercase())
+            .collect();
+
+        let fallback_user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "root".to_string());
+        let mut imported = 0usize;
+        let mut seen = existing_names;
+
+        for host in discovered {
+            let alias = host.name.trim().to_string();
+            if alias.is_empty() || !seen.insert(alias.to_ascii_lowercase()) {
+                continue;
+            }
+            let target_host = host.host.trim().to_string();
+            if target_host.is_empty() {
+                continue;
+            }
+            let user = host
+                .user
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .unwrap_or(&fallback_user)
+                .to_string();
+            let port = host.port.unwrap_or(22);
+            let mut conn = Connection::new(alias, target_host, user, port);
+            conn.bastion = host.bastion;
+            conn.bastion_user = host.bastion_user;
+            conn.key_path = host.key_path;
+            conn.tags = host
+                .tags
+                .into_iter()
+                .filter_map(|t| Connection::normalize_tag(&t))
+                .collect();
+            if db.add_connection(&conn).is_ok() {
+                imported += 1;
+            }
+        }
+
+        self.reload_from_db();
+        self.refresh_workspaces();
+        Ok(imported)
+    }
+
+    /// Returns `true` when the GPUI onboarding flow has already been completed or hosts exist.
+    pub fn should_show_onboarding(&self) -> bool {
+        if !self.fleet.is_empty() {
+            return false;
+        }
+        onboarding_marker_path().is_none_or(|p| !p.exists())
+    }
+
+    /// Persists the GPUI onboarding completion marker so first-run setup does not re-open automatically.
+    pub fn mark_onboarding_completed(&self) {
+        if let Some(path) = onboarding_marker_path() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, "completed\n");
+        }
+    }
+
     pub fn reload_from_db(&mut self) {
-        let Ok(db) = open_db() else {
+        let Ok(config) = AppConfig::load(None) else {
             self.fleet.clear();
             self.tunnels.clear();
             self.snippets.clear();
             self.replays.clear();
             self.bayesian = ExtendedBayesianEngine::new();
-            self.topology = build_topology_from_connections(&[], &[]);
+            self.topology = build_topology_from_connections(&[], &[], None);
             self.pqc_summary = compute_pqc_summary(&self.fleet);
             return;
         };
+        let Ok(db) = Database::new(&config) else {
+            self.fleet.clear();
+            self.tunnels.clear();
+            self.snippets.clear();
+            self.replays.clear();
+            self.bayesian = ExtendedBayesianEngine::new();
+            self.topology = build_topology_from_connections(&[], &[], None);
+            self.pqc_summary = compute_pqc_summary(&self.fleet);
+            return;
+        };
+
+        let default_bastion = format_bastion_spec(
+            config.default_bastion.as_deref(),
+            config.default_bastion_user.as_deref(),
+        );
 
         let connections = db.list_connections(None, false).unwrap_or_default();
         let mut conn_name_by_id = HashMap::with_capacity(connections.len());
@@ -156,7 +377,7 @@ impl AppCore {
         let mut fleet = Vec::with_capacity(connections.len());
 
         for conn in &connections {
-            let item = connection_to_fleet_item(conn);
+            let item = connection_to_fleet_item(conn, default_bastion.as_deref());
             conn_name_by_id.insert(conn.id, conn.name.clone());
             conn_uri_by_name.insert(conn.name.clone(), item.host_uri.clone());
             fleet.push(item);
@@ -227,7 +448,8 @@ impl AppCore {
             }
         }
 
-        self.topology = build_topology_from_connections(&connections, &db_tunnels);
+        self.topology =
+            build_topology_from_connections(&connections, &db_tunnels, default_bastion.as_deref());
         self.fleet = fleet;
         self.pqc_summary = compute_pqc_summary(&self.fleet);
         self.tunnels = tunnels;
@@ -277,19 +499,21 @@ impl AppCore {
         let db = open_db()?;
         db.add_connection(&conn)?;
         self.reload_from_db();
+        self.refresh_workspaces();
 
         Ok(self
             .fleet
             .iter()
             .find(|item| item.id == conn.id)
             .cloned()
-            .unwrap_or_else(|| connection_to_fleet_item(&conn)))
+            .unwrap_or_else(|| connection_to_fleet_item(&conn, None)))
     }
 
     pub fn delete_connection(&mut self, id: Uuid) -> Result<bool> {
         let db = open_db()?;
         let removed = db.remove_connection(&id.to_string())?;
         self.reload_from_db();
+        self.refresh_workspaces();
         Ok(removed)
     }
 
@@ -332,6 +556,11 @@ impl AppCore {
         let _ = db.remove_snippet(&id.to_string())?;
         self.reload_from_db();
         Ok(())
+    }
+
+    /// Re-scans `~/.ssh/*.pub` and updates the cached `local_ssh_keys` inventory.
+    pub fn refresh_local_ssh_keys(&mut self) {
+        self.local_ssh_keys = self.list_local_ssh_keys();
     }
 
     pub fn list_local_ssh_keys(&self) -> Vec<(String, String)> {
@@ -422,6 +651,7 @@ impl AppCore {
                 item.host_uri.clone(),
                 dest,
                 port,
+                item.bastion.as_deref(),
                 item.pqc.clone(),
                 item.is_prod,
                 120,
@@ -619,7 +849,47 @@ fn open_db() -> Result<Database> {
     Database::new(&config).context("failed to open bssh SQLite database")
 }
 
-fn connection_to_fleet_item(conn: &Connection) -> FleetItem {
+fn environments_root_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("bayesian-ssh").join("environments"))
+}
+
+fn onboarding_marker_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("bayesian-ssh").join("gpui_onboarded"))
+}
+
+fn count_hosts_for_env(env_name: &str) -> usize {
+    // Fast-path: avoid opening/initializing SQLite if this environment has no history.db yet.
+    if let Some(root) = environments_root_dir()
+        && !root.join(env_name).join("history.db").exists()
+    {
+        return 0;
+    }
+    let Ok(config) = AppConfig::load(Some(env_name.to_string())) else {
+        return 0;
+    };
+    let Ok(db) = Database::new(&config) else {
+        return 0;
+    };
+    db.list_connections(None, false)
+        .map(|list| list.len())
+        .unwrap_or(0)
+}
+
+fn format_bastion_spec(bastion: Option<&str>, bastion_user: Option<&str>) -> Option<String> {
+    let raw = bastion.map(str::trim).filter(|b| !b.is_empty())?;
+    if raw.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if raw.contains('@') || raw.contains(',') {
+        return Some(raw.to_string());
+    }
+    match bastion_user.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(user) => Some(format!("{user}@{raw}")),
+        None => Some(raw.to_string()),
+    }
+}
+
+fn connection_to_fleet_item(conn: &Connection, default_bastion: Option<&str>) -> FleetItem {
     let is_prod = conn
         .tags
         .iter()
@@ -629,6 +899,13 @@ fn connection_to_fleet_item(conn: &Connection) -> FleetItem {
     } else {
         "SSH".to_string()
     };
+    let explicit_bastion =
+        format_bastion_spec(conn.bastion.as_deref(), conn.bastion_user.as_deref());
+    let bastion = explicit_bastion.or_else(|| {
+        default_bastion
+            .filter(|def| !connection_is_same_as_bastion(conn, def))
+            .map(ToOwned::to_owned)
+    });
     FleetItem {
         id: conn.id,
         name: conn.name.clone(),
@@ -639,6 +916,7 @@ fn connection_to_fleet_item(conn: &Connection) -> FleetItem {
         latency_ms: None,
         tags: conn.tags.clone(),
         is_prod,
+        bastion,
     }
 }
 
@@ -662,9 +940,81 @@ fn format_tunnel_spec(tunnel: &Tunnel) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ParsedBastionHop {
+    /// Clean host or alias without `user@` or `:port` (used for display and matching).
+    host: String,
+    /// Full normalized URI (`ssh://[user@]host[:port]`).
+    uri: String,
+    /// Canonical lowercase key (`host`).
+    key: String,
+}
+
+fn parse_bastion_hops(raw: &str) -> Vec<ParsedBastionHop> {
+    raw.split(',')
+        .filter_map(|segment| {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            let without_scheme = trimmed.strip_prefix("ssh://").unwrap_or(trimmed);
+            let (user, host_port) = match without_scheme.rsplit_once('@') {
+                Some((u, hp)) if !u.is_empty() && !hp.is_empty() => (Some(u), hp),
+                _ => (None, without_scheme),
+            };
+            let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+                if let Some((bracketed, after)) = rest.split_once(']') {
+                    let p = after.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+                    (bracketed, p)
+                } else {
+                    (host_port, None)
+                }
+            } else if let Some((h, p_str)) = host_port.rsplit_once(':')
+                && let Ok(p) = p_str.parse::<u16>()
+            {
+                (h, Some(p))
+            } else {
+                (host_port, None)
+            };
+            let host = host.trim();
+            if host.is_empty() {
+                return None;
+            }
+            let uri = match (user, port) {
+                (Some(u), Some(p)) => format!("ssh://{u}@{host}:{p}"),
+                (Some(u), None) => format!("ssh://{u}@{host}"),
+                (None, Some(p)) => format!("ssh://{host}:{p}"),
+                (None, None) => format!("ssh://{host}"),
+            };
+            Some(ParsedBastionHop {
+                host: host.to_string(),
+                uri,
+                key: host.to_ascii_lowercase(),
+            })
+        })
+        .collect()
+}
+
+fn connection_is_same_as_bastion(conn: &Connection, bastion_raw: &str) -> bool {
+    if conn.tags.iter().any(|t| {
+        matches!(
+            t.to_ascii_lowercase().as_str(),
+            "bastion" | "jump" | "direct" | "no-bastion"
+        )
+    }) {
+        return true;
+    }
+    let name_lc = conn.name.to_ascii_lowercase();
+    let host_lc = conn.host.to_ascii_lowercase();
+    parse_bastion_hops(bastion_raw)
+        .iter()
+        .any(|hop| hop.key == name_lc || hop.key == host_lc)
+}
+
 fn build_topology_from_connections(
     connections: &[Connection],
     tunnels: &[Tunnel],
+    default_bastion: Option<&str>,
 ) -> TopologyGraph {
     let mut graph = TopologyGraph::new();
     graph.add_node(TopologyNode {
@@ -686,29 +1036,73 @@ fn build_topology_from_connections(
         return graph;
     }
 
-    // Index existing connections by name and host so bastions that are themselves
-    // saved connections reuse their real node instead of duplicating.
+    // Index existing connections by normalized lowercase name, host, aliases, and user@host
+    // so bastions specified as `alias`, `host`, `user@host`, or `host:port` reuse the real node.
     let mut conn_node_by_key: HashMap<String, String> = HashMap::new();
     for conn in connections {
         let node_id = conn.id.to_string();
-        conn_node_by_key.insert(conn.name.clone(), node_id.clone());
-        conn_node_by_key.insert(conn.host.clone(), node_id);
+        conn_node_by_key.insert(conn.name.trim().to_ascii_lowercase(), node_id.clone());
+        conn_node_by_key.insert(conn.host.trim().to_ascii_lowercase(), node_id.clone());
+        conn_node_by_key.insert(
+            format!(
+                "{}@{}",
+                conn.user.trim().to_ascii_lowercase(),
+                conn.host.trim().to_ascii_lowercase()
+            ),
+            node_id.clone(),
+        );
+        for alias in &conn.aliases {
+            let trimmed = alias.trim();
+            if !trimmed.is_empty() {
+                conn_node_by_key.insert(trimmed.to_ascii_lowercase(), node_id.clone());
+            }
+        }
     }
 
+    let mut conn_hop_chains: HashMap<Uuid, Vec<String>> = HashMap::new();
     let mut referenced_bastions: HashSet<String> = HashSet::new();
-    let mut external_bastions: Vec<String> = Vec::new();
+    let mut external_bastions: Vec<(String, ParsedBastionHop)> = Vec::new();
+    let mut seen_external: HashSet<String> = HashSet::new();
+
     for conn in connections {
-        if let Some(bastion) = conn
-            .bastion
-            .as_deref()
-            .map(str::trim)
-            .filter(|b| !b.is_empty())
-        {
-            if let Some(existing_id) = conn_node_by_key.get(bastion) {
-                referenced_bastions.insert(existing_id.clone());
-            } else if referenced_bastions.insert(format!("bastion:{bastion}")) {
-                external_bastions.push(bastion.to_string());
-            }
+        let effective_bastion =
+            format_bastion_spec(conn.bastion.as_deref(), conn.bastion_user.as_deref()).or_else(
+                || {
+                    default_bastion
+                        .filter(|def| !connection_is_same_as_bastion(conn, def))
+                        .map(ToOwned::to_owned)
+                },
+            );
+
+        let Some(bastion_raw) = effective_bastion else {
+            continue;
+        };
+        let hops = parse_bastion_hops(&bastion_raw);
+        if hops.is_empty() {
+            continue;
+        }
+
+        let self_id = conn.id.to_string();
+        let mut chain_ids = Vec::with_capacity(hops.len());
+        for hop in hops {
+            let hop_node_id = if let Some(existing_id) = conn_node_by_key.get(&hop.key) {
+                if existing_id == &self_id {
+                    continue;
+                }
+                existing_id.clone()
+            } else {
+                let ext_id = format!("bastion:{}", hop.key);
+                if seen_external.insert(ext_id.clone()) {
+                    external_bastions.push((ext_id.clone(), hop));
+                }
+                ext_id
+            };
+            referenced_bastions.insert(hop_node_id.clone());
+            chain_ids.push(hop_node_id);
+        }
+
+        if !chain_ids.is_empty() {
+            conn_hop_chains.insert(conn.id, chain_ids);
         }
     }
 
@@ -716,12 +1110,11 @@ fn build_topology_from_connections(
     let mut direct_row = 0usize;
     let mut behind_bastion_row = 0usize;
 
-    for bastion in &external_bastions {
-        let bastion_id = format!("bastion:{bastion}");
+    for (bastion_id, hop) in &external_bastions {
         graph.add_node(TopologyNode {
             id: bastion_id.clone(),
-            label: bastion.clone(),
-            uri: format!("ssh://{bastion}"),
+            label: hop.host.clone(),
+            uri: hop.uri.clone(),
             kind: NodeKind::Bastion,
             x: 300.0,
             y: 110.0 + bastion_row as f32 * 110.0,
@@ -730,24 +1123,19 @@ fn build_topology_from_connections(
             status_online: true,
             tags: vec!["bastion".into()],
         });
-        let _ = graph.connect_nodes("local", &bastion_id, EdgeKind::JumpRoute, None);
         bastion_row += 1;
     }
 
     for conn in connections {
         let node_id = conn.id.to_string();
-        let has_bastion = conn
-            .bastion
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|b| !b.is_empty());
+        let has_bastion = conn_hop_chains.contains_key(&conn.id);
         let is_bastion = referenced_bastions.contains(&node_id)
             || conn
                 .tags
                 .iter()
                 .any(|t| t.eq_ignore_ascii_case("bastion") || t.eq_ignore_ascii_case("jump"));
 
-        let (kind, x, y) = if is_bastion && !has_bastion {
+        let (kind, x, y) = if is_bastion {
             let y = 110.0 + bastion_row as f32 * 110.0;
             bastion_row += 1;
             (NodeKind::Bastion, 300.0, y)
@@ -775,21 +1163,27 @@ fn build_topology_from_connections(
         });
     }
 
+    // Wire multi-hop bastion chains (`local -> hop1 -> hop2 -> target`) and direct links (`local -> target`).
     for conn in connections {
         let target_id = conn.id.to_string();
-        let parent_id = conn
-            .bastion
-            .as_deref()
-            .map(str::trim)
-            .filter(|b| !b.is_empty())
-            .map(|b| {
-                conn_node_by_key
-                    .get(b)
-                    .cloned()
-                    .unwrap_or_else(|| format!("bastion:{b}"))
-            })
-            .unwrap_or_else(|| "local".to_string());
-        let _ = graph.connect_nodes(&parent_id, &target_id, EdgeKind::JumpRoute, None);
+        if let Some(chain) = conn_hop_chains.get(&conn.id) {
+            let mut prev = "local".to_string();
+            for hop_id in chain {
+                let _ = graph.connect_nodes(&prev, hop_id, EdgeKind::JumpRoute, None);
+                prev = hop_id.clone();
+            }
+            let _ = graph.connect_nodes(&prev, &target_id, EdgeKind::JumpRoute, None);
+        } else {
+            let _ = graph.connect_nodes("local", &target_id, EdgeKind::JumpRoute, None);
+        }
+    }
+
+    // Ensure every external bastion has an incoming link from local if not already chained.
+    for (bastion_id, _) in &external_bastions {
+        let has_incoming = graph.edges().iter().any(|e| &e.to == bastion_id);
+        if !has_incoming {
+            let _ = graph.connect_nodes("local", bastion_id, EdgeKind::JumpRoute, None);
+        }
     }
 
     for tunnel in tunnels {
@@ -993,6 +1387,7 @@ mod tests {
                     latency_ms: Some(14),
                     tags: vec!["edge".into(), "eu".into()],
                     is_prod: false,
+                    bastion: None,
                 },
                 FleetItem {
                     id: Uuid::new_v4(),
@@ -1004,6 +1399,7 @@ mod tests {
                     latency_ms: Some(22),
                     tags: vec!["prod".into(), "postgres".into()],
                     is_prod: true,
+                    bastion: Some("ops@bastion-eu.internal".into()),
                 },
                 FleetItem {
                     id: Uuid::new_v4(),
@@ -1015,6 +1411,7 @@ mod tests {
                     latency_ms: Some(19),
                     tags: vec!["proxmox".into(), "staging".into()],
                     is_prod: false,
+                    bastion: None,
                 },
                 FleetItem {
                     id: Uuid::new_v4(),
@@ -1026,6 +1423,7 @@ mod tests {
                     latency_ms: Some(31),
                     tags: vec!["vmware".into(), "legacy".into()],
                     is_prod: false,
+                    bastion: None,
                 },
                 FleetItem {
                     id: Uuid::new_v4(),
@@ -1037,6 +1435,7 @@ mod tests {
                     latency_ms: Some(26),
                     tags: vec!["prod".into(), "k8s".into()],
                     is_prod: true,
+                    bastion: None,
                 },
                 FleetItem {
                     id: Uuid::new_v4(),
@@ -1048,6 +1447,7 @@ mod tests {
                     latency_ms: Some(48),
                     tags: vec!["aws".into(), "zero-ip".into()],
                     is_prod: true,
+                    bastion: None,
                 },
                 FleetItem {
                     id: Uuid::new_v4(),
@@ -1059,6 +1459,7 @@ mod tests {
                     latency_ms: Some(23),
                     tags: vec!["docker".into(), "cache".into()],
                     is_prod: false,
+                    bastion: None,
                 },
             ];
             let pqc_summary = compute_pqc_summary(&fleet);
@@ -1087,6 +1488,12 @@ mod tests {
                 effects: GpuEffectsConfig::default(),
                 mode: WorkspaceMode::Focus,
                 overlay: OverlayKind::None,
+                active_workspace: "default".to_string(),
+                workspaces: vec![WorkspaceSummary {
+                    name: "default".to_string(),
+                    host_count: fleet.len(),
+                    is_active: true,
+                }],
                 sessions,
                 topology,
                 broadcast,
@@ -1099,6 +1506,7 @@ mod tests {
                 replays: Vec::new(),
                 tunnels,
                 snippets: Vec::new(),
+                local_ssh_keys: Vec::new(),
                 active_session: Some(db_session),
                 broadcast_active: false,
             }
@@ -1238,7 +1646,7 @@ mod tests {
         assert_eq!(summary.readiness_percent, 0.0);
         assert!(summary.remediation_targets.is_empty());
 
-        let graph = build_topology_from_connections(&[], &[]);
+        let graph = build_topology_from_connections(&[], &[], None);
         assert_eq!(graph.nodes().len(), 1);
         assert_eq!(graph.nodes()[0].kind, NodeKind::LocalWorkstation);
         assert!(graph.edges().is_empty());
@@ -1250,7 +1658,7 @@ mod tests {
         let mut behind = Connection::new("db".into(), "10.0.0.5".into(), "pg".into(), 5432);
         behind.bastion = Some("jump.example".into());
 
-        let graph = build_topology_from_connections(&[direct.clone(), behind.clone()], &[]);
+        let graph = build_topology_from_connections(&[direct.clone(), behind.clone()], &[], None);
         assert_eq!(graph.nodes().len(), 4);
         assert_eq!(
             graph.route_chain_to(&direct.id.to_string()),
@@ -1305,5 +1713,71 @@ mod tests {
 
         let lines = read_cast_preview_lines(&cast_path, 12);
         assert_eq!(lines, vec!["hello world", "second line"]);
+    }
+
+    #[test]
+    fn topology_represents_external_saved_multihop_and_default_bastions() {
+        // 1. Saved bastion referenced via `user@host:port` reuses node without duplicating.
+        let saved_bastion =
+            Connection::new("bastion-eu".into(), "10.0.0.1".into(), "ops".into(), 22);
+        let mut api = Connection::new("api-01".into(), "10.0.1.10".into(), "ubuntu".into(), 22);
+        api.bastion = Some("ops@10.0.0.1:22".into());
+
+        // 2. Multi-hop ProxyJump chain (`jump1,jump2`) creates both hops in order.
+        let mut db = Connection::new("db-01".into(), "10.0.2.20".into(), "pg".into(), 22);
+        db.bastion = Some("ops@jump1.corp:2222,jump2.corp".into());
+
+        let graph = build_topology_from_connections(
+            &[saved_bastion.clone(), api.clone(), db.clone()],
+            &[],
+            None,
+        );
+        let bastion_nodes: Vec<&TopologyNode> = graph
+            .nodes()
+            .iter()
+            .filter(|n| n.kind == NodeKind::Bastion)
+            .collect();
+        assert_eq!(bastion_nodes.len(), 3);
+        assert!(
+            bastion_nodes
+                .iter()
+                .any(|n| n.id == saved_bastion.id.to_string())
+        );
+        assert!(bastion_nodes.iter().any(|n| n.id == "bastion:jump1.corp"));
+        assert!(bastion_nodes.iter().any(|n| n.id == "bastion:jump2.corp"));
+
+        assert_eq!(
+            graph.route_chain_to(&api.id.to_string()),
+            vec![
+                "local".to_string(),
+                saved_bastion.id.to_string(),
+                api.id.to_string()
+            ]
+        );
+        assert_eq!(
+            graph.route_chain_to(&db.id.to_string()),
+            vec![
+                "local".to_string(),
+                "bastion:jump1.corp".to_string(),
+                "bastion:jump2.corp".to_string(),
+                db.id.to_string(),
+            ]
+        );
+
+        // 3. Environment default_bastion routes hosts without explicit bastion through default hub.
+        let worker = Connection::new("worker-01".into(), "10.0.3.30".into(), "root".into(), 22);
+        let default_graph = build_topology_from_connections(
+            std::slice::from_ref(&worker),
+            &[],
+            Some("ops@corp-jump.internal"),
+        );
+        assert_eq!(
+            default_graph.route_chain_to(&worker.id.to_string()),
+            vec![
+                "local".to_string(),
+                "bastion:corp-jump.internal".to_string(),
+                worker.id.to_string(),
+            ]
+        );
     }
 }

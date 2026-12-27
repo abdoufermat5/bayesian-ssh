@@ -79,6 +79,14 @@ struct PtyHandle {
     child: Box<dyn Child + Send + Sync>,
 }
 
+/// Lightweight cache key distinguishing active theme palettes for snapshot reuse.
+type ThemePaletteKey = (RgbaColor, RgbaColor, RgbaColor);
+
+#[inline]
+fn palette_cache_key(palette: &ThemePalette) -> ThemePaletteKey {
+    (palette.bg_base, palette.text_primary, palette.accent_sage)
+}
+
 struct SessionState {
     id: Uuid,
     title: String,
@@ -91,6 +99,8 @@ struct SessionState {
     parser: Processor,
     osc: OscTracker,
     pty: Option<PtyHandle>,
+    generation: u64,
+    cached_snapshot: Option<(u64, ThemePaletteKey, Arc<TerminalGridSnapshot>)>,
 }
 
 struct ManagerInner {
@@ -177,6 +187,8 @@ impl SessionManager {
                 writer,
                 child,
             }),
+            generation: 1,
+            cached_snapshot: None,
         };
 
         let bus = {
@@ -235,6 +247,7 @@ impl SessionManager {
         host_uri: String,
         ssh_destination: &str,
         port: Option<u16>,
+        jump_host: Option<&str>,
         pqc: PqcBadge,
         is_prod: bool,
         cols: u16,
@@ -258,6 +271,10 @@ impl SessionManager {
         if let Some(p) = port {
             cmd.arg("-p");
             cmd.arg(p.to_string());
+        }
+        if let Some(jump) = jump_host.map(str::trim).filter(|j| !j.is_empty()) {
+            cmd.arg("-J");
+            cmd.arg(jump);
         }
         cmd.arg(ssh_destination);
 
@@ -297,6 +314,8 @@ impl SessionManager {
                 writer,
                 child,
             }),
+            generation: 1,
+            cached_snapshot: None,
         };
 
         let bus = {
@@ -375,6 +394,8 @@ impl SessionManager {
             parser: Processor::new(),
             osc: OscTracker::new(),
             pty: None,
+            generation: 1,
+            cached_snapshot: None,
         };
         if !initial_banner.is_empty() {
             let bytes = initial_banner.as_bytes();
@@ -409,15 +430,18 @@ impl SessionManager {
                     }
                 }
                 session.parser.advance(&mut session.term, bytes);
+                session.generation = session.generation.wrapping_add(1);
+                session.cached_snapshot = None;
             } else {
                 return;
             }
             (bus, finished)
         };
 
+        // Emit dirty-signal without cloning raw PTY byte buffers on every read chunk.
         bus.emit(CoreEvent::SessionOutput {
             session_id: id,
-            bytes: bytes.to_vec(),
+            bytes: Vec::new(),
         });
         for block in finished_blocks {
             bus.emit(CoreEvent::CommandFinished {
@@ -466,6 +490,8 @@ impl SessionManager {
             columns: safe_cols as usize,
             screen_lines: safe_rows as usize,
         });
+        session.generation = session.generation.wrapping_add(1);
+        session.cached_snapshot = None;
         if let Some(pty) = session.pty.as_ref() {
             pty.master.resize(PtySize {
                 rows: safe_rows,
@@ -485,6 +511,8 @@ impl SessionManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(session) = guard.sessions.get_mut(&id) {
                 session.term.scroll_display(Scroll::Delta(delta_lines));
+                session.generation = session.generation.wrapping_add(1);
+                session.cached_snapshot = None;
                 Some(guard.bus.clone())
             } else {
                 None
@@ -566,12 +594,26 @@ impl SessionManager {
         lines.join("\n")
     }
 
-    pub fn snapshot_grid(&self, id: Uuid, palette: &ThemePalette) -> Option<TerminalGridSnapshot> {
-        let guard = self
+    /// Returns a generation-cached shared grid snapshot (`O(1)` `Arc::clone` when unchanged).
+    pub fn snapshot_grid_shared(
+        &self,
+        id: Uuid,
+        palette: &ThemePalette,
+    ) -> Option<Arc<TerminalGridSnapshot>> {
+        let palette_key = palette_cache_key(palette);
+        let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = guard.sessions.get(&id)?;
+        let session = guard.sessions.get_mut(&id)?;
+
+        if let Some((cached_gen, cached_key, ref snap)) = session.cached_snapshot
+            && cached_gen == session.generation
+            && cached_key == palette_key
+        {
+            return Some(Arc::clone(snap));
+        }
+
         let grid = session.term.grid();
         let colors = session.term.colors();
         let cols = grid.columns();
@@ -607,13 +649,20 @@ impl SessionManager {
         let cursor_col = cursor.column.0.min(max_col);
         let cursor_row = (cursor.line.0 + display_offset).clamp(0, max_row) as usize;
 
-        Some(TerminalGridSnapshot {
+        let snap = Arc::new(TerminalGridSnapshot {
             cols,
             rows,
             cursor_col,
             cursor_row,
             lines,
-        })
+        });
+        session.cached_snapshot = Some((session.generation, palette_key, Arc::clone(&snap)));
+        Some(snap)
+    }
+
+    pub fn snapshot_grid(&self, id: Uuid, palette: &ThemePalette) -> Option<TerminalGridSnapshot> {
+        self.snapshot_grid_shared(id, palette)
+            .map(|arc| (*arc).clone())
     }
 
     pub fn list_sessions(&self) -> Vec<TerminalSessionSummary> {
@@ -864,5 +913,109 @@ mod tests {
         let first_row: String = scrolled.lines[0].iter().map(|c| c.ch).collect();
         assert!(first_row.starts_with("line-00"), "got: {first_row:?}");
         assert_eq!(mgr.extract_text(id, (0, 0), (6, 0)), "line-00");
+    }
+
+    #[test]
+    fn snapshot_grid_shared_reuses_arc_and_invalidates_on_mutations() {
+        let bus = EventBus::new();
+        let mgr = SessionManager::new(bus);
+        let id = mgr.open_virtual_session(
+            "cache-test".into(),
+            "local://shell".into(),
+            PqcBadge::Unknown,
+            false,
+            80,
+            24,
+            "initial output\r\n",
+        );
+
+        let dark = ThemeId::AetherNight.palette();
+        let light = ThemeId::AtelierPorcelain.palette();
+
+        let snap_a = mgr.snapshot_grid_shared(id, &dark).expect("snap a");
+        let snap_b = mgr.snapshot_grid_shared(id, &dark).expect("snap b");
+        assert!(
+            Arc::ptr_eq(&snap_a, &snap_b),
+            "unchanged grid with same theme must hit O(1) Arc cache"
+        );
+
+        // Theme change invalidates cache.
+        let snap_light = mgr.snapshot_grid_shared(id, &light).expect("snap light");
+        assert!(!Arc::ptr_eq(&snap_a, &snap_light));
+
+        // PTY output invalidates cache.
+        let snap_dark_again = mgr.snapshot_grid_shared(id, &dark).expect("snap dark");
+        mgr.feed_output(id, b"more text\r\n");
+        let snap_after_output = mgr
+            .snapshot_grid_shared(id, &dark)
+            .expect("snap after feed");
+        assert!(!Arc::ptr_eq(&snap_dark_again, &snap_after_output));
+
+        // Resize invalidates cache.
+        mgr.resize(id, 100, 30).expect("resize");
+        let snap_after_resize = mgr
+            .snapshot_grid_shared(id, &dark)
+            .expect("snap after resize");
+        assert!(!Arc::ptr_eq(&snap_after_output, &snap_after_resize));
+        assert_eq!((snap_after_resize.cols, snap_after_resize.rows), (100, 30));
+    }
+
+    #[test]
+    #[ignore = "manual performance benchmark"]
+    fn perf_snapshot_and_feed_baseline() {
+        use std::time::Instant;
+
+        let bus = EventBus::new();
+        let _rx = bus.subscribe();
+        let mgr = SessionManager::new(bus);
+        let mut banner = String::new();
+        for i in 0..40 {
+            banner.push_str(&format!(
+                "\x1b[32mops@prod-api-01\x1b[0m \x1b[36m/srv/bssh\x1b[0m row-{i:02} mlkem768x25519-sha256 OK 0 14ms\r\n"
+            ));
+        }
+        let id = mgr.open_virtual_session(
+            "bench".into(),
+            "ssh://ops@prod-api-01:22".into(),
+            PqcBadge::PostQuantum {
+                algorithm: "mlkem768x25519-sha256".into(),
+            },
+            true,
+            120,
+            40,
+            &banner,
+        );
+        let palette = ThemeId::AetherNight.palette();
+
+        // Measure 500 consecutive unchanged-grid snapshots via generation-cached shared API.
+        let t0 = Instant::now();
+        let mut checksum = 0usize;
+        for _ in 0..500 {
+            let snap = mgr.snapshot_grid_shared(id, &palette).expect("snap");
+            checksum = checksum.wrapping_add(snap.lines.len() + snap.cursor_col);
+        }
+        let snap_us = t0.elapsed().as_micros();
+
+        // Measure 2,000 PTY output chunks fed through feed_output (high-volume terminal stream).
+        let chunk = b"\x1b[32m2026-12-27 INFO\x1b[0m bssh-gateway pod=7d9f8c status=Running latency=1.4ms\r\n";
+        let t1 = Instant::now();
+        for _ in 0..2_000 {
+            mgr.feed_output(id, chunk);
+        }
+        let feed_us = t1.elapsed().as_micros();
+
+        // Measure 1,000 list_sessions calls.
+        let t2 = Instant::now();
+        for _ in 0..1_000 {
+            let s = mgr.list_sessions();
+            checksum = checksum.wrapping_add(s.len());
+        }
+        let list_us = t2.elapsed().as_micros();
+
+        eprintln!(
+            "PERF_RESULT snapshot_500_us={snap_us} ({:.2} us/frame) feed_2000_us={feed_us} ({:.2} us/chunk) list_1000_us={list_us} checksum={checksum}",
+            snap_us as f64 / 500.0,
+            feed_us as f64 / 2000.0,
+        );
     }
 }
