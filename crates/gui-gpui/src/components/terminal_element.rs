@@ -4,6 +4,8 @@
 //! monospace glyph runs directly into GPUI's scene graph with live PTY auto-resize,
 //! smooth scrollback wheel support, and exact cell-coordinate mouse selection.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::panic;
 use std::sync::Arc;
 
@@ -94,6 +96,9 @@ impl TerminalElement {
     }
 }
 
+type BgQuadList = Vec<(Bounds<Pixels>, Rgba)>;
+type ShapedLineList = Vec<(Point<Pixels>, Arc<ShapedLine>)>;
+
 /// Pre-computed GPU scene primitives produced during `Element::prepaint` and consumed in `paint`.
 pub struct TerminalPrepaintState {
     hitbox: Hitbox,
@@ -102,11 +107,33 @@ pub struct TerminalPrepaintState {
     line_height: Pixels,
     cols: usize,
     rows: usize,
-    bg_quads: Vec<(Bounds<Pixels>, Rgba)>,
+    bg_quads: BgQuadList,
     selection_quads: Vec<Bounds<Pixels>>,
     cursor_rect: Option<Bounds<Pixels>>,
-    shaped_lines: Vec<(Point<Pixels>, ShapedLine)>,
+    shaped_lines: ShapedLineList,
     snapshot: Option<Arc<TerminalGridSnapshot>>,
+}
+
+struct CachedTerminalRows {
+    snapshot: Arc<TerminalGridSnapshot>,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    base_bg_bits: [u32; 4],
+    bg_runs: Vec<(usize, usize, usize, Rgba)>,
+    row_lines: Vec<Option<Arc<ShapedLine>>>,
+}
+
+const MAX_CACHED_TERMINALS: usize = 16;
+
+thread_local! {
+    static CELL_WIDTH_CACHE: RefCell<HashMap<u32, Pixels>> = RefCell::new(HashMap::new());
+    static TERMINAL_ROW_CACHE: RefCell<HashMap<Uuid, CachedTerminalRows>> =
+        RefCell::new(HashMap::new());
+}
+
+#[inline]
+fn rgba_bits(c: Rgba) -> [u32; 4] {
+    [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,13 +182,17 @@ impl Element for TerminalElement {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
+        let t_prepaint = std::time::Instant::now();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         let clamped_font_size = self.font_size.clamp(9.0, 32.0);
         let font_size = px(clamped_font_size);
-        let line_height = px((clamped_font_size * self.line_height_ratio.clamp(1.0, 2.2))
+        let font_size_bits = clamped_font_size.to_bits();
+        let line_height_f32 = (clamped_font_size * self.line_height_ratio.clamp(1.0, 2.2))
             .round()
-            .max(12.0));
+            .max(12.0);
+        let line_height = px(line_height_f32);
+        let line_height_bits = line_height_f32.to_bits();
 
         let base_font = Font {
             family: FONT_MONO.into(),
@@ -170,27 +201,38 @@ impl Element for TerminalElement {
             ..Default::default()
         };
 
-        // Measure exact monospace advance width using GPUI's text system.
-        let probe_run = TextRun {
-            len: 1,
-            font: base_font.clone(),
-            color: self.tokens.text_primary.into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let probe_line = window.text_system().shape_line(
-            SharedString::new_static("M"),
-            font_size,
-            &[probe_run],
-            None,
-        );
-        let measured_width = probe_line.width();
-        let cell_width = if measured_width.as_f32() > 1.0 {
-            measured_width
-        } else {
-            px((clamped_font_size * 0.6).max(6.0))
-        };
+        // Measure exact monospace advance width once per font size and cache it on the UI thread.
+        let cell_width = CELL_WIDTH_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if let Some(&cached) = map.get(&font_size_bits) {
+                return cached;
+            }
+            let probe_run = TextRun {
+                len: 1,
+                font: base_font.clone(),
+                color: self.tokens.text_primary.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let probe_line = window.text_system().shape_line(
+                SharedString::new_static("M"),
+                font_size,
+                &[probe_run],
+                None,
+            );
+            let measured_width = probe_line.width();
+            let width = if measured_width.as_f32() > 1.0 {
+                measured_width
+            } else {
+                px((clamped_font_size * 0.6).max(6.0))
+            };
+            if map.len() >= 32 {
+                map.clear();
+            }
+            map.insert(font_size_bits, width);
+            width
+        });
 
         let pad_x = px(TERMINAL_PAD_X);
         let pad_y = px(TERMINAL_PAD_Y);
@@ -230,159 +272,259 @@ impl Element for TerminalElement {
         };
 
         let normalized_sel = self.selection.map(|(a, b)| normalize_selection(a, b));
-        let mut bg_quads: Vec<(Bounds<Pixels>, Rgba)> = Vec::new();
+        let base_bg_bits = rgba_bits(self.tokens.bg_base);
         let mut selection_quads: Vec<Bounds<Pixels>> = Vec::new();
-        let mut shaped_lines: Vec<(Point<Pixels>, ShapedLine)> =
-            Vec::with_capacity(snapshot.lines.len());
-
-        for (row_idx, row_cells) in snapshot.lines.iter().enumerate() {
-            let row_y = content_origin.y + line_height * row_idx as f32;
-            let row_cols = row_cells.len();
-
-            // Coalesce contiguous non-default background runs into single GPU quads.
-            let mut bg_run: Option<(usize, Rgba)> = None;
-            for (col_idx, cell) in row_cells.iter().enumerate() {
-                let candidate = rgba_from_core(cell.bg);
-                let non_default = candidate.a > 0.01 && !is_base_bg(candidate, self.tokens.bg_base);
-                match (bg_run, non_default) {
-                    (Some((_, prev_bg)), true) if prev_bg == candidate => {}
-                    (Some((start_col, prev_bg)), true) => {
-                        bg_quads.push((
-                            Bounds {
-                                origin: point(
-                                    content_origin.x + cell_width * start_col as f32,
-                                    row_y,
-                                ),
-                                size: size(cell_width * (col_idx - start_col) as f32, line_height),
-                            },
-                            prev_bg,
-                        ));
-                        bg_run = Some((col_idx, candidate));
+        if let Some(((start_col, start_row), (end_col, end_row))) = normalized_sel {
+            for (row_idx, row_cells) in snapshot.lines.iter().enumerate() {
+                let row_cols = row_cells.len();
+                if row_idx >= start_row && row_idx <= end_row && row_cols > 0 {
+                    let max_col = row_cols - 1;
+                    let row_sel_start = if row_idx == start_row {
+                        start_col.min(max_col)
+                    } else {
+                        0
+                    };
+                    let row_sel_end = if row_idx == end_row {
+                        end_col.min(max_col)
+                    } else {
+                        max_col
+                    };
+                    if row_sel_start <= row_sel_end {
+                        let row_y = content_origin.y + line_height * row_idx as f32;
+                        selection_quads.push(Bounds {
+                            origin: point(
+                                content_origin.x + cell_width * row_sel_start as f32,
+                                row_y,
+                            ),
+                            size: size(
+                                cell_width * (row_sel_end - row_sel_start + 1) as f32,
+                                line_height,
+                            ),
+                        });
                     }
-                    (Some((start_col, prev_bg)), false) => {
-                        bg_quads.push((
-                            Bounds {
-                                origin: point(
-                                    content_origin.x + cell_width * start_col as f32,
-                                    row_y,
-                                ),
-                                size: size(cell_width * (col_idx - start_col) as f32, line_height),
-                            },
-                            prev_bg,
-                        ));
-                        bg_run = None;
-                    }
-                    (None, true) => {
-                        bg_run = Some((col_idx, candidate));
-                    }
-                    (None, false) => {}
                 }
-            }
-            if let Some((start_col, prev_bg)) = bg_run {
-                bg_quads.push((
-                    Bounds {
-                        origin: point(content_origin.x + cell_width * start_col as f32, row_y),
-                        size: size(cell_width * (row_cols - start_col) as f32, line_height),
-                    },
-                    prev_bg,
-                ));
-            }
-
-            // Compute single merged selection quad for this row if within active selection.
-            if let Some(((start_col, start_row), (end_col, end_row))) = normalized_sel
-                && row_idx >= start_row
-                && row_idx <= end_row
-                && row_cols > 0
-            {
-                let max_col = row_cols - 1;
-                let row_sel_start = if row_idx == start_row {
-                    start_col.min(max_col)
-                } else {
-                    0
-                };
-                let row_sel_end = if row_idx == end_row {
-                    end_col.min(max_col)
-                } else {
-                    max_col
-                };
-                if row_sel_start <= row_sel_end {
-                    selection_quads.push(Bounds {
-                        origin: point(content_origin.x + cell_width * row_sel_start as f32, row_y),
-                        size: size(
-                            cell_width * (row_sel_end - row_sel_start + 1) as f32,
-                            line_height,
-                        ),
-                    });
-                }
-            }
-
-            // Trim trailing blank spaces to avoid unnecessary text shaping on empty space.
-            let last_visible = row_cells
-                .iter()
-                .rposition(|cell| sanitize_cell_char(cell.ch) != ' ' || cell.underline)
-                .map(|idx| idx + 1)
-                .unwrap_or(0);
-
-            if last_visible == 0 {
-                continue;
-            }
-
-            let mut line_text = String::with_capacity(last_visible);
-            let mut runs: Vec<TextRun> = Vec::new();
-            let mut active_key: Option<RunStyleKey> = None;
-
-            for cell in row_cells.iter().take(last_visible) {
-                let ch = sanitize_cell_char(cell.ch);
-                let byte_len = ch.len_utf8();
-                line_text.push(ch);
-
-                let key = RunStyleKey {
-                    fg: cell.fg,
-                    bold: cell.bold,
-                    italic: cell.italic,
-                    underline: cell.underline,
-                };
-
-                if active_key == Some(key)
-                    && let Some(last_run) = runs.last_mut()
-                {
-                    last_run.len += byte_len;
-                } else {
-                    let fg_hsla: Hsla = rgba_from_core(cell.fg).into();
-                    let mut font = base_font.clone();
-                    if cell.bold {
-                        font.weight = FontWeight::BOLD;
-                    }
-                    if cell.italic {
-                        font.style = FontStyle::Italic;
-                    }
-                    let underline = cell.underline.then(|| UnderlineStyle {
-                        thickness: px(1.0),
-                        color: Some(fg_hsla),
-                        wavy: false,
-                    });
-                    runs.push(TextRun {
-                        len: byte_len,
-                        font,
-                        color: fg_hsla,
-                        background_color: None,
-                        underline,
-                        strikethrough: None,
-                    });
-                    active_key = Some(key);
-                }
-            }
-
-            if !line_text.is_empty() {
-                let shaped = window.text_system().shape_line(
-                    SharedString::from(line_text),
-                    font_size,
-                    &runs,
-                    Some(cell_width),
-                );
-                shaped_lines.push((point(content_origin.x, row_y), shaped));
             }
         }
+
+        // Fast-path & incremental per-row shaping cache keyed by ABA-proof Arc<TerminalGridSnapshot>.
+        let mut shaped_count = 0usize;
+        let mut cache_hit = false;
+        let (bg_quads, shaped_lines): (BgQuadList, ShapedLineList) =
+            TERMINAL_ROW_CACHE.with(|cache| {
+                let mut map = cache.borrow_mut();
+
+                // 1. Exact snapshot pointer + style match: zero cell scanning, zero text shaping.
+                if let Some(cached) = map.get(&self.session_id)
+                    && Arc::ptr_eq(&cached.snapshot, &snapshot)
+                    && cached.font_size_bits == font_size_bits
+                    && cached.line_height_bits == line_height_bits
+                    && cached.base_bg_bits == base_bg_bits
+                {
+                    cache_hit = true;
+                    let bg_quads = cached
+                        .bg_runs
+                        .iter()
+                        .map(|&(row_idx, start_col, span, color)| {
+                            (
+                                Bounds {
+                                    origin: point(
+                                        content_origin.x + cell_width * start_col as f32,
+                                        content_origin.y + line_height * row_idx as f32,
+                                    ),
+                                    size: size(cell_width * span as f32, line_height),
+                                },
+                                color,
+                            )
+                        })
+                        .collect();
+                    let shaped_lines = cached
+                        .row_lines
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(row_idx, line)| {
+                            line.as_ref().map(|arc| {
+                                (
+                                    point(
+                                        content_origin.x,
+                                        content_origin.y + line_height * row_idx as f32,
+                                    ),
+                                    Arc::clone(arc),
+                                )
+                            })
+                        })
+                        .collect();
+                    return (bg_quads, shaped_lines);
+                }
+
+                // 2. Snapshot changed: reuse unchanged rows from the previous snapshot when font matches.
+                let prev = map.remove(&self.session_id);
+                let can_reuse_rows = prev.as_ref().is_some_and(|p| {
+                    p.font_size_bits == font_size_bits && p.line_height_bits == line_height_bits
+                });
+
+                let mut bg_runs: Vec<(usize, usize, usize, Rgba)> = Vec::new();
+                let mut row_lines: Vec<Option<Arc<ShapedLine>>> =
+                    Vec::with_capacity(snapshot.lines.len());
+
+                for (row_idx, row_cells) in snapshot.lines.iter().enumerate() {
+                    let row_cols = row_cells.len();
+
+                    // Coalesce contiguous non-default background runs into single GPU quads.
+                    let mut bg_run: Option<(usize, Rgba)> = None;
+                    for (col_idx, cell) in row_cells.iter().enumerate() {
+                        let candidate = rgba_from_core(cell.bg);
+                        let non_default =
+                            candidate.a > 0.01 && !is_base_bg(candidate, self.tokens.bg_base);
+                        match (bg_run, non_default) {
+                            (Some((_, prev_bg)), true) if prev_bg == candidate => {}
+                            (Some((start_col, prev_bg)), true) => {
+                                bg_runs.push((row_idx, start_col, col_idx - start_col, prev_bg));
+                                bg_run = Some((col_idx, candidate));
+                            }
+                            (Some((start_col, prev_bg)), false) => {
+                                bg_runs.push((row_idx, start_col, col_idx - start_col, prev_bg));
+                                bg_run = None;
+                            }
+                            (None, true) => {
+                                bg_run = Some((col_idx, candidate));
+                            }
+                            (None, false) => {}
+                        }
+                    }
+                    if let Some((start_col, prev_bg)) = bg_run {
+                        bg_runs.push((row_idx, start_col, row_cols - start_col, prev_bg));
+                    }
+
+                    // Reuse shaped line directly if every cell in this row matches the previous frame.
+                    if can_reuse_rows
+                        && let Some(ref prev_entry) = prev
+                        && prev_entry.snapshot.lines.get(row_idx) == Some(row_cells)
+                        && let Some(prev_line) = prev_entry.row_lines.get(row_idx)
+                    {
+                        row_lines.push(prev_line.clone());
+                        continue;
+                    }
+
+                    // Trim trailing blank spaces to avoid unnecessary text shaping on empty space.
+                    let last_visible = row_cells
+                        .iter()
+                        .rposition(|cell| sanitize_cell_char(cell.ch) != ' ' || cell.underline)
+                        .map(|idx| idx + 1)
+                        .unwrap_or(0);
+
+                    if last_visible == 0 {
+                        row_lines.push(None);
+                        continue;
+                    }
+
+                    let mut line_text = String::with_capacity(last_visible);
+                    let mut runs: Vec<TextRun> = Vec::new();
+                    let mut active_key: Option<RunStyleKey> = None;
+
+                    for cell in row_cells.iter().take(last_visible) {
+                        let ch = sanitize_cell_char(cell.ch);
+                        let byte_len = ch.len_utf8();
+                        line_text.push(ch);
+
+                        let key = RunStyleKey {
+                            fg: cell.fg,
+                            bold: cell.bold,
+                            italic: cell.italic,
+                            underline: cell.underline,
+                        };
+
+                        if active_key == Some(key)
+                            && let Some(last_run) = runs.last_mut()
+                        {
+                            last_run.len += byte_len;
+                        } else {
+                            let fg_hsla: Hsla = rgba_from_core(cell.fg).into();
+                            let mut font = base_font.clone();
+                            if cell.bold {
+                                font.weight = FontWeight::BOLD;
+                            }
+                            if cell.italic {
+                                font.style = FontStyle::Italic;
+                            }
+                            let underline = cell.underline.then(|| UnderlineStyle {
+                                thickness: px(1.0),
+                                color: Some(fg_hsla),
+                                wavy: false,
+                            });
+                            runs.push(TextRun {
+                                len: byte_len,
+                                font,
+                                color: fg_hsla,
+                                background_color: None,
+                                underline,
+                                strikethrough: None,
+                            });
+                            active_key = Some(key);
+                        }
+                    }
+
+                    if !line_text.is_empty() {
+                        let shaped = Arc::new(window.text_system().shape_line(
+                            SharedString::from(line_text),
+                            font_size,
+                            &runs,
+                            Some(cell_width),
+                        ));
+                        shaped_count += 1;
+                        row_lines.push(Some(shaped));
+                    } else {
+                        row_lines.push(None);
+                    }
+                }
+
+                let bg_quads = bg_runs
+                    .iter()
+                    .map(|&(row_idx, start_col, span, color)| {
+                        (
+                            Bounds {
+                                origin: point(
+                                    content_origin.x + cell_width * start_col as f32,
+                                    content_origin.y + line_height * row_idx as f32,
+                                ),
+                                size: size(cell_width * span as f32, line_height),
+                            },
+                            color,
+                        )
+                    })
+                    .collect();
+                let shaped_lines = row_lines
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(row_idx, line)| {
+                        line.as_ref().map(|arc| {
+                            (
+                                point(
+                                    content_origin.x,
+                                    content_origin.y + line_height * row_idx as f32,
+                                ),
+                                Arc::clone(arc),
+                            )
+                        })
+                    })
+                    .collect();
+
+                if map.len() >= MAX_CACHED_TERMINALS {
+                    map.clear();
+                }
+                map.insert(
+                    self.session_id,
+                    CachedTerminalRows {
+                        snapshot: Arc::clone(&snapshot),
+                        font_size_bits,
+                        line_height_bits,
+                        base_bg_bits,
+                        bg_runs,
+                        row_lines,
+                    },
+                );
+
+                (bg_quads, shaped_lines)
+            });
 
         let cursor_rect =
             if snapshot.cursor_row < snapshot.rows && snapshot.cursor_col < snapshot.cols {
@@ -397,6 +539,17 @@ impl Element for TerminalElement {
                 None
             };
 
+        tracing::debug!(
+            target: "bssh_perf",
+            prepaint_ms = format_args!("{:.2}", t_prepaint.elapsed().as_secs_f64() * 1000.0),
+            rows = snapshot.rows,
+            cols = snapshot.cols,
+            shaped_lines = shaped_lines.len(),
+            newly_shaped = shaped_count,
+            cache_hit,
+            bg_quads = bg_quads.len(),
+            "TerminalElement::prepaint"
+        );
         TerminalPrepaintState {
             hitbox,
             content_origin,
