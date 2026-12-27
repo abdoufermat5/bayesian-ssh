@@ -7,10 +7,17 @@ pub mod broadcast;
 pub mod events;
 pub mod files;
 pub mod osc;
+pub mod pair_client;
 pub mod pair_ops;
+pub mod replay_player;
+pub mod settings_store;
+pub mod sftp;
 pub mod terminal;
 pub mod theme;
 pub mod topology;
+pub mod transports_live;
+pub mod trust_live;
+pub mod tunnels_live;
 
 pub use ai_control::{
     AiControlPlane, AiSynthesisState, AuditChainSummary, AuditLogLine, CommandSandboxPreview,
@@ -28,9 +35,21 @@ pub use broadcast::{
 pub use events::{CoreEvent, EventBus, OverlayKind, PqcBadge, ToastLevel, WorkspaceMode};
 pub use files::{FileEntry, LocalFileBrowser};
 pub use osc::{CommandBlock, OscEvent, OscProgress, OscTracker, ProgressState};
+pub use pair_client::{PairClientConfig, PairClientHandle, PairConnectionStatus};
 pub use pair_ops::{PairOpsSession, PairOpsState, PairPeer, PeerRole};
+pub use replay_player::{ReplayMarker, ReplayPlayer};
+pub use settings_store::{DefaultMuxMode, PersistedGuiSettings, PqcPolicySetting};
+pub use sftp::{
+    RemoteSftpEntry, RemoteSftpSnapshot, RemoteSftpState, TransferDirection, TransferJob,
+    TransferStatus,
+};
 pub use terminal::{
     SessionManager, TerminalCellSnapshot, TerminalGridSnapshot, TerminalSessionSummary,
 };
 pub use theme::{GpuEffectsConfig, RgbaColor, ThemeId, ThemePalette};
 pub use topology::{EdgeKind, NodeKind, TopologyEdge, TopologyGraph, TopologyNode};
+pub use transports_live::{ExternalTransportRegistry, TransportProtocol};
+pub use trust_live::{
+    AuthIdentitySnapshot, PqcScanProgress, TeamsVaultSnapshot, TrustSnapshot, TrustWorkbenchState,
+};
+pub use tunnels_live::{LiveTunnelManager, LiveTunnelStatus};

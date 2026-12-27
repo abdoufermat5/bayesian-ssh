@@ -39,6 +39,11 @@ zeroize = { version = "1.7", features = ["zeroize_derive"] }
 # Broadcast stdout divergence diffing
 similar = "2.7"
 
+# Live Pair Ops relay, SFTP, external transports, and Trust probes
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+
 [dev-dependencies]
 tempfile = "3"
 
