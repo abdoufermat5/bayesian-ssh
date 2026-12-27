@@ -3,7 +3,7 @@
 use bssh_gui_core::events::PqcBadge;
 use gpui::{AnyElement, Div, ElementId, FontWeight, Rgba, Stateful, div, prelude::*, px};
 
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, shadow_card};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, shadow_card};
 
 /// Compact `PQ` (forest sage), `CL` (warm sand-ochre), or `--` cryptographic posture badge.
 pub fn pqc_badge(badge: &PqcBadge, tokens: &PaletteTokens) -> AnyElement {
@@ -17,18 +17,19 @@ pub fn pqc_badge(badge: &PqcBadge, tokens: &PaletteTokens) -> AnyElement {
     div()
         .flex()
         .items_center()
-        .gap_1()
+        .gap(px(4.0))
+        .h(px(20.0))
         .px(px(6.0))
-        .py(px(2.0))
         .rounded(px(5.0))
-        .bg(tokens.tint(fg, 0.14))
+        .bg(tokens.tint(fg, 0.11))
         .border_1()
-        .border_color(tokens.tint(fg, 0.36))
+        .border_color(tokens.tint(fg, 0.28))
         .font_family(FONT_MONO)
         .text_size(px(10.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
-        .child(status_dot(fg, 5.0))
+        .whitespace_nowrap()
+        .child(status_dot(fg, 4.5))
         .child(label)
         .into_any_element()
 }
@@ -53,16 +54,17 @@ pub fn source_badge(source: &str, tokens: &PaletteTokens) -> AnyElement {
     div()
         .flex()
         .items_center()
+        .h(px(20.0))
         .px(px(6.0))
-        .py(px(2.0))
         .rounded(px(5.0))
-        .bg(tokens.tint(accent, 0.12))
+        .bg(tokens.tint(accent, 0.10))
         .border_1()
-        .border_color(tokens.tint(accent, 0.28))
+        .border_color(tokens.tint(accent, 0.24))
         .font_family(FONT_MONO)
         .text_size(px(10.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(accent)
+        .whitespace_nowrap()
         .child(display)
         .into_any_element()
 }
@@ -82,18 +84,19 @@ pub fn risk_badge(risk: &str, tokens: &PaletteTokens) -> AnyElement {
     div()
         .flex()
         .items_center()
-        .gap_1()
-        .px(px(7.0))
-        .py(px(2.0))
+        .gap(px(4.5))
+        .h(px(20.0))
+        .px(px(6.5))
         .rounded(px(5.0))
-        .bg(tokens.tint(color, 0.14))
+        .bg(tokens.tint(color, 0.11))
         .border_1()
-        .border_color(tokens.tint(color, 0.34))
+        .border_color(tokens.tint(color, 0.30))
         .font_family(FONT_MONO)
         .text_size(px(10.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(color)
-        .child(status_dot(color, 5.0))
+        .whitespace_nowrap()
+        .child(status_dot(color, 4.5))
         .child(label)
         .into_any_element()
 }
@@ -108,18 +111,18 @@ pub fn status_dot(color: Rgba, diameter_px: f32) -> Div {
         .bg(color)
 }
 
-/// Neutral pill chip for metadata, environments, and read-only telemetry.
+/// Neutral architectural tag chip for metadata, environments, and read-only telemetry.
 pub fn pill_chip(label: impl Into<String>, fg: Rgba, tokens: &PaletteTokens) -> Div {
     div()
         .flex()
         .items_center()
-        .gap_1()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded_full()
-        .bg(tokens.tint(fg, 0.10))
+        .gap(px(4.0))
+        .h(px(22.0))
+        .px(px(7.5))
+        .rounded(px(6.0))
+        .bg(tokens.tint(fg, 0.08))
         .border_1()
-        .border_color(tokens.tint(fg, 0.24))
+        .border_color(tokens.tint(fg, 0.20))
         .text_size(px(11.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
@@ -133,23 +136,25 @@ pub fn key_cap(label: &'static str, tokens: &PaletteTokens) -> Div {
         .flex()
         .items_center()
         .justify_center()
+        .h(px(18.0))
+        .min_w(px(18.0))
         .px(px(5.0))
-        .py(px(1.5))
-        .rounded(px(4.0))
-        .bg(tokens.tint(tokens.text_primary, 0.08))
+        .rounded(px(4.5))
+        .bg(tokens.tint(tokens.text_primary, 0.06))
         .border_1()
         .border_color(tokens.border_subtle)
         .font_family(FONT_MONO)
         .text_size(px(10.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(tokens.text_muted)
+        .whitespace_nowrap()
         .child(label)
 }
 
 /// Uppercase muted section eyebrow label used across Spatial Canvas panels.
 pub fn section_eyebrow(label: &'static str, tokens: &PaletteTokens) -> Div {
     div()
-        .text_size(px(10.0))
+        .text_size(px(10.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(tokens.text_muted)
         .whitespace_nowrap()
@@ -162,7 +167,7 @@ pub fn sculpted_card(tokens: &PaletteTokens) -> Div {
         .bg(tokens.bg_surface)
         .border_1()
         .border_color(tokens.border_subtle)
-        .rounded(px(14.0))
+        .rounded(px(10.0))
         .shadow(shadow_card())
 }
 
@@ -172,19 +177,19 @@ pub fn primary_cta_button(
     label: impl Into<String>,
     tokens: &PaletteTokens,
 ) -> Stateful<Div> {
-    let hover_bg = tokens.tint(tokens.cta_bg, 0.90);
+    let hover_bg = tokens.tint(tokens.cta_bg, 0.88);
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .gap_1()
+        .gap(px(6.0))
+        .h(px(30.0))
         .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(8.0))
+        .rounded(px(7.0))
         .bg(tokens.cta_bg)
         .border_1()
-        .border_color(tokens.tint(tokens.cta_bg, 0.95))
+        .border_color(tokens.tint(tokens.cta_bg, 0.96))
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(tokens.cta_fg)
@@ -202,24 +207,25 @@ pub fn ghost_button(
     tokens: &PaletteTokens,
 ) -> Stateful<Div> {
     let hover_bg = tokens.hover_wash();
+    let hover_border = tokens.border_strong;
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .gap_1()
+        .gap(px(5.0))
+        .h(px(28.0))
         .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(8.0))
-        .bg(tokens.tint(fg, 0.06))
+        .rounded(px(6.0))
+        .bg(tokens.tint(fg, 0.04))
         .border_1()
-        .border_color(tokens.tint(fg, 0.22))
-        .text_size(px(11.0))
+        .border_color(tokens.border_subtle)
+        .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .whitespace_nowrap()
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         .child(label.into())
 }
 
@@ -230,24 +236,50 @@ pub fn tinted_button(
     accent: Rgba,
     tokens: &PaletteTokens,
 ) -> Stateful<Div> {
-    let hover_bg = tokens.tint(accent, 0.24);
+    let hover_bg = tokens.tint(accent, 0.20);
+    let hover_border = tokens.tint(accent, 0.48);
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
-        .gap_1()
-        .px(px(11.0))
-        .py(px(5.0))
-        .rounded(px(8.0))
-        .bg(tokens.tint(accent, 0.14))
+        .gap(px(5.0))
+        .h(px(28.0))
+        .px(px(10.5))
+        .rounded(px(6.0))
+        .bg(tokens.tint(accent, 0.12))
         .border_1()
-        .border_color(tokens.tint(accent, 0.42))
-        .text_size(px(11.0))
+        .border_color(tokens.tint(accent, 0.34))
+        .text_size(px(11.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(accent)
         .whitespace_nowrap()
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         .child(label.into())
+}
+
+/// Clean 26x26 square icon button with subtle hover wash and a crisp 14px SVG icon.
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    color: Rgba,
+    tokens: &PaletteTokens,
+) -> Stateful<Div> {
+    let hover_bg = tokens.hover_wash();
+    let hover_border = tokens.border_subtle;
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(26.0))
+        .h(px(26.0))
+        .flex_shrink_0()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(tokens.tint(tokens.border_subtle, 0.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .child(icon(icon_name, 14.0, color))
 }

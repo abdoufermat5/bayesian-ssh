@@ -7,13 +7,23 @@
 //!   Warm Sand-Ochre (`#C2995E`), Clay-Rose (`#C47070`). Zero violet/pink.
 
 use bssh_gui_core::theme::{RgbaColor, ThemeId, ThemePalette};
-use gpui::{BoxShadow, Hsla, Rgba, point, px};
+use gpui::{BoxShadow, Hsla, Rgba, Styled, Svg, point, px, svg};
 
-/// Default UI sans font family.
-pub const FONT_UI: &str = "Inter";
+/// Default UI sans font family (matches bundled `NotoSans-*.ttf`).
+pub const FONT_UI: &str = "Noto Sans";
 
-/// Default GPU terminal monospace font family.
+/// Default GPU terminal monospace font family (matches bundled `JetBrainsMono-*.ttf`).
 pub const FONT_MONO: &str = "JetBrains Mono";
+
+/// Renders an embedded 24x24 Lucide-style stroke SVG icon tinted to `color`.
+#[inline]
+pub fn icon(name: &'static str, size_px: f32, color: Rgba) -> Svg {
+    svg()
+        .path(format!("icons/{name}.svg"))
+        .size(px(size_px))
+        .text_color(color)
+        .flex_shrink_0()
+}
 
 /// Converts a core `RgbaColor` into a `gpui::Rgba`.
 #[inline]
