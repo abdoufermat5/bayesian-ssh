@@ -6,7 +6,9 @@ pub mod tunnel;
 pub mod validation;
 pub mod workspace;
 
-pub use connection::{Connection, ConnectionStats, PendingChange, RouteValues, split_bastion};
+pub use connection::{
+    Connection, ConnectionStats, PendingChange, ProviderMeta, RouteValues, split_bastion,
+};
 pub use session::{
     Session, SessionContext, SessionHistoryEntry, SessionStatus, SessionStatusKind, SessionTextHit,
 };

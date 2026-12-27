@@ -2,7 +2,7 @@ use super::Database;
 use crate::models::Connection;
 use anyhow::Result;
 
-pub(super) const SCHEMA_VERSION: i32 = 14;
+pub(super) const SCHEMA_VERSION: i32 = 15;
 
 impl Database {
     pub(super) fn current_schema_version(&self) -> Result<i32> {
@@ -85,6 +85,10 @@ impl Database {
         if current < 14 {
             self.migrate_v14_operator_primitives()?;
             self.set_schema_version(14)?;
+        }
+        if current < 15 {
+            self.migrate_v15_console_and_overrides()?;
+            self.set_schema_version(15)?;
         }
         Ok(())
     }
@@ -418,6 +422,16 @@ impl Database {
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL
              );",
+        )?;
+        Ok(())
+    }
+
+    /// v15: console URIs, provider metadata JSON, and per-field local override tracking.
+    pub(super) fn migrate_v15_console_and_overrides(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "ALTER TABLE connections ADD COLUMN console_uri TEXT;
+             ALTER TABLE connections ADD COLUMN provider_meta TEXT;
+             ALTER TABLE connections ADD COLUMN local_overrides TEXT NOT NULL DEFAULT '[]';",
         )?;
         Ok(())
     }

@@ -1,7 +1,7 @@
 use super::config_str;
 use crate::config::AppConfig;
 use crate::database::Database;
-use crate::models::{Connection, DiscoveredHost, Source, SourceKind};
+use crate::models::{Connection, DiscoveredHost, ProviderMeta, Source, SourceKind};
 use anyhow::Result;
 use chrono::{Duration, Utc};
 use rusqlite::{Transaction, params};
@@ -65,8 +65,9 @@ pub fn plan(
 ) -> SyncPlan {
     let mut plan = SyncPlan::default();
     let now = Utc::now();
-    let authoritative = source.kind == SourceKind::Team;
     let source_name = source.name.as_str();
+    let source_bastion = config_str(&source.config, "bastion");
+    let source_bastion_user = config_str(&source.config, "bastion_user");
 
     let mut used_names: HashSet<String> = taken_names.clone();
     used_names.extend(existing_for_source.iter().map(|c| c.name.clone()));
@@ -87,53 +88,38 @@ pub fn plan(
             plan.duplicates.push(host.external_id.clone());
             continue;
         }
-        matched.insert(host.external_id.clone());
 
-        if let Some(&existing) = existing_by_ext.get(host.external_id.as_str()) {
-            let mut updated = existing.clone();
-            updated.host = host.host.clone();
-            if let Some(port) = host.port {
-                updated.port = port;
+        if let Some(existing) = match_existing(
+            source,
+            &host.external_id,
+            &existing_by_ext,
+            existing_for_source,
+            &matched,
+        ) {
+            if let Some(ext_id) = existing.external_id.as_deref() {
+                matched.insert(ext_id.to_string());
             }
-            if let Some(user) = &host.user {
-                updated.user = user.clone();
-            }
-            if let Some(key) = &host.key_path {
-                updated.key_path = Some(key.clone());
-            }
-            if authoritative {
-                (updated.bastion, updated.bastion_user, updated.use_kerberos) = (
-                    host.bastion.clone(),
-                    host.bastion_user.clone(),
-                    host.use_kerberos,
-                );
-            } else {
-                if host.bastion.is_some() {
-                    updated.bastion = host.bastion.clone();
-                }
-                if host.bastion_user.is_some() {
-                    updated.bastion_user = host.bastion_user.clone();
-                }
-            }
-            for tag in &host.tags {
-                if let Some(tag) = Connection::normalize_tag(tag)
-                    && !updated.tags.contains(&tag)
-                {
-                    updated.tags.push(tag);
-                }
-            }
+            matched.insert(host.external_id.clone());
 
-            let changed = updated.host != existing.host
+            let updated = compute_updated_connection(
+                existing,
+                host,
+                source,
+                source_bastion.as_deref(),
+                source_bastion_user.as_deref(),
+            );
+
+            let changed = updated.external_id != existing.external_id
+                || updated.host != existing.host
                 || updated.port != existing.port
                 || updated.user != existing.user
                 || updated.key_path != existing.key_path
+                || updated.bastion != existing.bastion
+                || updated.bastion_user != existing.bastion_user
+                || updated.use_kerberos != existing.use_kerberos
                 || updated.tags != existing.tags
-                // A team vault is authoritative for routing, so a bastion or
-                // Kerberos change must reach `apply` even on its own.
-                || (authoritative
-                    && (host.bastion != existing.bastion
-                        || host.bastion_user != existing.bastion_user
-                        || host.use_kerberos != existing.use_kerberos));
+                || updated.console_uri != existing.console_uri
+                || updated.provider_meta != existing.provider_meta;
             // Provider values reach the ssh argv, so an update must pass the
             // same validation as a new host.
             if changed {
@@ -152,6 +138,8 @@ pub fn plan(
             continue;
         }
 
+        matched.insert(host.external_id.clone());
+
         let base = if host.name.trim().is_empty() {
             host.external_id.clone()
         } else {
@@ -164,11 +152,19 @@ pub fn plan(
             planned.name = name.clone();
         }
 
+        let probe_bastion = effective_jump_via_hypervisor(source, None, host)
+            .or_else(|| host.bastion.clone())
+            .or_else(|| source_bastion.clone());
         let probe = Connection {
             key_path: host.key_path.clone(),
-            bastion: host.bastion.clone(),
-            bastion_user: host.bastion_user.clone(),
+            bastion: probe_bastion,
+            bastion_user: host
+                .bastion_user
+                .clone()
+                .or_else(|| source_bastion_user.clone()),
             use_kerberos: host.use_kerberos,
+            console_uri: host.console_uri.clone(),
+            provider_meta: host.provider_meta.clone(),
             ..Connection::new(
                 name.clone(),
                 host.host.clone(),
@@ -200,6 +196,173 @@ pub fn plan(
     }
 
     plan
+}
+
+fn match_existing<'a>(
+    source: &Source,
+    ext_id: &str,
+    existing_by_ext: &HashMap<&'a str, &'a Connection>,
+    existing_for_source: &'a [Connection],
+    matched: &HashSet<String>,
+) -> Option<&'a Connection> {
+    if let Some(&exact) = existing_by_ext.get(ext_id) {
+        return Some(exact);
+    }
+    // Transparent Proxmox external_id migration: `<old_node>:<kind>:<vmid>` -> `<kind>:<vmid>`.
+    if source.kind == SourceKind::Proxmox
+        && (ext_id.starts_with("qemu:") || ext_id.starts_with("lxc:"))
+    {
+        let suffix = format!(":{ext_id}");
+        return existing_for_source.iter().find(|c| {
+            c.external_id
+                .as_deref()
+                .is_some_and(|e| e.ends_with(&suffix) && !matched.contains(e))
+        });
+    }
+    None
+}
+
+fn effective_jump_via_hypervisor(
+    source: &Source,
+    existing: Option<&Connection>,
+    host: &DiscoveredHost,
+) -> Option<String> {
+    let meta = host.provider_meta.as_ref()?;
+    let node_host = meta.node_host.as_deref().filter(|s| !s.trim().is_empty())?;
+    let is_hypervisor = matches!(meta.resource_kind.as_deref(), Some("node" | "esxi"));
+    if is_hypervisor {
+        return None;
+    }
+    let source_jump = source
+        .config
+        .get("jump_via_hypervisor")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let existing_override_jump = existing.is_some_and(|e| {
+        e.is_overridden("jump_via_hypervisor")
+            && e.provider_meta
+                .as_ref()
+                .is_some_and(|m| m.jump_via_hypervisor)
+    });
+    if !(source_jump || meta.jump_via_hypervisor || existing_override_jump) {
+        return None;
+    }
+    if existing.is_some_and(|e| e.is_overridden("bastion")) {
+        return None;
+    }
+    Some(node_host.to_string())
+}
+
+fn merged_provider_meta(existing: &Connection, host: &DiscoveredHost) -> Option<ProviderMeta> {
+    let preserve_jump = existing.is_overridden("jump_via_hypervisor")
+        && existing
+            .provider_meta
+            .as_ref()
+            .is_some_and(|m| m.jump_via_hypervisor);
+    match host.provider_meta.clone() {
+        Some(mut meta) => {
+            if preserve_jump {
+                meta.jump_via_hypervisor = true;
+            }
+            Some(meta)
+        }
+        None if preserve_jump => existing.provider_meta.clone(),
+        None => None,
+    }
+}
+
+fn compute_updated_connection(
+    existing: &Connection,
+    host: &DiscoveredHost,
+    source: &Source,
+    source_bastion: Option<&str>,
+    source_bastion_user: Option<&str>,
+) -> Connection {
+    let mut updated = existing.clone();
+    updated.external_id = Some(host.external_id.clone());
+
+    for tag in &host.tags {
+        if let Some(tag) = Connection::normalize_tag(tag)
+            && !updated.tags.contains(&tag)
+        {
+            updated.tags.push(tag);
+        }
+    }
+
+    if source.kind == SourceKind::Team {
+        // A team vault is authoritative for routing: overrides do not apply.
+        updated.host = host.host.clone();
+        if let Some(port) = host.port {
+            updated.port = port;
+        }
+        if let Some(user) = &host.user {
+            updated.user = user.clone();
+        }
+        if let Some(key) = &host.key_path {
+            updated.key_path = Some(key.clone());
+        }
+        updated.bastion = host.bastion.clone();
+        updated.bastion_user = host.bastion_user.clone();
+        updated.use_kerberos = host.use_kerberos;
+        updated.console_uri = host.console_uri.clone();
+        updated.provider_meta = host.provider_meta.clone();
+        return updated;
+    }
+
+    if !existing.is_overridden("host") {
+        updated.host = host.host.clone();
+    }
+    if !existing.is_overridden("port")
+        && let Some(port) = host.port
+    {
+        updated.port = port;
+    }
+    if !existing.is_overridden("user")
+        && let Some(user) = &host.user
+    {
+        updated.user = user.clone();
+    }
+    if !existing.is_overridden("key_path")
+        && let Some(key) = &host.key_path
+    {
+        updated.key_path = Some(key.clone());
+    }
+    if !existing.is_overridden("use_kerberos") && host.use_kerberos {
+        updated.use_kerberos = true;
+    }
+
+    if !existing.is_overridden("bastion") {
+        if let Some(node_ip) = effective_jump_via_hypervisor(source, Some(existing), host) {
+            updated.bastion = Some(node_ip);
+            if !existing.is_overridden("bastion_user") {
+                if host.bastion_user.is_some() {
+                    updated.bastion_user = host.bastion_user.clone();
+                } else if let Some(bu) = source_bastion_user {
+                    updated.bastion_user = Some(bu.to_string());
+                }
+            }
+        } else if host.bastion.is_some() {
+            updated.bastion = host.bastion.clone();
+            if !existing.is_overridden("bastion_user") {
+                updated.bastion_user = host.bastion_user.clone();
+            }
+        } else if let Some(b) = source_bastion {
+            updated.bastion = Some(b.to_string());
+            if !existing.is_overridden("bastion_user") {
+                updated.bastion_user = source_bastion_user.map(ToOwned::to_owned);
+            }
+        }
+    } else if !existing.is_overridden("bastion_user") {
+        if host.bastion_user.is_some() {
+            updated.bastion_user = host.bastion_user.clone();
+        } else if let Some(bu) = source_bastion_user {
+            updated.bastion_user = Some(bu.to_string());
+        }
+    }
+
+    updated.console_uri = host.console_uri.clone();
+    updated.provider_meta = merged_provider_meta(existing, host);
+    updated
 }
 
 fn unique_name(base: &str, source_name: &str, used: &HashSet<String>) -> String {
@@ -239,11 +402,16 @@ pub fn apply(
     let tx = db.conn.unchecked_transaction()?;
 
     for host in &plan.add {
+        let resolved_bastion = effective_jump_via_hypervisor(source, None, host)
+            .or_else(|| host.bastion.clone())
+            .or_else(|| bastion.clone());
         let mut connection = Connection {
-            bastion: host.bastion.clone().or_else(|| bastion.clone()),
+            bastion: resolved_bastion,
             bastion_user: host.bastion_user.clone().or_else(|| bastion_user.clone()),
             use_kerberos: host.use_kerberos,
             key_path: host.key_path.clone(),
+            console_uri: host.console_uri.clone(),
+            provider_meta: host.provider_meta.clone(),
             ..Connection::new(
                 host.name.clone(),
                 host.host.clone(),
@@ -261,33 +429,19 @@ pub fn apply(
     }
 
     for (existing, host) in &plan.update {
-        let mut updated = existing.clone();
-        updated.host = host.host.clone();
-        if let Some(port) = host.port {
-            updated.port = port;
-        }
-        if let Some(user) = &host.user {
-            updated.user = user.clone();
-        }
-        if let Some(key) = &host.key_path {
-            updated.key_path = Some(key.clone());
-        }
-        for tag in &host.tags {
-            if let Some(tag) = Connection::normalize_tag(tag)
-                && !updated.tags.contains(&tag)
-            {
-                updated.tags.push(tag);
-            }
-        }
+        let mut updated = compute_updated_connection(
+            existing,
+            host,
+            source,
+            bastion.as_deref(),
+            bastion_user.as_deref(),
+        );
         if source.kind == SourceKind::Team {
             // A team vault is authoritative for routing: a removed bastion or
             // a Kerberos change must propagate, not just additions. Any route
             // change waits for the user's confirmation before the next
             // connect, and drops agent forwarding (a remote edit must never
             // re-enable it).
-            updated.bastion = host.bastion.clone();
-            updated.bastion_user = host.bastion_user.clone();
-            updated.use_kerberos = host.use_kerberos;
             let route_changed = updated.host != existing.host
                 || updated.port != existing.port
                 || updated.user != existing.user
@@ -311,12 +465,6 @@ pub fn apply(
             {
                 updated.pending_change = None;
             }
-        } else if host.bastion.is_some() {
-            updated.bastion = host.bastion.clone();
-            updated.bastion_user = host.bastion_user.clone();
-        } else if bastion.is_some() {
-            updated.bastion = bastion.clone();
-            updated.bastion_user = bastion_user.clone();
         }
         updated.tags = normalized_tags(&updated.tags);
         update_connection(&tx, &updated)?;
@@ -379,8 +527,9 @@ fn insert_connection(tx: &Transaction, connection: &Connection) -> Result<()> {
     tx.execute(
         "INSERT INTO connections
          (id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at,
-          last_used, tags, source_id, external_id, stale_since, forward_agent, pending_change)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          last_used, tags, source_id, external_id, stale_since, forward_agent, pending_change,
+          console_uri, provider_meta, local_overrides)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             connection.id.to_string(),
             connection.name,
@@ -403,6 +552,13 @@ fn insert_connection(tx: &Transaction, connection: &Connection) -> Result<()> {
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?,
+            connection.console_uri,
+            connection
+                .provider_meta
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+            serde_json::to_string(&connection.local_overrides)?,
         ],
     )?;
     replace_tags(tx, connection)?;
@@ -413,8 +569,10 @@ fn update_connection(tx: &Transaction, connection: &Connection) -> Result<()> {
     tx.execute(
         "UPDATE connections SET host = ?1, user = ?2, port = ?3, bastion = ?4,
             bastion_user = ?5, key_path = ?6, tags = ?7, stale_since = ?8,
-            use_kerberos = ?9, forward_agent = ?10, pending_change = ?11
-         WHERE id = ?12",
+            use_kerberos = ?9, forward_agent = ?10, pending_change = ?11,
+            external_id = ?12, console_uri = ?13, provider_meta = ?14,
+            local_overrides = ?15
+         WHERE id = ?16",
         params![
             connection.host,
             connection.user,
@@ -431,6 +589,14 @@ fn update_connection(tx: &Transaction, connection: &Connection) -> Result<()> {
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()?,
+            connection.external_id,
+            connection.console_uri,
+            connection
+                .provider_meta
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+            serde_json::to_string(&connection.local_overrides)?,
             connection.id.to_string(),
         ],
     )?;
@@ -724,5 +890,188 @@ mod tests {
             "new entries need no confirmation"
         );
         assert!(!stored.forward_agent);
+    }
+
+    #[test]
+    fn non_team_sync_respects_local_overrides_and_preserves_jump_flag() {
+        let (_dir, db, config) = test_db();
+        let source = synced_source(SourceKind::Proxmox, &db);
+
+        let mut conn = Connection::new("vm-104".into(), "10.0.0.50".into(), "ops".into(), 2222);
+        conn.source_id = Some(source.id);
+        conn.external_id = Some("qemu:104".into());
+        conn.key_path = Some("/keys/local".into());
+        conn.bastion = Some("manual-bastion.example".into());
+        conn.bastion_user = Some("manual-jump".into());
+        conn.use_kerberos = false;
+        conn.provider_meta = Some(ProviderMeta {
+            provider: Some("proxmox".into()),
+            node: Some("pve1".into()),
+            node_host: Some("10.0.0.1".into()),
+            resource_kind: Some("qemu".into()),
+            resource_id: Some("104".into()),
+            jump_via_hypervisor: true,
+            ..Default::default()
+        });
+        for field in [
+            "host",
+            "port",
+            "user",
+            "key_path",
+            "bastion",
+            "bastion_user",
+            "use_kerberos",
+            "jump_via_hypervisor",
+        ] {
+            conn.mark_override(field);
+        }
+        db.add_connection(&conn).unwrap();
+
+        let incoming = vec![DiscoveredHost {
+            external_id: "qemu:104".into(),
+            name: "vm-104".into(),
+            host: "10.0.0.99".into(),
+            user: Some("root".into()),
+            port: Some(22),
+            key_path: Some("/keys/provider".into()),
+            bastion: Some("provider-bastion.example".into()),
+            bastion_user: Some("provider-jump".into()),
+            use_kerberos: true,
+            console_uri: Some("pve://lab/pve2/qemu/104".into()),
+            provider_meta: Some(ProviderMeta {
+                provider: Some("proxmox".into()),
+                node: Some("pve2".into()),
+                node_host: Some("10.0.0.2".into()),
+                resource_kind: Some("qemu".into()),
+                resource_id: Some("104".into()),
+                jump_via_hypervisor: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+
+        let existing = db.connections_for_source(source.id).unwrap();
+        let sync_plan = plan(&incoming, &existing, &HashSet::new(), &source);
+        assert_eq!(sync_plan.update.len(), 1);
+        apply(&db, &config, &source, sync_plan, None).unwrap();
+
+        let stored = db.connection("vm-104").unwrap().unwrap();
+        assert_eq!(stored.host, "10.0.0.50");
+        assert_eq!(stored.port, 2222);
+        assert_eq!(stored.user, "ops");
+        assert_eq!(stored.key_path.as_deref(), Some("/keys/local"));
+        assert_eq!(stored.bastion.as_deref(), Some("manual-bastion.example"));
+        assert_eq!(stored.bastion_user.as_deref(), Some("manual-jump"));
+        assert!(!stored.use_kerberos);
+        assert_eq!(
+            stored.console_uri.as_deref(),
+            Some("pve://lab/pve2/qemu/104")
+        );
+        let meta = stored.provider_meta.expect("provider_meta updated");
+        assert_eq!(meta.node.as_deref(), Some("pve2"));
+        assert_eq!(meta.node_host.as_deref(), Some("10.0.0.2"));
+        assert!(meta.jump_via_hypervisor);
+        assert_eq!(stored.local_overrides.len(), 8);
+    }
+
+    #[test]
+    fn jump_via_hypervisor_follows_live_migration_and_skips_hypervisor_nodes() {
+        let (_dir, db, config) = test_db();
+        let source = Source::new(
+            "pve-lab".into(),
+            SourceKind::Proxmox,
+            serde_json::json!({ "jump_via_hypervisor": true }),
+        );
+        db.add_source(&source).unwrap();
+
+        let initial = vec![
+            DiscoveredHost {
+                external_id: "node:pve1".into(),
+                name: "pve1".into(),
+                host: "10.0.0.1".into(),
+                user: Some("root".into()),
+                provider_meta: Some(ProviderMeta {
+                    provider: Some("proxmox".into()),
+                    node: Some("pve1".into()),
+                    node_host: Some("10.0.0.1".into()),
+                    resource_kind: Some("node".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            DiscoveredHost {
+                external_id: "qemu:104".into(),
+                name: "app-vm".into(),
+                host: "192.168.10.104".into(),
+                user: Some("ubuntu".into()),
+                provider_meta: Some(ProviderMeta {
+                    provider: Some("proxmox".into()),
+                    node: Some("pve1".into()),
+                    node_host: Some("10.0.0.1".into()),
+                    resource_kind: Some("qemu".into()),
+                    resource_id: Some("104".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        let p1 = plan(&initial, &[], &HashSet::new(), &source);
+        apply(&db, &config, &source, p1, None).unwrap();
+
+        assert!(db.connection("pve1").unwrap().unwrap().bastion.is_none());
+        assert_eq!(
+            db.connection("app-vm").unwrap().unwrap().bastion.as_deref(),
+            Some("10.0.0.1")
+        );
+
+        // Migrate VM from pve1 (10.0.0.1) to pve2 (10.0.0.2).
+        let mut migrated = initial;
+        migrated[1].provider_meta.as_mut().unwrap().node = Some("pve2".into());
+        migrated[1].provider_meta.as_mut().unwrap().node_host = Some("10.0.0.2".into());
+
+        let existing = db.connections_for_source(source.id).unwrap();
+        let p2 = plan(&migrated, &existing, &HashSet::new(), &source);
+        assert_eq!(p2.update.len(), 1);
+        apply(&db, &config, &source, p2, None).unwrap();
+
+        assert_eq!(
+            db.connection("app-vm").unwrap().unwrap().bastion.as_deref(),
+            Some("10.0.0.2")
+        );
+    }
+
+    #[test]
+    fn proxmox_migrates_legacy_node_scoped_external_id_without_duplicating_or_staling() {
+        let (_dir, db, config) = test_db();
+        let source = synced_source(SourceKind::Proxmox, &db);
+
+        let mut legacy = Connection::new("web-104".into(), "10.0.1.104".into(), "root".into(), 22);
+        legacy.source_id = Some(source.id);
+        legacy.external_id = Some("pve-old:qemu:104".into());
+        db.add_connection(&legacy).unwrap();
+
+        let incoming = vec![DiscoveredHost {
+            external_id: "qemu:104".into(),
+            name: "web-104".into(),
+            host: "10.0.1.104".into(),
+            user: Some("root".into()),
+            ..Default::default()
+        }];
+
+        let existing = db.connections_for_source(source.id).unwrap();
+        let sync_plan = plan(&incoming, &existing, &HashSet::new(), &source);
+        assert!(sync_plan.add.is_empty(), "must not duplicate");
+        assert!(
+            sync_plan.mark_stale.is_empty(),
+            "must not mark legacy row stale"
+        );
+        assert_eq!(sync_plan.update.len(), 1);
+        apply(&db, &config, &source, sync_plan, None).unwrap();
+
+        let all = db.connections_for_source(source.id).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, legacy.id);
+        assert_eq!(all[0].external_id.as_deref(), Some("qemu:104"));
+        assert!(all[0].stale_since.is_none());
     }
 }

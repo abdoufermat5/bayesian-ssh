@@ -15,8 +15,8 @@ pub struct BatchInsertResult {
 
 const UPSERT_CONNECTION_SQL: &str = "INSERT INTO connections
  (id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, tags,
-  source_id, external_id, stale_since, forward_agent, pending_change)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  source_id, external_id, stale_since, forward_agent, pending_change, console_uri, provider_meta, local_overrides)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT(id) DO UPDATE SET
     name = excluded.name,
     host = excluded.host,
@@ -32,7 +32,10 @@ const UPSERT_CONNECTION_SQL: &str = "INSERT INTO connections
     external_id = excluded.external_id,
     stale_since = excluded.stale_since,
     forward_agent = excluded.forward_agent,
-    pending_change = excluded.pending_change";
+    pending_change = excluded.pending_change,
+    console_uri = excluded.console_uri,
+    provider_meta = excluded.provider_meta,
+    local_overrides = excluded.local_overrides";
 
 impl Database {
     // ──────────────────────────────────────────────────────────────────────────
@@ -90,6 +93,13 @@ impl Database {
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()?,
+                connection.console_uri,
+                connection
+                    .provider_meta
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+                serde_json::to_string(&connection.local_overrides)?,
             ])?;
 
             // Replace tag set atomically within the same transaction.
@@ -154,6 +164,12 @@ impl Database {
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()?;
+                let provider_meta_json = connection
+                    .provider_meta
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
+                let local_overrides_json = serde_json::to_string(&connection.local_overrides)?;
 
                 upsert.execute(params![
                     conn_id,
@@ -173,6 +189,9 @@ impl Database {
                     connection.stale_since.map(|d| d.to_rfc3339()),
                     connection.forward_agent,
                     pending_json,
+                    connection.console_uri,
+                    provider_meta_json,
+                    local_overrides_json,
                 ])?;
                 del_tags.execute(params![conn_id])?;
                 for tag in &connection.tags {
@@ -212,7 +231,8 @@ impl Database {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!(
                 "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path,
-                        created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+                        created_at, last_used, source_id, external_id, stale_since, forward_agent,
+                        pending_change, console_uri, provider_meta, local_overrides
                  FROM connections
                  WHERE id IN ({placeholders})"
             );
@@ -236,7 +256,7 @@ impl Database {
 
     pub fn connection(&self, name_or_id: &str) -> Result<Option<Connection>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+            "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change, console_uri, provider_meta, local_overrides
              FROM connections
              WHERE id = ? OR name = ?",
         )?;
@@ -260,7 +280,7 @@ impl Database {
         recent_only: bool,
     ) -> Result<Vec<Connection>> {
         let mut query = String::from(
-            "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+            "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change, console_uri, provider_meta, local_overrides
              FROM connections",
         );
 
@@ -343,7 +363,8 @@ impl Database {
              name = ?, host = ?, user = ?, port = ?, bastion = ?, bastion_user = ?,
              use_kerberos = ?, key_path = ?, last_used = ?, tags = ?,
              source_id = ?, external_id = ?, stale_since = ?,
-             forward_agent = ?, pending_change = ?
+             forward_agent = ?, pending_change = ?,
+             console_uri = ?, provider_meta = ?, local_overrides = ?
              WHERE id = ?",
             params![
                 connection.name,
@@ -365,6 +386,13 @@ impl Database {
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()?,
+                connection.console_uri,
+                connection
+                    .provider_meta
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
+                serde_json::to_string(&connection.local_overrides)?,
                 connection.id.to_string(),
             ],
         )?;
@@ -422,6 +450,73 @@ impl Database {
             params![id.to_string()],
         )?;
         Ok(())
+    }
+
+    /// Set `bastion` and `bastion_user` on a batch of connections in a single
+    /// transaction, marking both fields in `local_overrides` so non-Team syncs
+    /// preserve the override.
+    pub fn bulk_set_bastion(
+        &self,
+        ids: &[uuid::Uuid],
+        bastion: Option<&str>,
+        bastion_user: Option<&str>,
+    ) -> Result<usize> {
+        if let Some(b) = bastion {
+            crate::models::validation::validate_bastion_field(b)?;
+        }
+        if let Some(bu) = bastion_user {
+            crate::models::validation::validate_user_field(bu, "Bastion user")?;
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut sel =
+                tx.prepare_cached("SELECT local_overrides FROM connections WHERE id = ?")?;
+            let mut upd = tx.prepare_cached(
+                "UPDATE connections
+                 SET bastion = ?1, bastion_user = ?2, local_overrides = ?3
+                 WHERE id = ?4",
+            )?;
+            for id in ids {
+                let id_str = id.to_string();
+                let current: Option<String> = sel
+                    .query_row(params![id_str], |row| row.get(0))
+                    .optional()?;
+                let Some(overrides_json) = current else {
+                    continue;
+                };
+                let mut overrides: Vec<String> = serde_json::from_str(&overrides_json)
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("unparseable local_overrides JSON for {id_str}: {e}");
+                        Vec::new()
+                    });
+                for field in ["bastion", "bastion_user"] {
+                    if !overrides.iter().any(|f| f == field) {
+                        overrides.push(field.to_string());
+                    }
+                }
+                overrides.sort();
+                overrides.dedup();
+                let new_overrides = serde_json::to_string(&overrides)?;
+                updated += upd.execute(params![bastion, bastion_user, new_overrides, id_str])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Clear all `local_overrides` flags for a connection so subsequent syncs
+    /// resume managing its fields.
+    pub fn reset_connection_overrides(&self, id: uuid::Uuid) -> Result<bool> {
+        let rows = self.conn.execute(
+            "UPDATE connections SET local_overrides = '[]' WHERE id = ?",
+            params![id.to_string()],
+        )?;
+        Ok(rows > 0)
     }
 
     pub fn remove_connection(&self, name_or_id: &str) -> Result<bool> {
@@ -509,6 +604,21 @@ impl Database {
                     crate::models::PendingChange::unknown_shape()
                 })
             }),
+            console_uri: row.get(16)?,
+            provider_meta: row.get::<_, Option<String>>(17)?.and_then(|s| {
+                serde_json::from_str(&s)
+                    .map_err(|e| tracing::warn!("unparseable provider_meta JSON: {e}"))
+                    .ok()
+            }),
+            local_overrides: row
+                .get::<_, Option<String>>(18)?
+                .map(|s| {
+                    serde_json::from_str(&s).unwrap_or_else(|e| {
+                        tracing::warn!("unparseable local_overrides JSON: {e}");
+                        Vec::new()
+                    })
+                })
+                .unwrap_or_default(),
         })
     }
 
@@ -532,7 +642,7 @@ impl Database {
         let most_used = self
             .conn
             .query_row(
-                "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+                "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change, console_uri, provider_meta, local_overrides
                  FROM connections
                  WHERE last_used IS NOT NULL
                  ORDER BY last_used DESC
@@ -544,7 +654,7 @@ impl Database {
 
         // Single query for the ten most-recently-used.
         let mut recent_stmt = self.conn.prepare_cached(
-            "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+            "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path, created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change, console_uri, provider_meta, local_overrides
              FROM connections
              WHERE last_used IS NOT NULL
              ORDER BY last_used DESC

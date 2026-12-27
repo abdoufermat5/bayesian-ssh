@@ -10,6 +10,70 @@ const INVALID_USER_CHARS: &[char] = &[
     ' ', '\t', '\n', '\r', '\'', '"', '`', '$', ';', '&', '|', '<', '>', '(', ')', '{', '}', '*',
     '?', '!', '#', '~', '\\', '/', '@',
 ];
+const CONSOLE_URI_SCHEMES: &[&str] = &["pve://", "vsphere://", "docker://", "k8s://", "ssm://"];
+
+/// Whether `value` starts with a recognized console URI scheme.
+pub fn is_console_uri(value: &str) -> bool {
+    let trimmed = value.trim();
+    CONSOLE_URI_SCHEMES.iter().any(|s| trimmed.starts_with(s))
+}
+
+/// Validate a console URI (`pve://`, `vsphere://`, `docker://`, `k8s://`, `ssm://`).
+///
+/// # Errors
+///
+/// Returns a [`ValidationError`] if the URI is empty, too long, uses an unknown
+/// scheme, contains control/whitespace/shell metacharacters, or contains `..`
+/// path traversal segments.
+pub fn validate_console_uri(field: &str, label: &'static str) -> Result<(), ValidationError> {
+    let trimmed = field.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::Empty { label });
+    }
+    if trimmed.len() > 512 {
+        return Err(ValidationError::TooLong { label, max: 512 });
+    }
+    let Some(rest) = CONSOLE_URI_SCHEMES
+        .iter()
+        .find_map(|scheme| trimmed.strip_prefix(scheme))
+    else {
+        return Err(ValidationError::InvalidChars { label });
+    };
+    if rest.is_empty() {
+        return Err(ValidationError::Empty { label });
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ValidationError::InvalidControl { label });
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"'
+                    | '`'
+                    | '$'
+                    | ';'
+                    | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '*'
+                    | '!'
+                    | '#'
+                    | '\\'
+            )
+    }) {
+        return Err(ValidationError::InvalidChars { label });
+    }
+    if rest.split(['/', '?', '&', '=']).any(|seg| seg == "..") {
+        return Err(ValidationError::InvalidChars { label });
+    }
+    Ok(())
+}
 
 /// Why a connection field failed validation. The [`std::fmt::Display`]
 /// messages are shown to users as they are.
@@ -44,6 +108,9 @@ fn validate_host_field(
     if trimmed.is_empty() {
         return Err(ValidationError::Empty { label });
     }
+    if is_console_uri(trimmed) {
+        return validate_console_uri(trimmed, label);
+    }
     if trimmed.len() > 253 {
         return Err(ValidationError::TooLong { label, max: 253 });
     }
@@ -76,7 +143,7 @@ fn validate_host_field(
     Ok(())
 }
 
-fn validate_user_field(field: &str, label: &'static str) -> Result<(), ValidationError> {
+pub(crate) fn validate_user_field(field: &str, label: &'static str) -> Result<(), ValidationError> {
     let trimmed = field.trim();
     if trimmed.is_empty() {
         return Err(ValidationError::Empty { label });
@@ -136,7 +203,7 @@ fn validate_azure_resource_id(field: &str, label: &'static str) -> Result<(), Va
     Ok(())
 }
 
-fn validate_bastion_field(field: &str) -> Result<(), ValidationError> {
+pub(crate) fn validate_bastion_field(field: &str) -> Result<(), ValidationError> {
     let label = "Bastion host";
     let trimmed = field.trim();
     if trimmed.is_empty() {
@@ -271,7 +338,13 @@ impl super::Connection {
             self.bastion.as_deref(),
             self.bastion_user.as_deref(),
             self.key_path.as_deref(),
-        )
+        )?;
+        if let Some(uri) = self.console_uri.as_deref()
+            && !uri.trim().is_empty()
+        {
+            validate_console_uri(uri, "Console URI")?;
+        }
+        Ok(())
     }
 }
 
@@ -376,5 +449,63 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn validates_console_uris_and_rejects_injection_and_traversal() {
+        for valid in [
+            "pve://cluster1/pve-node-1/qemu/104",
+            "vsphere://vcenter.local/vm/vm-42",
+            "docker://host1/container-abc",
+            "k8s://prod/api-pod-0?container=app",
+            "ssm://i-0123456789abcdef0?region=eu-west-1",
+        ] {
+            assert!(is_console_uri(valid), "expected console URI: {valid}");
+            assert!(
+                validate_console_uri(valid, "Console URI").is_ok(),
+                "expected valid console URI: {valid}"
+            );
+            assert!(
+                validate_connection_fields("vm", valid, "root", None, None, None).is_ok(),
+                "expected valid host console URI: {valid}"
+            );
+        }
+
+        assert!(!is_console_uri("10.0.0.5"));
+        assert!(!is_console_uri("ssh://example.com"));
+
+        for invalid in [
+            "",
+            "pve://",
+            "ssh://host/path",
+            "pve://node/qemu/104;id",
+            "pve://node/qemu/104$(whoami)",
+            "docker://host/`id`",
+            "k8s://ns/pod with space",
+            "vsphere://vcenter/vm/'evil'",
+            "pve://node/../../etc/passwd",
+            "k8s://ns/pod?container=..",
+            "pve://node\\evil",
+            "pve://node/qemu/104|cat",
+            "pve://node/qemu/104&bg",
+            "pve://node/qemu/104#frag",
+            "pve://node/qemu/104!bang",
+            "pve://node/qemu/104*glob",
+        ] {
+            assert!(
+                validate_console_uri(invalid, "Console URI").is_err(),
+                "expected rejected console URI: {invalid:?}"
+            );
+        }
+
+        let too_long = format!("pve://{}", "a".repeat(510));
+        assert!(validate_console_uri(&too_long, "Console URI").is_err());
+
+        let mut conn =
+            super::super::Connection::new("vm".into(), "10.0.0.5".into(), "root".into(), 22);
+        conn.console_uri = Some("pve://node/qemu/104;id".into());
+        assert!(conn.validate().is_err());
+        conn.console_uri = Some("pve://node/qemu/104".into());
+        assert!(conn.validate().is_ok());
     }
 }

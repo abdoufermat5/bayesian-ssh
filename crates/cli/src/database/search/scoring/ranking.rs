@@ -17,7 +17,8 @@ impl Database {
         let connections: Vec<Connection> = {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path,
-                        created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+                        created_at, last_used, source_id, external_id, stale_since, forward_agent,
+                        pending_change, console_uri, provider_meta, local_overrides
                  FROM connections
                  WHERE stale_since IS NULL
                  ORDER BY last_used DESC NULLS LAST, name ASC",

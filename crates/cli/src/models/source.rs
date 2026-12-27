@@ -1,3 +1,4 @@
+use super::ProviderMeta;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -121,4 +122,6 @@ pub struct DiscoveredHost {
     pub bastion: Option<String>,
     pub bastion_user: Option<String>,
     pub use_kerberos: bool,
+    pub console_uri: Option<String>,
+    pub provider_meta: Option<ProviderMeta>,
 }

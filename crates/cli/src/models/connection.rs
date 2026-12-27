@@ -2,6 +2,24 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Provider-specific metadata attached to a connection discovered from an
+/// inventory source (e.g. Proxmox, VMware, AWS, Docker, Kubernetes).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderMeta {
+    pub provider: Option<String>,
+    pub cluster: Option<String>,
+    pub node: Option<String>,
+    pub node_host: Option<String>,
+    pub resource_kind: Option<String>,
+    pub resource_id: Option<String>,
+    pub status: Option<String>,
+    pub pool: Option<String>,
+    pub cpus: Option<u32>,
+    pub memory_mb: Option<u64>,
+    #[serde(default)]
+    pub jump_via_hypervisor: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Connection {
     pub id: Uuid,
@@ -38,6 +56,15 @@ pub struct Connection {
     /// before the next connect. Never set from local edits.
     #[serde(default)]
     pub pending_change: Option<PendingChange>,
+    /// Direct console URI (e.g. `pve://...`, `vsphere://...`, `docker://...`).
+    #[serde(default)]
+    pub console_uri: Option<String>,
+    /// Provider-supplied metadata for inventory-discovered hosts.
+    #[serde(default)]
+    pub provider_meta: Option<ProviderMeta>,
+    /// Field names the user has overridden locally so non-Team syncs preserve them.
+    #[serde(default)]
+    pub local_overrides: Vec<String>,
 }
 
 /// Route fields a remote sync must not change silently: they decide which
@@ -182,7 +209,48 @@ impl Connection {
             stale_since: None,
             forward_agent: false,
             pending_change: None,
+            console_uri: None,
+            provider_meta: None,
+            local_overrides: Vec::new(),
         }
+    }
+
+    /// Whether `field` is marked as locally overridden.
+    pub fn is_overridden(&self, field: &str) -> bool {
+        self.local_overrides.iter().any(|f| f == field)
+    }
+
+    /// Mark `field` as locally overridden (kept sorted and deduplicated).
+    pub fn mark_override(&mut self, field: &str) {
+        if !self.is_overridden(field) {
+            self.local_overrides.push(field.to_string());
+        }
+        self.local_overrides.sort();
+        self.local_overrides.dedup();
+    }
+
+    /// Clear the local override flag for `field`.
+    pub fn clear_override(&mut self, field: &str) {
+        self.local_overrides.retain(|f| f != field);
+    }
+
+    /// Clear all local override flags.
+    pub fn clear_all_overrides(&mut self) {
+        self.local_overrides.clear();
+    }
+
+    /// Effective console URI: `console_uri` if set and non-empty, otherwise
+    /// `host` when it is itself a console URI.
+    pub fn effective_console_uri(&self) -> Option<&str> {
+        self.console_uri
+            .as_deref()
+            .filter(|uri| !uri.trim().is_empty())
+            .or_else(|| super::validation::is_console_uri(&self.host).then_some(self.host.as_str()))
+    }
+
+    /// Whether `host` is a real SSH target rather than empty or a console URI.
+    pub fn has_ssh_host(&self) -> bool {
+        !self.host.trim().is_empty() && !super::validation::is_console_uri(&self.host)
     }
 
     pub fn update_last_used(&mut self) {

@@ -151,10 +151,46 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_source(&self, id: Uuid, name: &str, config: &serde_json::Value) -> Result<bool> {
+        let config_json = serde_json::to_string(config)?;
+        let rows = self.conn.execute(
+            "UPDATE sources SET name = ?1, config = ?2 WHERE id = ?3",
+            params![name, config_json, id.to_string()],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Return `(total_hosts, stale_hosts)` per `source_id` in a single query.
+    pub fn list_source_host_counts(
+        &self,
+    ) -> Result<std::collections::HashMap<Uuid, (usize, usize)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT source_id, COUNT(*), COUNT(stale_since)
+             FROM connections
+             WHERE source_id IS NOT NULL
+             GROUP BY source_id",
+        )?;
+        let mut counts = std::collections::HashMap::new();
+        let rows = stmt.query_map([], |row| {
+            let id_str: String = row.get(0)?;
+            let total: i64 = row.get(1)?;
+            let stale: i64 = row.get(2)?;
+            Ok((id_str, total as usize, stale as usize))
+        })?;
+        for row in rows {
+            let (id_str, total, stale) = row?;
+            if let Ok(id) = Uuid::parse_str(&id_str) {
+                counts.insert(id, (total, stale));
+            }
+        }
+        Ok(counts)
+    }
+
     pub fn connections_for_source(&self, id: Uuid) -> Result<Vec<Connection>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path,
-                    created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+                    created_at, last_used, source_id, external_id, stale_since, forward_agent,
+                    pending_change, console_uri, provider_meta, local_overrides
              FROM connections WHERE source_id = ?1 AND source_id IS NOT NULL ORDER BY name ASC",
         )?;
         let rows = stmt.query_map(params![id.to_string()], |row| {

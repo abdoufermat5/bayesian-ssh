@@ -54,7 +54,8 @@ impl SearchField {
         match self {
             SearchField::Name => {
                 "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path,
-                        created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+                        created_at, last_used, source_id, external_id, stale_since, forward_agent,
+                        pending_change, console_uri, provider_meta, local_overrides
                  FROM connections
                  WHERE name LIKE ? ESCAPE '\\' COLLATE NOCASE
                  ORDER BY last_used DESC NULLS LAST, name ASC
@@ -62,7 +63,8 @@ impl SearchField {
             }
             SearchField::Host => {
                 "SELECT id, name, host, user, port, bastion, bastion_user, use_kerberos, key_path,
-                        created_at, last_used, source_id, external_id, stale_since, forward_agent, pending_change
+                        created_at, last_used, source_id, external_id, stale_since, forward_agent,
+                        pending_change, console_uri, provider_meta, local_overrides
                  FROM connections
                  WHERE host LIKE ? ESCAPE '\\' COLLATE NOCASE
                  ORDER BY last_used DESC NULLS LAST, name ASC
@@ -318,7 +320,8 @@ impl Database {
     pub(super) fn search_in_tags(&self, query: &str, limit: usize) -> Result<Vec<Connection>> {
         let sql = "SELECT c.id, c.name, c.host, c.user, c.port, c.bastion, c.bastion_user,
                           c.use_kerberos, c.key_path, c.created_at, c.last_used,
-                          c.source_id, c.external_id, c.stale_since, c.forward_agent, c.pending_change
+                          c.source_id, c.external_id, c.stale_since, c.forward_agent, c.pending_change,
+                          c.console_uri, c.provider_meta, c.local_overrides
                    FROM connections c
                    JOIN connection_tags ct ON c.id = ct.connection_id
                    WHERE ct.tag = ?

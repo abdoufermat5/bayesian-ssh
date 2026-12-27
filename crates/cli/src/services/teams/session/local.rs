@@ -222,6 +222,7 @@ pub(crate) fn materialize_into(
             bastion: c.record.bastion.clone(),
             bastion_user: c.record.bastion_user.clone(),
             use_kerberos: c.record.use_kerberos,
+            ..Default::default()
         })
         .collect();
     let existing = db.connections_for_source(source.id)?;
