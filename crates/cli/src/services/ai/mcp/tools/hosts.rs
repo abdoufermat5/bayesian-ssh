@@ -2,14 +2,31 @@
 
 use super::convert::{exit_text, to_value};
 use super::inputs::{HostArgs, ListHostsArgs};
-use super::outputs::{EnforcementOut, HostEntry, HostInfoOut, HostListOut, NOTICE};
+use super::outputs::{
+    EnforcementOut, HostEntry, HostInfoOut, HostListOut, NOTICE, ProviderMetaOut,
+};
+use crate::database::Database;
 use crate::models::Connection;
 use crate::services::ai::mcp::context::{RunContext, ToolResult};
 use crate::services::ai::types::{ExecLimits, HostFacts, ToolName};
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::Arc;
+use uuid::Uuid;
 
-fn host_entry(c: &Connection) -> HostEntry {
+/// Resolve `source_id -> source.kind` in a single bulk database query to avoid N+1 lookups.
+fn source_kind_map(ctx: &RunContext) -> HashMap<Uuid, String> {
+    let Ok(db) = Database::new(&ctx.config) else {
+        return HashMap::new();
+    };
+    db.list_sources()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|summary| (summary.source.id, summary.source.kind.as_str().to_string()))
+        .collect()
+}
+
+fn host_entry(c: &Connection, source_kinds: &HashMap<Uuid, String>) -> HostEntry {
     HostEntry {
         name: c.name.clone(),
         host: c.host.clone(),
@@ -19,6 +36,9 @@ fn host_entry(c: &Connection) -> HostEntry {
         aliases: c.aliases.clone(),
         via_bastion: c.bastion.is_some(),
         bastion: c.bastion.clone(),
+        source_kind: c.source_id.and_then(|id| source_kinds.get(&id).cloned()),
+        console_uri: c.effective_console_uri().map(str::to_string),
+        provider_meta: c.provider_meta.as_ref().map(ProviderMetaOut::from),
     }
 }
 
@@ -31,6 +51,7 @@ pub(super) async fn list_hosts(ctx: &Arc<RunContext>, a: ListHostsArgs) -> ToolR
         json!({ "tag": a.tag, "query": a.query }),
     );
     ctx.authorize(&call, None, &HostFacts::default()).await?;
+    let source_kinds = source_kind_map(ctx);
     let q = a.query.as_deref().map(str::to_lowercase);
     let hosts: Vec<HostEntry> = ctx
         .visible_hosts()
@@ -52,7 +73,7 @@ pub(super) async fn list_hosts(ctx: &Arc<RunContext>, a: ListHostsArgs) -> ToolR
                 })
                 .unwrap_or(true)
         })
-        .map(host_entry)
+        .map(|c| host_entry(c, &source_kinds))
         .collect();
     let count = hosts.len();
     to_value(HostListOut { hosts, count })
@@ -71,6 +92,12 @@ pub(super) async fn host_info(ctx: &Arc<RunContext>, a: HostArgs) -> ToolResult 
         json!({ "host": a.host }),
     );
     ctx.authorize(&call, None, &facts).await?;
+    let source_kind = conn.source_id.and_then(|id| {
+        Database::new(&ctx.config)
+            .ok()
+            .and_then(|db| db.source(&id.to_string()).ok().flatten())
+            .map(|src| src.kind.as_str().to_string())
+    });
     let (system, remote_error) = match ctx
         .exec(
             &conn,
@@ -103,6 +130,10 @@ pub(super) async fn host_info(ctx: &Arc<RunContext>, a: HostArgs) -> ToolResult 
         tags: conn.tags.clone(),
         aliases: conn.aliases.clone(),
         via_bastion: conn.bastion.is_some(),
+        source_kind,
+        console_uri: conn.effective_console_uri().map(str::to_string),
+        provider_meta: conn.provider_meta.as_ref().map(ProviderMetaOut::from),
+        local_overrides: conn.local_overrides.clone(),
         enforcement: EnforcementOut {
             jail: serde_json::to_value(e.jail)
                 .ok()

@@ -23,7 +23,7 @@ pub use env::EnvCommands;
 pub use key::KeyCommands;
 pub use org::{OrgCommands, OrgOwnerCommands};
 pub use snippet::SnippetCommands;
-pub use source::SourceCommands;
+pub use source::{SourceAddArgs, SourceCommands, SourceEditArgs};
 pub use teams::{TeamsAgentCommands, TeamsCommands, TeamsDeviceCommands};
 pub use tunnel::TunnelCommands;
 pub use workspace::WorkspaceCommands;

@@ -120,6 +120,7 @@ impl Cli {
                 key,
                 record,
                 no_record,
+                console,
             } => {
                 let record = if record {
                     Some(true)
@@ -138,6 +139,7 @@ impl Cli {
                     bastion_user,
                     key,
                     record,
+                    console,
                 };
                 commands::connect::execute(args, config).await
             }
@@ -201,6 +203,8 @@ impl Cli {
                 no_forward_agent,
                 add_tags,
                 remove_tags,
+                jump_via_hypervisor,
+                reset_overrides,
             } => {
                 let forward_agent = if no_forward_agent {
                     Some(false)
@@ -224,6 +228,8 @@ impl Cli {
                         forward_agent,
                         add_tags,
                         remove_tags,
+                        jump_via_hypervisor,
+                        reset_overrides,
                     },
                 };
                 commands::edit::execute(args, config).await

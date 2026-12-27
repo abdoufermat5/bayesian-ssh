@@ -50,6 +50,9 @@ pub enum Commands {
         /// Do not record this session's output (overrides config)
         #[arg(long, conflicts_with = "record")]
         no_record: bool,
+        /// Open an out-of-band, container, pod, or SSM console session instead of SSH
+        #[arg(long)]
+        console: bool,
     },
 
     /// Save a new SSH connection
@@ -176,6 +179,12 @@ pub enum Commands {
         /// Remove tags (repeatable or comma-separated)
         #[arg(long, value_name = "TAG", value_delimiter = ',')]
         remove_tags: Vec<String>,
+        /// Override whether to jump through the hypervisor host when connecting
+        #[arg(long, value_name = "BOOL")]
+        jump_via_hypervisor: Option<bool>,
+        /// Clear all local override markers so future inventory syncs can update fields again
+        #[arg(long)]
+        reset_overrides: bool,
     },
 
     /// View or update global application settings

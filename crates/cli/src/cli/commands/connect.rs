@@ -1,7 +1,9 @@
 use crate::cli::utils::resolve_connection;
 use crate::config::AppConfig;
+use crate::models::{Connection, validation};
+use crate::services::transport::cli_console;
 use crate::services::{ConnectOverrides, SshService};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use tracing::info;
 
 /// What `bssh connect` was asked to do; `record` is `None` when neither
@@ -16,6 +18,24 @@ pub struct ConnectArgs {
     pub bastion_user: Option<String>,
     pub key: Option<String>,
     pub record: Option<bool>,
+    pub console: bool,
+}
+
+/// Decide whether this connect call should open a console session instead of SSH.
+fn select_console_uri(connection: &Connection, explicit_console: bool) -> Result<Option<&str>> {
+    if explicit_console {
+        let uri = connection.effective_console_uri().ok_or_else(|| {
+            anyhow!(
+                "connection '{}' has no console URI configured (supported schemes: pve://, vsphere://, docker://, k8s://, ssm://)",
+                connection.name
+            )
+        })?;
+        return Ok(Some(uri));
+    }
+    if validation::is_console_uri(&connection.host) {
+        return Ok(Some(connection.host.as_str()));
+    }
+    Ok(None)
 }
 
 pub async fn execute(args: ConnectArgs, config: AppConfig) -> Result<()> {
@@ -29,12 +49,13 @@ pub async fn execute(args: ConnectArgs, config: AppConfig) -> Result<()> {
         bastion_user,
         key,
         record,
+        console,
     } = args;
     info!("Connecting to target: {}", target);
 
     let ssh_service = SshService::new(config.clone())?;
 
-    let connection =
+    let mut connection =
         match resolve_connection(&ssh_service, &target, "connect to", true, &config).await {
             Ok(c) => c,
             Err(_) => {
@@ -42,12 +63,12 @@ pub async fn execute(args: ConnectArgs, config: AppConfig) -> Result<()> {
                     "Connection not resolved, attempting direct connection to {}",
                     target
                 );
-                crate::models::Connection {
+                Connection {
                     bastion: bastion.clone(),
                     bastion_user: bastion_user.clone(),
                     use_kerberos: kerberos.unwrap_or(config.use_kerberos_by_default),
                     key_path: key.clone(),
-                    ..crate::models::Connection::new(
+                    ..Connection::new(
                         target.clone(),
                         target.clone(),
                         user.clone().unwrap_or_else(|| config.default_user.clone()),
@@ -84,6 +105,20 @@ pub async fn execute(args: ConnectArgs, config: AppConfig) -> Result<()> {
         }
     }
 
+    if let Some(uri) = select_console_uri(&connection, console)? {
+        let uri = uri.to_string();
+        connection.update_last_used();
+        if let Err(e) = ssh_service.database().touch_connection(&connection) {
+            tracing::warn!("couldn't update last_used for console session: {e:#}");
+        }
+        let exit_code =
+            cli_console::run_console_session(ssh_service.database(), &connection, &uri)?;
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return Ok(());
+    }
+
     ssh_service
         .connect_to_connection(
             &connection,
@@ -99,4 +134,54 @@ pub async fn execute(args: ConnectArgs, config: AppConfig) -> Result<()> {
             },
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_console_requires_effective_console_uri() {
+        let mut conn = Connection::new("vm1".into(), "10.0.0.5".into(), "root".into(), 22);
+        assert!(select_console_uri(&conn, true).is_err());
+        assert_eq!(select_console_uri(&conn, false).unwrap(), None);
+
+        conn.console_uri = Some("pve://node1/qemu/101".into());
+        assert_eq!(
+            select_console_uri(&conn, true).unwrap(),
+            Some("pve://node1/qemu/101")
+        );
+        assert_eq!(select_console_uri(&conn, false).unwrap(), None);
+    }
+
+    #[test]
+    fn console_uri_host_auto_dispatches_without_flag() {
+        let conn = Connection::new("ct1".into(), "docker://nginx".into(), "root".into(), 22);
+        assert_eq!(
+            select_console_uri(&conn, false).unwrap(),
+            Some("docker://nginx")
+        );
+        assert_eq!(
+            select_console_uri(&conn, true).unwrap(),
+            Some("docker://nginx")
+        );
+    }
+
+    #[test]
+    fn connect_console_flag_parses() {
+        use crate::cli::parser::{Cli, Commands};
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from(["bssh", "connect", "vm1", "--console"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Connect { target, console: true, .. }) if target == "vm1"
+        ));
+
+        let plain = Cli::try_parse_from(["bssh", "connect", "vm1"]).unwrap();
+        assert!(matches!(
+            plain.command,
+            Some(Commands::Connect { target, console: false, .. }) if target == "vm1"
+        ));
+    }
 }
