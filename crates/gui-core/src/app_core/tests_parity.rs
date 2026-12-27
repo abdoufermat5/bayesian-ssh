@@ -33,6 +33,7 @@ fn connection_input_create_and_update_roundtrip() {
             tags: vec!["prod".into(), "api".into()],
             forward_agent: true,
             use_kerberos: false,
+            jump_via_hypervisor: None,
         },
     )
     .expect("create connection");
@@ -59,6 +60,7 @@ fn connection_input_create_and_update_roundtrip() {
             tags: vec!["staging".into()],
             forward_agent: false,
             use_kerberos: true,
+            jump_via_hypervisor: None,
         },
     )
     .expect("update connection");
@@ -90,6 +92,7 @@ fn duplicate_connection_generates_deduplicated_copy_names() {
             tags: vec!["edge".into()],
             forward_agent: true,
             use_kerberos: true,
+            jump_via_hypervisor: None,
         },
     )
     .expect("create original");

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail};
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::database::Database;
-use bayesian_ssh::models::{Connection, SourceKind};
+use bayesian_ssh::models::{Connection, Source, SourceKind};
 use bayesian_ssh::services::inventory::proxmox::ProxmoxConfig;
 use bayesian_ssh::services::inventory::vmware::VmwareConfig;
 use bayesian_ssh::services::transport::cloud::CloudTransport;
@@ -101,6 +101,7 @@ pub(super) async fn run_protocol_stream(
     protocol: TransportProtocol,
     host_uri: &str,
     conn: Option<&Connection>,
+    workspace: Option<&str>,
     cols: u16,
     rows: u16,
     sessions: &SessionManager,
@@ -124,28 +125,32 @@ pub(super) async fn run_protocol_stream(
         }
         TransportProtocol::Docker => {
             let target = DockerExecTarget::parse(host_uri)?;
-            let (in_tx, resize_tx, out_rx) =
-                docker_exec::exec_container_pty(&target, cols, rows).await?;
-            pump_channels(
-                sessions,
-                session_id,
-                in_tx,
-                Some(resize_tx),
-                out_rx,
-                ctrl_rx,
-            )
-            .await
+            if target.ssh_host.is_some() {
+                drive_remote_docker_pty(&target, cols, rows, sessions, session_id, ctrl_rx).await
+            } else {
+                let (in_tx, resize_tx, out_rx) =
+                    docker_exec::exec_container_pty(&target, cols, rows).await?;
+                pump_channels(
+                    sessions,
+                    session_id,
+                    in_tx,
+                    Some(resize_tx),
+                    out_rx,
+                    ctrl_rx,
+                )
+                .await
+            }
         }
         TransportProtocol::Proxmox => {
             let target = ProxmoxConsoleTarget::parse(host_uri)?;
-            let cfg = resolve_proxmox_config(conn)?;
+            let cfg = resolve_proxmox_config(conn, workspace)?;
             let (cmd_tx, mut out_rx) =
                 proxmox_termproxy::connect_termproxy(&cfg, &target, cols, rows).await?;
             pump_proxmox(sessions, session_id, cmd_tx, &mut out_rx, ctrl_rx).await
         }
         TransportProtocol::Vmware => {
             let target = VmwareConsoleTarget::parse(host_uri)?;
-            let cfg = resolve_vmware_config(conn)?;
+            let cfg = resolve_vmware_config(conn, workspace)?;
             match target.mode {
                 VmwareConsoleMode::Serial => {
                     let ports = vmware_console::discover_serial_ports(&cfg, &target.vm_id).await?;
@@ -400,8 +405,112 @@ async fn drive_ssm_pty(
     Ok(())
 }
 
-fn resolve_proxmox_config(conn: Option<&Connection>) -> Result<ProxmoxConfig> {
-    if let Ok(cfg) = AppConfig::load(None)
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+async fn drive_remote_docker_pty(
+    target: &DockerExecTarget,
+    cols: u16,
+    rows: u16,
+    sessions: &SessionManager,
+    session_id: Uuid,
+    mut ctrl_rx: mpsc::UnboundedReceiver<TransportControl>,
+) -> Result<()> {
+    let ssh_host = target
+        .ssh_host
+        .as_deref()
+        .ok_or_else(|| anyhow!("remote Docker exec requires an SSH host"))?;
+
+    let mut remote_cmd = String::from("docker exec -it");
+    if let Some(ref user) = target.user
+        && !user.trim().is_empty()
+    {
+        remote_cmd.push_str(" -u ");
+        remote_cmd.push_str(&shell_single_quote(user.trim()));
+    }
+    remote_cmd.push(' ');
+    remote_cmd.push_str(&shell_single_quote(&target.container));
+    remote_cmd.push(' ');
+    remote_cmd.push_str(&shell_single_quote(target.effective_shell()));
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .context("failed to open PTY for remote Docker exec session")?;
+
+    let mut cmd = CommandBuilder::new("ssh");
+    cmd.args(["-tt", "--", ssh_host, &remote_cmd]);
+
+    let mut child = pair
+        .slave
+        .spawn_command(cmd)
+        .with_context(|| format!("failed to launch ssh docker exec on '{ssh_host}'"))?;
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader()?;
+    let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
+    let master = Arc::new(Mutex::new(pair.master));
+    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
+
+    std::thread::Builder::new()
+        .name(format!("bssh-docker-ssh-{session_id}"))
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .context("failed to spawn remote Docker PTY reader")?;
+
+    loop {
+        tokio::select! {
+            chunk = out_rx.recv() => match chunk {
+                Some(bytes) => sessions.feed_output(session_id, &bytes),
+                None => break,
+            },
+            ctrl = ctrl_rx.recv() => match ctrl {
+                Some(TransportControl::Input(bytes)) => {
+                    let mut guard = writer.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.write_all(&bytes).is_err() || guard.flush().is_err() {
+                        break;
+                    }
+                }
+                Some(TransportControl::Resize { cols, rows }) => {
+                    let guard = master.lock().unwrap_or_else(|p| p.into_inner());
+                    let _ = guard.resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
+                Some(TransportControl::Close) | None => break,
+            }
+        }
+    }
+
+    let _ = child.kill();
+    Ok(())
+}
+
+fn resolve_proxmox_config(
+    conn: Option<&Connection>,
+    workspace: Option<&str>,
+) -> Result<ProxmoxConfig> {
+    if let Ok(cfg) = AppConfig::load(workspace.map(str::to_string))
         && let Ok(db) = Database::new(&cfg)
     {
         if let Some(source_id) = conn.and_then(|c| c.source_id)
@@ -420,24 +529,38 @@ fn resolve_proxmox_config(conn: Option<&Connection>) -> Result<ProxmoxConfig> {
     }
 
     if let Ok(endpoint) = std::env::var("PVE_ENDPOINT") {
-        return Ok(ProxmoxConfig {
-            endpoint,
-            token_id: std::env::var("PVE_TOKEN_ID").ok(),
-            token_secret: std::env::var("PVE_TOKEN_SECRET").ok(),
-            username: std::env::var("PVE_USER").ok(),
-            password: std::env::var("PVE_PASSWORD").ok(),
-            node_filter: None,
-            include_stopped: false,
-            insecure_tls: std::env::var("PVE_INSECURE_TLS").is_ok_and(|v| v == "1" || v == "true"),
-            default_user: None,
-        });
+        let mut map = serde_json::Map::new();
+        map.insert("endpoint".into(), serde_json::Value::String(endpoint));
+        if let Ok(v) = std::env::var("PVE_TOKEN_ID") {
+            map.insert("token_id".into(), serde_json::Value::String(v));
+        }
+        if let Ok(v) = std::env::var("PVE_TOKEN_SECRET") {
+            map.insert("token_secret".into(), serde_json::Value::String(v));
+        }
+        if let Ok(v) = std::env::var("PVE_USER") {
+            map.insert("username".into(), serde_json::Value::String(v));
+        }
+        if let Ok(v) = std::env::var("PVE_PASSWORD") {
+            map.insert("password".into(), serde_json::Value::String(v));
+        }
+        let insecure = std::env::var("PVE_INSECURE_TLS").is_ok_and(|v| v == "1" || v == "true");
+        map.insert("insecure_tls".into(), serde_json::Value::Bool(insecure));
+        let env_source = Source::new(
+            "env".to_string(),
+            SourceKind::Proxmox,
+            serde_json::Value::Object(map),
+        );
+        return ProxmoxConfig::from_source(&env_source);
     }
 
     bail!("no Proxmox source configured in inventory (or set PVE_ENDPOINT)")
 }
 
-fn resolve_vmware_config(conn: Option<&Connection>) -> Result<VmwareConfig> {
-    if let Ok(cfg) = AppConfig::load(None)
+fn resolve_vmware_config(
+    conn: Option<&Connection>,
+    workspace: Option<&str>,
+) -> Result<VmwareConfig> {
+    if let Ok(cfg) = AppConfig::load(workspace.map(str::to_string))
         && let Ok(db) = Database::new(&cfg)
     {
         if let Some(source_id) = conn.and_then(|c| c.source_id)
@@ -460,15 +583,18 @@ fn resolve_vmware_config(conn: Option<&Connection>) -> Result<VmwareConfig> {
         std::env::var("VSPHERE_USER"),
         std::env::var("VSPHERE_PASSWORD"),
     ) {
-        return Ok(VmwareConfig {
-            endpoint,
-            username,
-            password,
-            insecure_tls: std::env::var("VSPHERE_INSECURE_TLS")
-                .is_ok_and(|v| v == "1" || v == "true"),
-            include_powered_off: false,
-            default_user: None,
-        });
+        let insecure = std::env::var("VSPHERE_INSECURE_TLS").is_ok_and(|v| v == "1" || v == "true");
+        let env_source = Source::new(
+            "env".to_string(),
+            SourceKind::Vmware,
+            serde_json::json!({
+                "endpoint": endpoint,
+                "username": username,
+                "password": password,
+                "insecure_tls": insecure,
+            }),
+        );
+        return VmwareConfig::from_source(&env_source);
     }
 
     bail!("no VMware vSphere source configured in inventory (or set VSPHERE_ENDPOINT)")

@@ -10,12 +10,16 @@ mod topology;
 mod vault_backup;
 mod workspaces;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::database::Database;
+use bayesian_ssh::models::{ProviderMeta, Source};
+use bayesian_ssh::services::inventory::discover::{DetectedSource, SourceTestResult};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -53,6 +57,7 @@ pub struct ConnectionInput {
     pub tags: Vec<String>,
     pub forward_agent: bool,
     pub use_kerberos: bool,
+    pub jump_via_hypervisor: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +90,43 @@ pub struct FleetItem {
     pub is_prod: bool,
     #[serde(default)]
     pub bastion: Option<String>,
+    #[serde(default)]
+    pub source_id: Option<Uuid>,
+    #[serde(default)]
+    pub source_name: Option<String>,
+    #[serde(default)]
+    pub console_uri: Option<String>,
+    #[serde(default)]
+    pub has_ssh_host: bool,
+    #[serde(default)]
+    pub provider_meta: Option<ProviderMeta>,
+    #[serde(default)]
+    pub local_overrides: Vec<String>,
+    #[serde(default)]
+    pub stale: bool,
+}
+
+/// Summary row for an inventory source with host counts and live sync status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceSummaryItem {
+    pub source: Source,
+    pub host_count: usize,
+    pub stale_count: usize,
+    pub syncing: bool,
+    pub refresh_interval_secs: u64,
+}
+
+/// Asynchronous completion messages emitted by background source operations.
+#[derive(Debug, Clone)]
+pub enum SourceAsyncUpdate {
+    SyncFinished {
+        source_id: Uuid,
+        source_name: String,
+        result: Result<String, String>,
+    },
+    TestFinished {
+        result: SourceTestResult,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,9 +261,16 @@ pub struct AppCore {
     pub recorder: LiveSessionRecorder,
     pub last_batch_results: Vec<BatchHostOutput>,
     pub session_history: Vec<SessionHistoryItem>,
+    pub source_syncing: HashSet<Uuid>,
+    pub last_source_test: Option<SourceTestResult>,
+    pub detected_sources: Vec<DetectedSource>,
+    pub source_summaries: Vec<SourceSummaryItem>,
     pub(super) active_session: Option<Uuid>,
     pub(super) broadcast_active: bool,
     pub(super) pending_pqc_result: PendingPqcResult,
+    pub(super) source_tx: mpsc::Sender<SourceAsyncUpdate>,
+    pub(super) source_rx: Mutex<mpsc::Receiver<SourceAsyncUpdate>>,
+    pub(super) last_auto_refresh_check: Instant,
 }
 
 impl AppCore {
@@ -240,6 +289,8 @@ impl AppCore {
         let pair_client = PairClientHandle::new(bus.clone());
         let trust = TrustWorkbenchState::new(bus.clone());
         let active_workspace = AppConfig::active_env();
+        transports.set_workspace(active_workspace.clone());
+        let (source_tx, source_rx) = mpsc::channel();
         let t_ai = std::time::Instant::now();
         let ai_control = AiControlPlane::start(&active_workspace, bus.clone());
         let ai_ms = t_ai.elapsed().as_secs_f64() * 1000.0;
@@ -277,9 +328,16 @@ impl AppCore {
             recorder,
             last_batch_results: Vec::new(),
             session_history: Vec::new(),
+            source_syncing: HashSet::new(),
+            last_source_test: None,
+            detected_sources: Vec::new(),
+            source_summaries: Vec::new(),
             active_session: None,
             broadcast_active: false,
             pending_pqc_result: Arc::new(Mutex::new(None)),
+            source_tx,
+            source_rx: Mutex::new(source_rx),
+            last_auto_refresh_check: Instant::now(),
         };
 
         let t_db = std::time::Instant::now();

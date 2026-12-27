@@ -28,10 +28,11 @@ pub use ai_control::{
 };
 pub use app_core::{
     AiProposalItem, AppCore, BatchHostOutput, ConnectionInput, FleetItem, PqcReadinessSummary,
-    ReplayEntry, SessionHistoryItem, SnippetEntry, TunnelEntry, WorkspaceSummary,
-    WorkspaceSwitchImpact,
+    ReplayEntry, SessionHistoryItem, SnippetEntry, SourceAsyncUpdate, SourceSummaryItem,
+    TunnelEntry, WorkspaceSummary, WorkspaceSwitchImpact,
 };
 pub use bayesian::{ExtendedBayesianEngine, PredictedAction};
+pub use bayesian_ssh::services::inventory::discover::{DetectedSource, SourceTestResult};
 pub use broadcast::{
     BroadcastController, BroadcastDiffEntry, BroadcastDiffSummary, BroadcastTarget,
 };

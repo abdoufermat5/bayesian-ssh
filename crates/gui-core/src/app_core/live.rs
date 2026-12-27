@@ -87,6 +87,10 @@ impl AppCore {
             }
         }
 
+        if self.poll_source_updates() {
+            changed = true;
+        }
+
         changed
     }
 

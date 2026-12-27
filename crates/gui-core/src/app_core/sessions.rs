@@ -63,39 +63,52 @@ impl AppCore {
         }
     }
 
-    /// Connects to a fleet host: spawns a real `ssh` PTY for `ssh://` targets (honoring
-    /// `self.settings.mux_mode`), or opens a live protocol session via `self.transports` for
-    /// `pve://`, `vsphere://`, `k8s://`, `docker://`, and `ssm://` targets.
+    /// Connects to a fleet host: spawns a real `ssh` PTY when the host has an SSH address
+    /// (honoring `self.settings.mux_mode` and bastion), or opens a live protocol session via
+    /// `self.transports` when it only has a console URI (`pve://`, `vsphere://`, `k8s://`,
+    /// `docker://`, `ssm://`).
     pub fn connect_fleet_item(&mut self, fleet_id: Uuid) -> Result<Uuid> {
         let Some(item) = self.fleet.iter().find(|f| f.id == fleet_id).cloned() else {
             bail!("fleet host not found");
         };
 
-        if let Some(existing) = self
-            .sessions
-            .list_sessions()
-            .into_iter()
-            .find(|s| s.host_uri == item.host_uri)
-        {
-            self.active_session = Some(existing.id);
-            self.set_mode(WorkspaceMode::Focus);
-            return Ok(existing.id);
-        }
+        let conn = self
+            .open_active_db()
+            .ok()
+            .and_then(|db| db.connection(&item.id.to_string()).ok().flatten());
+        let has_ssh = conn.as_ref().map(|c| c.has_ssh_host()).unwrap_or_else(|| {
+            item.has_ssh_host || detect_protocol(&item.host_uri) == TransportProtocol::Ssh
+        });
 
-        let protocol = detect_protocol(&item.host_uri);
-        if protocol == TransportProtocol::Ssh
-            && let Some(rest) = item.host_uri.strip_prefix("ssh://")
-        {
-            let (dest, port) = match rest.rsplit_once(':') {
-                Some((host_part, port_str)) if port_str.parse::<u16>().is_ok() => {
-                    (host_part, port_str.parse::<u16>().ok())
+        if has_ssh {
+            if let Some(existing) = self
+                .sessions
+                .list_sessions()
+                .into_iter()
+                .find(|s| s.host_uri == item.host_uri)
+            {
+                self.active_session = Some(existing.id);
+                self.set_mode(WorkspaceMode::Focus);
+                return Ok(existing.id);
+            }
+
+            let (dest, port) = if let Some(ref c) = conn {
+                (format!("{}@{}", c.user, c.host), Some(c.port))
+            } else if let Some(rest) = item.host_uri.strip_prefix("ssh://") {
+                match rest.rsplit_once(':') {
+                    Some((host_part, port_str)) if port_str.parse::<u16>().is_ok() => {
+                        (host_part.to_string(), port_str.parse::<u16>().ok())
+                    }
+                    _ => (rest.to_string(), None),
                 }
-                _ => (rest, None),
+            } else {
+                (item.host_uri.clone(), None)
             };
+
             let id = self.sessions.open_ssh_session(
                 item.name.clone(),
                 item.host_uri.clone(),
-                dest,
+                &dest,
                 port,
                 item.bastion.as_deref(),
                 item.pqc.clone(),
@@ -123,17 +136,86 @@ impl AppCore {
             return Ok(id);
         }
 
+        let console_uri = conn
+            .as_ref()
+            .and_then(|c| c.effective_console_uri().map(str::to_string))
+            .or_else(|| item.console_uri.clone())
+            .or_else(|| {
+                (detect_protocol(&item.host_uri) != TransportProtocol::Ssh)
+                    .then(|| item.host_uri.clone())
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "host '{}' has neither an SSH address nor a console URI",
+                    item.name
+                )
+            })?;
+
+        self.open_console_uri(
+            item.name,
+            console_uri,
+            item.pqc,
+            item.is_prod,
+            conn.as_ref(),
+        )
+    }
+
+    /// Explicitly opens a fleet host's out-of-band console URI (`pve://`, `vsphere://`,
+    /// `k8s://`, `docker://`, `ssm://`) via [`ExternalTransportRegistry`], even when the
+    /// host also has a reachable SSH address.
+    pub fn connect_fleet_item_console(&mut self, fleet_id: Uuid) -> Result<Uuid> {
+        let Some(item) = self.fleet.iter().find(|f| f.id == fleet_id).cloned() else {
+            bail!("fleet host not found");
+        };
         let conn = self
             .open_active_db()
             .ok()
             .and_then(|db| db.connection(&item.id.to_string()).ok().flatten());
-        let id = self.transports.open_protocol_session(
-            &self.sessions,
+        let console_uri = conn
+            .as_ref()
+            .and_then(|c| c.effective_console_uri().map(str::to_string))
+            .or_else(|| item.console_uri.clone())
+            .or_else(|| {
+                (detect_protocol(&item.host_uri) != TransportProtocol::Ssh)
+                    .then(|| item.host_uri.clone())
+            })
+            .ok_or_else(|| anyhow!("host '{}' does not have a console URI", item.name))?;
+
+        self.open_console_uri(
             item.name,
-            item.host_uri,
+            console_uri,
             item.pqc,
             item.is_prod,
             conn.as_ref(),
+        )
+    }
+
+    fn open_console_uri(
+        &mut self,
+        name: String,
+        console_uri: String,
+        pqc: crate::events::PqcBadge,
+        is_prod: bool,
+        conn: Option<&bayesian_ssh::models::Connection>,
+    ) -> Result<Uuid> {
+        if let Some(existing) = self
+            .sessions
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.host_uri == console_uri)
+        {
+            self.active_session = Some(existing.id);
+            self.set_mode(WorkspaceMode::Focus);
+            return Ok(existing.id);
+        }
+
+        let id = self.transports.open_protocol_session(
+            &self.sessions,
+            name,
+            console_uri,
+            pqc,
+            is_prod,
+            conn,
             120,
             34,
         )?;

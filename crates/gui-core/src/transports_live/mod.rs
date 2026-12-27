@@ -99,6 +99,7 @@ enum TransportControl {
 struct RegistryInner {
     channels: HashMap<Uuid, mpsc::UnboundedSender<TransportControl>>,
     bus: Option<EventBus>,
+    workspace: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -116,12 +117,20 @@ impl ExternalTransportRegistry {
             inner: Arc::new(Mutex::new(RegistryInner {
                 channels: HashMap::new(),
                 bus: Some(bus),
+                workspace: None,
             })),
         }
     }
 
     pub fn set_bus(&self, bus: EventBus) {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).bus = Some(bus);
+    }
+
+    pub fn set_workspace(&self, workspace: String) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .workspace = Some(workspace);
     }
 
     #[expect(
@@ -155,10 +164,10 @@ impl ExternalTransportRegistry {
         );
 
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-        let bus = {
+        let (bus, workspace) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.channels.insert(session_id, ctrl_tx);
-            guard.bus.clone()
+            (guard.bus.clone(), guard.workspace.clone())
         };
 
         let sessions_clone = sessions.clone();
@@ -170,6 +179,7 @@ impl ExternalTransportRegistry {
                 protocol,
                 &host_uri,
                 conn_owned.as_ref(),
+                workspace.as_deref(),
                 safe_cols,
                 safe_rows,
                 &sessions_clone,

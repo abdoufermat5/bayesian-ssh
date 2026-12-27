@@ -46,16 +46,7 @@ impl AppCore {
         id: Uuid,
         input: ConnectionInput,
     ) -> Result<FleetItem> {
-        let db = self.open_active_db()?;
-        let conn = update_connection_in_db(&db, id, input)?;
-        self.reload_from_db();
-        self.refresh_workspaces();
-        Ok(self
-            .fleet
-            .iter()
-            .find(|item| item.id == conn.id)
-            .cloned()
-            .unwrap_or_else(|| connection_to_fleet_item(&conn, None)))
+        self.update_connection_with_overrides(id, input)
     }
 
     pub fn duplicate_connection(&mut self, id: Uuid) -> Result<FleetItem> {
@@ -261,6 +252,7 @@ pub(super) fn create_connection_in_db(db: &Database, input: ConnectionInput) -> 
     Ok(conn)
 }
 
+#[cfg(test)]
 pub(super) fn update_connection_in_db(
     db: &Database,
     id: Uuid,
