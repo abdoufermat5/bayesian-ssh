@@ -1,4 +1,4 @@
-//! Root `BsshWorkspace` GPUI view, keyboard routing, collapsible Host Rail, and workstation shell.
+//! Root `BsshWorkspace` GPUI view, keyboard routing, and Spatial Canvas workstation shell.
 
 use std::time::Duration;
 
@@ -8,19 +8,16 @@ use bssh_gui_core::events::{CoreEvent, OverlayKind, WorkspaceMode};
 use bssh_gui_core::terminal::TerminalSessionSummary;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
-    Keystroke, Modifiers, Task, Window, actions, div, prelude::*, px,
+    Keystroke, Modifiers, ObjectFit, Task, Window, actions, div, img, prelude::*, px,
 };
 use uuid::Uuid;
 
-use crate::components::badges::{
-    ghost_button, icon_button, key_cap, pill_chip, primary_cta_button, risk_badge, section_eyebrow,
-    status_dot,
-};
+use crate::components::badges::{ghost_button, pill_chip, risk_badge, section_eyebrow, status_dot};
 use crate::components::dock::render_dock;
 use crate::components::overlays::{render_active_overlay, render_add_host_modal};
 use crate::components::text_input::TextFieldState;
 use crate::components::top_bar::render_top_bar;
-use crate::theme_bridge::{FONT_MONO, FONT_UI, PaletteTokens, PqcPolicy, icon, shadow_island};
+use crate::theme_bridge::{FONT_MONO, FONT_UI, PaletteTokens, PqcPolicy, shadow_island};
 use crate::views::ai_jail::render_ai_jail;
 use crate::views::files::render_files;
 use crate::views::fleet::render_fleet;
@@ -86,6 +83,7 @@ pub struct BsshWorkspace {
     pub core: AppCore,
     pub focus_handle: FocusHandle,
     pub sidebar_open: bool,
+    pub dock_hovered: bool,
     pub add_host_open: bool,
     pub add_host_active_field: usize,
     pub add_host_fields: [TextFieldState; 6],
@@ -117,10 +115,12 @@ impl BsshWorkspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut core = AppCore::bootstrap();
         let mut rx = core.bus.subscribe();
-        // Ensure the user can type immediately in a live local shell on launch.
+        // Ensure the user can type immediately in a live local shell on launch,
+        // landing directly on the Penpot 02.A Spatial Canvas (Mission Control).
         if core.sessions.list_sessions().is_empty() {
             let _ = core.spawn_local_shell("shell");
         }
+        core.set_mode(WorkspaceMode::Canvas);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
@@ -181,6 +181,7 @@ impl BsshWorkspace {
             core,
             focus_handle,
             sidebar_open: true,
+            dock_hovered: false,
             add_host_open: false,
             add_host_active_field: 0,
             add_host_fields: default_add_host_fields(),
@@ -415,319 +416,6 @@ impl BsshWorkspace {
         }
     }
 
-    fn render_host_rail(&self, tokens: &PaletteTokens, cx: &mut Context<Self>) -> AnyElement {
-        let hover_wash = tokens.hover_wash();
-        let active_sessions = self.core.sessions.list_sessions();
-        let active_session_id = self.core.active_session_id();
-        let fleet = &self.core.fleet;
-
-        let mut list = div()
-            .id("host-rail-scroll")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .px(px(8.0))
-            .py(px(6.0))
-            .gap(px(2.0))
-            .overflow_y_scroll();
-
-        if fleet.is_empty() {
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .p(px(14.0))
-                    .mt(px(8.0))
-                    .gap(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(tokens.bg_base)
-                    .border_1()
-                    .border_color(tokens.border_subtle)
-                    .child(icon("server", 18.0, tokens.text_muted))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.text_secondary)
-                            .child("No saved hosts yet"),
-                    )
-                    .child(
-                        primary_cta_button(
-                            "rail-add-first-host",
-                            "Add your first SSH host",
-                            tokens,
-                        )
-                        .w_full()
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.open_add_host_modal();
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        })),
-                    ),
-            );
-        } else {
-            for (idx, item) in fleet.iter().enumerate() {
-                let host_id = item.id;
-                let host_name = item.name.clone();
-                let matching_session = active_sessions.iter().find(|s| s.host_uri == item.host_uri);
-                let is_connected = matching_session.is_some();
-                let is_focused = matching_session.is_some_and(|s| Some(s.id) == active_session_id);
-                let dot_color = if is_connected {
-                    tokens.status_ok
-                } else if item.online {
-                    tokens.accent_sage
-                } else {
-                    tokens.text_muted
-                };
-                let pqc_tag = item.pqc.short_tag();
-                let pqc_color = if item.pqc.is_pq() {
-                    tokens.status_ok
-                } else if pqc_tag == "CL" {
-                    tokens.ai_amber
-                } else {
-                    tokens.text_muted
-                };
-
-                list = list.child(
-                    div()
-                        .id(("rail-host-row", idx))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .gap(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(if is_focused {
-                            tokens.bg_elevated
-                        } else {
-                            tokens.tint(tokens.text_primary, 0.0)
-                        })
-                        .border_1()
-                        .border_color(if is_focused {
-                            tokens.border_strong
-                        } else {
-                            tokens.tint(tokens.text_primary, 0.0)
-                        })
-                        .cursor_pointer()
-                        .hover(move |s| if is_focused { s } else { s.bg(hover_wash) })
-                        .on_click(cx.listener(move |this, _ev, window, cx| {
-                            match this.core.connect_fleet_item(host_id) {
-                                Ok(_) => {
-                                    window.focus(&this.focus_handle, cx);
-                                    this.push_toast(format!("Connected to {host_name}"));
-                                }
-                                Err(err) => {
-                                    this.push_toast(format!("Connect failed ({host_name}): {err}"));
-                                }
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.0))
-                                .min_w_0()
-                                .flex_1()
-                                .child(status_dot(dot_color, 5.5))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(11.5))
-                                                .font_weight(if is_focused {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(if is_focused {
-                                                    tokens.text_primary
-                                                } else {
-                                                    tokens.text_secondary
-                                                })
-                                                .truncate()
-                                                .child(item.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(FONT_MONO)
-                                                .text_size(px(9.5))
-                                                .text_color(tokens.text_muted)
-                                                .truncate()
-                                                .child(item.host_uri.clone()),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pqc_color)
-                                .flex_shrink_0()
-                                .child(pqc_tag),
-                        ),
-                );
-            }
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .w(px(236.0))
-            .h_full()
-            .flex_shrink_0()
-            .bg(tokens.bg_surface)
-            .border_r_1()
-            .border_color(tokens.border_subtle)
-            .child(
-                // Rail header: HOSTS eyebrow + count + add-host icon button
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(px(34.0))
-                    .px(px(10.0))
-                    .border_b_1()
-                    .border_color(tokens.border_subtle)
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(section_eyebrow("HOSTS", tokens))
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
-                                    .text_color(tokens.text_muted)
-                                    .child(format!("{}", fleet.len())),
-                            ),
-                    )
-                    .child(
-                        icon_button("rail-add-host-btn", "plus", tokens.text_secondary, tokens)
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.open_add_host_modal();
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                // Quick filter trigger opening Spotlight
-                div()
-                    .px(px(8.0))
-                    .pt(px(8.0))
-                    .pb(px(2.0))
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .id("rail-quick-filter")
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .bg(tokens.bg_base)
-                            .border_1()
-                            .border_color(tokens.border_subtle)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_wash))
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                this.add_host_open = false;
-                                this.toggle_overlay(OverlayKind::Spotlight);
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(icon("search", 12.0, tokens.text_muted))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(tokens.text_muted)
-                                            .child("Filter hosts..."),
-                                    ),
-                            )
-                            .child(key_cap("^K", tokens)),
-                    ),
-            )
-            .child(list)
-            .child(
-                // Pinned bottom Local Shell action
-                div()
-                    .flex()
-                    .flex_col()
-                    .p(px(8.0))
-                    .gap(px(4.0))
-                    .border_t_1()
-                    .border_color(tokens.border_subtle)
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .id("rail-local-shell-btn")
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .bg(tokens.bg_base)
-                            .border_1()
-                            .border_color(tokens.border_subtle)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_wash))
-                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                match this.core.spawn_local_shell("shell") {
-                                    Ok(_) => window.focus(&this.focus_handle, cx),
-                                    Err(err) => {
-                                        this.push_toast(format!("Failed to open shell: {err}"));
-                                    }
-                                }
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(icon("terminal", 12.5, tokens.accent_sage))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(tokens.text_primary)
-                                            .child("Local Shell"),
-                                    ),
-                            )
-                            .child(key_cap("^T", tokens)),
-                    ),
-            )
-            .into_any_element()
-    }
-
     fn render_diagnosis_card(
         &self,
         tokens: &PaletteTokens,
@@ -737,8 +425,8 @@ impl BsshWorkspace {
         let mut card = div()
             .id("workspace-diagnosis-card")
             .absolute()
-            .bottom(px(36.0))
-            .right(px(16.0))
+            .bottom(px(80.0))
+            .right(px(20.0))
             .w(px(400.0))
             .flex()
             .flex_col()
@@ -834,8 +522,8 @@ impl BsshWorkspace {
             div()
                 .id("workspace-toast")
                 .absolute()
-                .top(px(50.0))
-                .right(px(16.0))
+                .top(px(66.0))
+                .right(px(20.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -867,31 +555,16 @@ impl BsshWorkspace {
 impl Render for BsshWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = PaletteTokens::from_palette(self.core.palette());
-        let show_rail = self.sidebar_open
-            && matches!(self.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas);
 
-        let mut body = div()
+        let stage = div()
             .flex()
-            .flex_row()
+            .flex_col()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .w_full()
-            .overflow_hidden();
-
-        if show_rail {
-            body = body.child(self.render_host_rail(&tokens, cx));
-        }
-
-        body = body.child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .child(self.render_stage(&tokens, cx)),
-        );
+            .overflow_hidden()
+            .child(self.render_stage(&tokens, cx));
 
         let mut root = div()
             .id("bssh-workspace-root")
@@ -904,8 +577,18 @@ impl Render for BsshWorkspace {
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _window, cx| {
-                this.sidebar_open = !this.sidebar_open;
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                let next_mode = if matches!(this.core.mode, WorkspaceMode::Focus) {
+                    WorkspaceMode::Canvas
+                } else {
+                    WorkspaceMode::Focus
+                };
+                this.core.set_mode(next_mode);
+                this.core.set_overlay(OverlayKind::None);
+                this.add_host_open = false;
+                this.fleet_search_focused = false;
+                this.dock_hovered = false;
+                window.focus(&this.focus_handle, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewLocalShell, window, cx| {
@@ -995,6 +678,7 @@ impl Render for BsshWorkspace {
                 this.core.set_overlay(OverlayKind::None);
                 this.add_host_open = false;
                 this.fleet_search_focused = false;
+                this.dock_hovered = false;
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             }))
@@ -1003,6 +687,7 @@ impl Render for BsshWorkspace {
                 this.core.set_overlay(OverlayKind::None);
                 this.add_host_open = false;
                 this.fleet_search_focused = false;
+                this.dock_hovered = false;
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             }))
@@ -1010,6 +695,7 @@ impl Render for BsshWorkspace {
                 this.core.set_mode(WorkspaceMode::Fleet);
                 this.core.set_overlay(OverlayKind::None);
                 this.add_host_open = false;
+                this.dock_hovered = false;
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             }))
@@ -1018,6 +704,7 @@ impl Render for BsshWorkspace {
                 this.core.set_overlay(OverlayKind::None);
                 this.add_host_open = false;
                 this.fleet_search_focused = false;
+                this.dock_hovered = false;
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             }))
@@ -1026,6 +713,7 @@ impl Render for BsshWorkspace {
                 this.core.set_overlay(OverlayKind::None);
                 this.add_host_open = false;
                 this.fleet_search_focused = false;
+                this.dock_hovered = false;
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             }))
@@ -1034,6 +722,7 @@ impl Render for BsshWorkspace {
                 this.core.set_overlay(OverlayKind::None);
                 this.add_host_open = false;
                 this.fleet_search_focused = false;
+                this.dock_hovered = false;
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             }))
@@ -1042,6 +731,7 @@ impl Render for BsshWorkspace {
                 this.core.set_overlay(OverlayKind::None);
                 this.add_host_open = false;
                 this.fleet_search_focused = false;
+                this.dock_hovered = false;
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             }))
@@ -1050,6 +740,7 @@ impl Render for BsshWorkspace {
                 this.core.set_overlay(OverlayKind::None);
                 this.add_host_open = false;
                 this.fleet_search_focused = false;
+                this.dock_hovered = false;
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             }))
@@ -1060,9 +751,21 @@ impl Render for BsshWorkspace {
             .overflow_hidden()
             .bg(tokens.bg_base)
             .font_family(FONT_UI)
-            .text_color(tokens.text_primary)
+            .text_color(tokens.text_primary);
+
+        if !tokens.is_light() && !self.core.effects.reduced_motion {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .overflow_hidden()
+                    .child(img("bg/aurora.svg").size_full().object_fit(ObjectFit::Fill)),
+            );
+        }
+
+        root = root
             .child(render_top_bar(self, &tokens, cx))
-            .child(body)
+            .child(stage)
             .child(render_dock(self, &tokens, cx));
 
         if let Some(overlay) = render_active_overlay(self, &tokens, cx) {

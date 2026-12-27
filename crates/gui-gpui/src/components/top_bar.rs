@@ -1,238 +1,274 @@
-//! Unified 40px studio header bar — Zed / Linear grade navigation, command palette trigger,
-//! and quick workstation actions with crisp vector SVG iconography.
+//! Penpot Top 3-Island Pill Bar (`02.A` & `02.B`) — Brand, Sessions + Spotlight, and Telemetry.
 
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, div, img, prelude::*, px};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{icon_button, key_cap, status_dot};
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, shadow_island};
 
-struct NavItem {
-    mode: WorkspaceMode,
-    label: &'static str,
-    icon_name: &'static str,
-}
+/// Maximum number of active session tabs displayed inline inside `Island-Sessions`.
+const MAX_VISIBLE_SESSION_TABS: usize = 4;
 
-const NAV_ITEMS: [NavItem; 7] = [
-    NavItem {
-        mode: WorkspaceMode::Focus,
-        label: "Terminal",
-        icon_name: "terminal",
-    },
-    NavItem {
-        mode: WorkspaceMode::Canvas,
-        label: "Topology",
-        icon_name: "network",
-    },
-    NavItem {
-        mode: WorkspaceMode::Fleet,
-        label: "Fleet",
-        icon_name: "server",
-    },
-    NavItem {
-        mode: WorkspaceMode::Files,
-        label: "Files",
-        icon_name: "folder",
-    },
-    NavItem {
-        mode: WorkspaceMode::Trust,
-        label: "Trust",
-        icon_name: "shield",
-    },
-    NavItem {
-        mode: WorkspaceMode::AiJail,
-        label: "AI",
-        icon_name: "sparkles",
-    },
-    NavItem {
-        mode: WorkspaceMode::Replay,
-        label: "Replay",
-        icon_name: "play",
-    },
-];
-
-/// Renders the single-row 40px studio top bar.
+/// Renders the Penpot 3-Island floating top bar (`h: 42px`, `rounded_full`).
 pub fn render_top_bar(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
-    let pending_ai = ws
-        .core
-        .ai_proposals
-        .iter()
-        .filter(|p| p.approved.is_none())
-        .count();
-    let active_tunnels = ws.core.tunnels.iter().filter(|t| t.active).count();
-    let tunnels_open = matches!(ws.core.overlay, OverlayKind::Tunnels);
-    let snippets_open = matches!(ws.core.overlay, OverlayKind::Snippets);
+    let sessions = ws.core.sessions.list_sessions();
+    let active_session_id = ws.core.active_session_id();
+    let host_count = ws.core.fleet.len();
+    let live_count = sessions.len();
+    let pqc_pct = ws.core.pqc_summary.readiness_percent;
+    let pqc_color = if host_count == 0 {
+        tokens.accent_sage
+    } else if pqc_pct >= 90.0 {
+        tokens.status_ok
+    } else if pqc_pct >= 70.0 {
+        tokens.ai_amber
+    } else {
+        tokens.status_err
+    };
+
+    let spotlight_open = matches!(ws.core.overlay, OverlayKind::Spotlight);
     let settings_active = matches!(ws.core.mode, WorkspaceMode::Settings);
-    let sidebar_open = ws.sidebar_open;
     let hover_wash = tokens.hover_wash();
 
-    // Left: Sidebar toggle + Brand mark + flat workspace navigation
-    let mut nav = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.0))
-        .flex_shrink_0();
-
-    for (idx, item) in NAV_ITEMS.iter().enumerate() {
-        let is_active = ws.core.mode == item.mode;
-        let mode = item.mode;
-        let is_ai = matches!(mode, WorkspaceMode::AiJail);
-        let item_fg = if is_active {
-            tokens.text_primary
-        } else {
-            tokens.text_secondary
-        };
-        let icon_fg = if is_active {
-            tokens.accent_sage
-        } else {
-            tokens.text_muted
-        };
-
-        let mut btn = div()
-            .id(("topbar-nav", idx))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .h(px(26.0))
-            .px(px(8.0))
-            .rounded(px(6.0))
-            .bg(if is_active {
-                tokens.bg_elevated
-            } else {
-                tokens.tint(tokens.text_primary, 0.0)
-            })
-            .border_1()
-            .border_color(if is_active {
-                tokens.border_strong
-            } else {
-                tokens.tint(tokens.text_primary, 0.0)
-            })
-            .cursor_pointer()
-            .hover(move |s| if is_active { s } else { s.bg(hover_wash) })
-            .on_click(cx.listener(move |this, _ev, window, cx| {
-                this.core.set_mode(mode);
-                this.core.set_overlay(OverlayKind::None);
-                this.fleet_search_focused = false;
-                window.focus(&this.focus_handle, cx);
-                cx.notify();
-            }))
-            .child(icon(item.icon_name, 13.0, icon_fg))
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(if is_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(item_fg)
-                    .whitespace_nowrap()
-                    .child(item.label),
-            );
-
-        if is_ai && pending_ai > 0 {
-            btn = btn.child(
-                div()
-                    .px(px(4.5))
-                    .py(px(0.5))
-                    .rounded_full()
-                    .bg(tokens.tint(tokens.ai_amber, 0.18))
-                    .font_family(FONT_MONO)
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens.ai_amber)
-                    .child(format!("{pending_ai}")),
-            );
-        }
-
-        nav = nav.child(btn);
-    }
-
-    let left = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
+    // Left — Island-Brand
+    let island_brand = island_shell(tokens)
+        .gap(px(10.0))
         .flex_shrink_0()
         .child(
-            icon_button(
-                "topbar-sidebar-toggle",
-                "sidebar",
-                if sidebar_open {
-                    tokens.text_primary
-                } else {
-                    tokens.text_secondary
-                },
-                tokens,
-            )
-            .when(sidebar_open, |el| {
-                el.bg(tokens.bg_elevated).border_color(tokens.border_subtle)
-            })
-            .on_click(cx.listener(|this, _ev, window, cx| {
-                this.sidebar_open = !this.sidebar_open;
-                window.focus(&this.focus_handle, cx);
-                cx.notify();
-            })),
-        )
-        .child(
             div()
-                .id("brand-home")
+                .id("topbar-brand-home")
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _ev, window, cx| {
-                    this.core.set_mode(WorkspaceMode::Focus);
+                    this.core.set_mode(WorkspaceMode::Canvas);
                     this.core.set_overlay(OverlayKind::None);
+                    this.add_host_open = false;
+                    this.fleet_search_focused = false;
+                    this.dock_hovered = false;
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }))
-                .child(bayesian_mark(tokens))
+                .child(img("brand/logo.svg").size(px(26.0)).flex_shrink_0())
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(tokens.text_primary)
                         .whitespace_nowrap()
                         .child("bssh"),
                 ),
         )
-        .child(div().w(px(1.0)).h(px(16.0)).bg(tokens.border_subtle))
-        .child(nav);
+        .child(island_divider(tokens))
+        .child(
+            div()
+                .id("topbar-env-switcher")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(26.0))
+                .px(px(7.0))
+                .rounded_full()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_wash))
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.core.set_mode(WorkspaceMode::Fleet);
+                    this.core.set_overlay(OverlayKind::None);
+                    this.add_host_open = false;
+                    this.dock_hovered = false;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }))
+                .child(status_dot(tokens.accent_sage, 6.0))
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text_secondary)
+                        .whitespace_nowrap()
+                        .child("default"),
+                )
+                .child(icon("chevron-down", 12.0, tokens.text_muted)),
+        );
 
-    // Center: quiet recessed Command Palette pill
-    let center = div()
+    // Center — Island-Sessions (inline active session tabs + recessed Spotlight trigger)
+    let mut session_strip = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden();
+
+    if sessions.is_empty() {
+        session_strip = session_strip.child(
+            div()
+                .id("topbar-empty-shell")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded_full()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_wash))
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    match this.core.spawn_local_shell("shell") {
+                        Ok(_) => {
+                            this.core.set_mode(WorkspaceMode::Canvas);
+                            this.core.set_overlay(OverlayKind::None);
+                            this.add_host_open = false;
+                            window.focus(&this.focus_handle, cx);
+                        }
+                        Err(err) => this.push_toast(format!("Failed to open shell: {err}")),
+                    }
+                    cx.notify();
+                }))
+                .child(status_dot(tokens.text_muted, 5.5))
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.0))
+                        .text_color(tokens.text_muted)
+                        .whitespace_nowrap()
+                        .child("Open local shell"),
+                ),
+        );
+    } else {
+        for (idx, session) in sessions.iter().take(MAX_VISIBLE_SESSION_TABS).enumerate() {
+            let sid = session.id;
+            let is_active = active_session_id == Some(sid);
+            let dot_color = if is_active {
+                tokens.status_ok
+            } else {
+                tokens.accent_sage
+            };
+            let pqc_tag = session.pqc.short_tag();
+            let badge_fg = if session.pqc.is_pq() {
+                tokens.status_ok
+            } else if pqc_tag == "CL" {
+                tokens.ai_amber
+            } else {
+                tokens.text_muted
+            };
+
+            session_strip = session_strip.child(
+                div()
+                    .id(("topbar-session-tab", idx))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .min_w_0()
+                    .rounded_full()
+                    .bg(if is_active {
+                        tokens.dock_active_bg()
+                    } else {
+                        tokens.tint(tokens.text_primary, 0.0)
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        tokens.island_border()
+                    } else {
+                        tokens.tint(tokens.text_primary, 0.0)
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| if is_active { s } else { s.bg(hover_wash) })
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        this.core.set_active_session(sid);
+                        if !matches!(this.core.mode, WorkspaceMode::Canvas | WorkspaceMode::Focus) {
+                            this.core.set_mode(WorkspaceMode::Canvas);
+                        }
+                        this.core.set_overlay(OverlayKind::None);
+                        this.add_host_open = false;
+                        this.fleet_search_focused = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .child(status_dot(dot_color, 5.5))
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(11.0))
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_active {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            })
+                            .max_w(px(116.0))
+                            .truncate()
+                            .child(session.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .px(px(4.5))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(tokens.tint(badge_fg, 0.14))
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(badge_fg)
+                            .flex_shrink_0()
+                            .child(pqc_tag),
+                    ),
+            );
+        }
+
+        if live_count > MAX_VISIBLE_SESSION_TABS {
+            session_strip = session_strip.child(
+                div()
+                    .px(px(5.0))
+                    .font_family(FONT_MONO)
+                    .text_size(px(10.0))
+                    .text_color(tokens.text_muted)
+                    .flex_shrink_0()
+                    .child(format!("+{}", live_count - MAX_VISIBLE_SESSION_TABS)),
+            );
+        }
+    }
+
+    let search_trigger = div()
         .id("spotlight-trigger")
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .flex_1()
-        .max_w(px(280.0))
-        .min_w(px(150.0))
-        .h(px(26.0))
-        .px(px(9.0))
-        .gap(px(6.0))
-        .rounded(px(6.0))
+        .gap(px(8.0))
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded_full()
         .bg(tokens.bg_base)
         .border_1()
-        .border_color(if matches!(ws.core.overlay, OverlayKind::Spotlight) {
+        .border_color(if spotlight_open {
             tokens.accent_sage
         } else {
             tokens.border_subtle
         })
+        .flex_shrink_0()
         .cursor_pointer()
         .hover(move |s| s.bg(hover_wash))
         .on_click(cx.listener(|this, _ev, window, cx| {
             this.add_host_open = false;
+            this.fleet_search_focused = false;
             this.toggle_overlay(OverlayKind::Spotlight);
             window.focus(&this.focus_handle, cx);
             cx.notify();
@@ -243,123 +279,94 @@ pub fn render_top_bar(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .min_w_0()
-                .child(icon("search", 13.0, tokens.text_muted))
+                .child(icon("search", 12.5, tokens.text_muted))
                 .child(
                     div()
                         .text_size(px(11.5))
                         .text_color(tokens.text_muted)
-                        .truncate()
-                        .child("Search hosts..."),
+                        .whitespace_nowrap()
+                        .child("Jump or run..."),
                 ),
         )
         .child(key_cap("^K", tokens));
 
-    // Right: + Shell primary CTA, + Host ghost button, Tunnels, Snippets, Settings icon
-    let right = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
+    let island_sessions = island_shell(tokens)
+        .justify_between()
+        .flex_1()
+        .min_w_0()
+        .max_w(px(660.0))
+        .gap(px(10.0))
+        .child(session_strip)
+        .child(search_trigger);
+
+    // Right — Island-Telemetry
+    let island_telemetry = island_shell(tokens)
+        .gap(px(8.0))
         .flex_shrink_0()
         .child(
             div()
-                .id("topbar-new-shell")
+                .id("topbar-pqc-badge")
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
                 .h(px(26.0))
-                .px(px(9.0))
-                .rounded(px(6.0))
-                .bg(tokens.cta_bg)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _ev, window, cx| {
-                    match this.core.spawn_local_shell("shell") {
-                        Ok(_) => {
-                            this.core.set_overlay(OverlayKind::None);
-                            this.add_host_open = false;
-                            window.focus(&this.focus_handle, cx);
-                        }
-                        Err(err) => {
-                            this.push_toast(format!("Failed to open shell: {err}"));
-                        }
-                    }
-                    cx.notify();
-                }))
-                .child(icon("plus", 13.0, tokens.cta_fg))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.cta_fg)
-                        .whitespace_nowrap()
-                        .child("Shell"),
-                ),
-        )
-        .child(
-            div()
-                .id("topbar-new-host")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.5))
-                .h(px(26.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(if ws.add_host_open {
-                    tokens.bg_elevated
-                } else {
-                    tokens.tint(tokens.text_primary, 0.04)
-                })
+                .px(px(8.5))
+                .rounded_full()
+                .bg(tokens.tint(pqc_color, 0.12))
                 .border_1()
-                .border_color(if ws.add_host_open {
-                    tokens.accent_sage
-                } else {
-                    tokens.border_subtle
-                })
+                .border_color(tokens.tint(pqc_color, 0.28))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_wash))
                 .on_click(cx.listener(|this, _ev, window, cx| {
-                    this.open_add_host_modal();
+                    this.core.set_mode(WorkspaceMode::Trust);
+                    this.core.set_overlay(OverlayKind::None);
+                    this.add_host_open = false;
+                    this.fleet_search_focused = false;
+                    this.dock_hovered = false;
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }))
-                .child(icon("plus", 12.0, tokens.text_secondary))
+                .child(icon("shield", 12.0, pqc_color))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.text_primary)
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pqc_color)
                         .whitespace_nowrap()
-                        .child("Host"),
+                        .child(format!("PQC {pqc_pct:.0}%")),
                 ),
         )
-        .child(div().w(px(1.0)).h(px(16.0)).bg(tokens.border_subtle))
+        .child(island_divider(tokens))
         .child(
-            header_util_btn(
-                "topbar-tunnels",
-                "Tunnels",
-                active_tunnels,
-                tunnels_open,
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(10.5))
+                .text_color(tokens.text_muted)
+                .whitespace_nowrap()
+                .child(format!("{host_count} hosts · {live_count} live")),
+        )
+        .child(
+            icon_button(
+                "topbar-add-host",
+                "plus",
+                if ws.add_host_open {
+                    tokens.accent_sage
+                } else {
+                    tokens.text_secondary
+                },
                 tokens,
             )
+            .when(ws.add_host_open, |el| {
+                el.bg(tokens.dock_active_bg())
+                    .border_color(tokens.island_border())
+            })
             .on_click(cx.listener(|this, _ev, window, cx| {
-                this.add_host_open = false;
-                this.toggle_overlay(OverlayKind::Tunnels);
+                this.open_add_host_modal();
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             })),
-        )
-        .child(
-            header_util_btn("topbar-snippets", "Snippets", 0, snippets_open, tokens).on_click(
-                cx.listener(|this, _ev, window, cx| {
-                    this.add_host_open = false;
-                    this.toggle_overlay(OverlayKind::Snippets);
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }),
-            ),
         )
         .child(
             icon_button(
@@ -373,103 +380,55 @@ pub fn render_top_bar(
                 tokens,
             )
             .when(settings_active, |el| {
-                el.bg(tokens.bg_elevated).border_color(tokens.border_strong)
+                el.bg(tokens.dock_active_bg())
+                    .border_color(tokens.island_border())
             })
             .on_click(cx.listener(|this, _ev, window, cx| {
                 this.core.set_mode(WorkspaceMode::Settings);
                 this.core.set_overlay(OverlayKind::None);
                 this.add_host_open = false;
+                this.fleet_search_focused = false;
+                this.dock_hovered = false;
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             })),
         );
 
     div()
+        .w_full()
+        .px(px(20.0))
+        .pt(px(14.0))
+        .pb(px(6.0))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .w_full()
-        .h(px(40.0))
-        .px(px(12.0))
-        .gap(px(10.0))
-        .bg(tokens.bg_surface)
-        .border_b_1()
-        .border_color(tokens.border_subtle)
+        .gap(px(14.0))
         .flex_shrink_0()
-        .child(left)
-        .child(center)
-        .child(right)
+        .child(island_brand)
+        .child(island_sessions)
+        .child(island_telemetry)
         .into_any_element()
 }
 
-fn header_util_btn(
-    id: &'static str,
-    label: &'static str,
-    badge_count: usize,
-    active: bool,
-    tokens: &PaletteTokens,
-) -> gpui::Stateful<gpui::Div> {
-    let hover_wash = tokens.hover_wash();
-    let mut btn = div()
-        .id(id)
+fn island_shell(tokens: &PaletteTokens) -> Div {
+    div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(5.0))
-        .h(px(26.0))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .bg(if active {
-            tokens.bg_elevated
-        } else {
-            tokens.tint(tokens.text_primary, 0.0)
-        })
+        .h(px(42.0))
+        .px(px(14.0))
+        .rounded_full()
+        .bg(tokens.island_bg())
         .border_1()
-        .border_color(if active {
-            tokens.border_strong
-        } else {
-            tokens.tint(tokens.text_primary, 0.0)
-        })
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_wash))
-        .child(
-            div()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if active {
-                    tokens.text_primary
-                } else {
-                    tokens.text_secondary
-                })
-                .whitespace_nowrap()
-                .child(label),
-        );
-
-    if badge_count > 0 {
-        btn = btn.child(status_dot(tokens.status_ok, 5.0)).child(
-            div()
-                .font_family(FONT_MONO)
-                .text_size(px(10.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.text_muted)
-                .child(format!("{badge_count}")),
-        );
-    }
-
-    btn
+        .border_color(tokens.island_border())
+        .shadow(shadow_island())
 }
 
-fn bayesian_mark(tokens: &PaletteTokens) -> gpui::Div {
+fn island_divider(tokens: &PaletteTokens) -> Div {
     div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(22.0))
-        .h(px(22.0))
-        .rounded(px(5.0))
-        .bg(tokens.tint(tokens.accent_sage, 0.14))
-        .border_1()
-        .border_color(tokens.tint(tokens.accent_sage, 0.34))
-        .child(icon("terminal", 13.0, tokens.accent_sage))
+        .w(px(1.0))
+        .h(px(18.0))
+        .bg(tokens.island_border())
+        .flex_shrink_0()
 }

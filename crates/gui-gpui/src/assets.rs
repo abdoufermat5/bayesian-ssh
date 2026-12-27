@@ -1,4 +1,4 @@
-//! Embedded OFL fonts and crisp 24x24 Lucide-style stroke SVG icons for GPUI.
+//! Embedded OFL fonts, 24x24 Lucide-style stroke SVG icons, and Penpot brand/ambient SVGs for GPUI.
 
 use std::borrow::Cow;
 
@@ -167,6 +167,10 @@ const ICON_ASSETS: &[(&str, &str)] = &[
         lucide_svg!(r#"<path d="m18 15-6-6-6 6"/>"#),
     ),
     (
+        "icons/chevron-down.svg",
+        lucide_svg!(r#"<path d="M6 9l6 6 6-6"/>"#),
+    ),
+    (
         "icons/key.svg",
         lucide_svg!(
             r#"<path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/>"#
@@ -206,6 +210,22 @@ const ICON_ASSETS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Full-color Penpot brand and ambient Spatial Canvas SVGs served under `"brand/*"` and `"bg/*"`.
+const GRAPHIC_ASSETS: &[(&str, &str)] = &[
+    (
+        "brand/logo.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28" fill="none"><defs><radialGradient id="bssh-logo-glow" cx="50%" cy="28%" r="72%"><stop offset="0%" stop-color="#67A89E" stop-opacity="0.16"/><stop offset="100%" stop-color="#67A89E" stop-opacity="0"/></radialGradient></defs><circle cx="14" cy="14" r="12.75" fill="#131A24" stroke="#67A89E" stroke-opacity="0.42" stroke-width="1.15"/><circle cx="14" cy="14" r="12.15" fill="url(#bssh-logo-glow)"/><path d="M8.0 10.2 L12.2 14 L8.0 17.8" stroke="#F4F7FA" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><rect x="14.3" y="12.1" width="1.4" height="3.8" rx="0.7" fill="#67A89E" fill-opacity="0.58"/><rect x="16.5" y="9.2" width="1.4" height="9.6" rx="0.7" fill="#67A89E"/><rect x="18.7" y="11.0" width="1.4" height="6.0" rx="0.7" fill="#67A89E" fill-opacity="0.74"/></svg>"##,
+    ),
+    (
+        "bg/aurora.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" preserveAspectRatio="none"><defs><radialGradient id="aurora-tl" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#497A73" stop-opacity="0.065"/><stop offset="50%" stop-color="#497A73" stop-opacity="0.028"/><stop offset="100%" stop-color="#497A73" stop-opacity="0"/></radialGradient><radialGradient id="aurora-tr" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#4E6B85" stop-opacity="0.06"/><stop offset="50%" stop-color="#4E6B85" stop-opacity="0.025"/><stop offset="100%" stop-color="#4E6B85" stop-opacity="0"/></radialGradient><radialGradient id="aurora-bc" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#3C635E" stop-opacity="0.055"/><stop offset="50%" stop-color="#3C635E" stop-opacity="0.022"/><stop offset="100%" stop-color="#3C635E" stop-opacity="0"/></radialGradient></defs><ellipse cx="260" cy="150" rx="560" ry="380" fill="url(#aurora-tl)"/><ellipse cx="1190" cy="170" rx="540" ry="360" fill="url(#aurora-tr)"/><ellipse cx="720" cy="800" rx="640" ry="340" fill="url(#aurora-bc)"/></svg>"##,
+    ),
+    (
+        "bg/bayesian-curve.svg",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="420" height="68" viewBox="0 0 420 68" fill="none"><defs><linearGradient id="bayesian-curve-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#67A89E" stop-opacity="0.16"/><stop offset="70%" stop-color="#67A89E" stop-opacity="0.04"/><stop offset="100%" stop-color="#67A89E" stop-opacity="0"/></linearGradient></defs><path d="M 0 58 C 52 58, 90 35, 136 35 C 162 35, 174 42, 198 42 C 234 42, 256 15, 298 15 C 340 15, 372 56, 420 56 L 420 68 L 0 68 Z" fill="url(#bayesian-curve-fill)"/><path d="M 0 58 C 52 58, 90 35, 136 35 C 162 35, 174 42, 198 42 C 234 42, 256 15, 298 15 C 340 15, 372 56, 420 56" stroke="#67A89E" stroke-width="1.5" stroke-linecap="round"/><circle cx="136" cy="35" r="5.5" fill="#67A89E" fill-opacity="0.18"/><circle cx="136" cy="35" r="2.2" fill="#67A89E"/><circle cx="298" cy="15" r="7" fill="#67A89E" fill-opacity="0.22"/><circle cx="298" cy="15" r="2.6" fill="#E8ECF1" stroke="#67A89E" stroke-width="1.2"/></svg>"##,
+    ),
+];
+
 /// Bundled OFL TrueType font files registered into GPUI's text system at startup.
 const EMBEDDED_FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/NotoSans-Regular.ttf"),
@@ -216,13 +236,19 @@ const EMBEDDED_FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
 ];
 
-/// Compile-time embedded GPUI [`AssetSource`] serving crisp monochrome SVG icons.
+/// Compile-time embedded GPUI [`AssetSource`] serving SVG icons, brand marks, and ambient graphics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmbeddedAssets;
 
+impl EmbeddedAssets {
+    fn all_assets() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+        ICON_ASSETS.iter().chain(GRAPHIC_ASSETS.iter())
+    }
+}
+
 impl AssetSource for EmbeddedAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        let bytes = ICON_ASSETS.iter().find_map(|(asset_path, svg)| {
+        let bytes = Self::all_assets().find_map(|(asset_path, svg)| {
             (*asset_path == path).then_some(Cow::Borrowed(svg.as_bytes()))
         });
         Ok(bytes)
@@ -230,8 +256,7 @@ impl AssetSource for EmbeddedAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let prefix = path.trim_end_matches('/');
-        let entries = ICON_ASSETS
-            .iter()
+        let entries = Self::all_assets()
             .filter(|(asset_path, _)| {
                 prefix.is_empty()
                     || *asset_path == path
@@ -292,6 +317,7 @@ mod tests {
         "chevron-right",
         "chevron-left",
         "chevron-up",
+        "chevron-down",
         "key",
         "globe",
         "sidebar",
@@ -349,12 +375,59 @@ mod tests {
         let all = assets.list("").expect("list root should succeed");
         let icons = assets.list("icons").expect("list icons should succeed");
         let icons_slash = assets.list("icons/").expect("list icons/ should succeed");
+        let brand = assets.list("brand").expect("list brand should succeed");
+        let bg = assets.list("bg").expect("list bg should succeed");
         let empty = assets.list("other").expect("list other should succeed");
 
-        assert_eq!(all.len(), REQUIRED_ICONS.len());
+        assert_eq!(all.len(), REQUIRED_ICONS.len() + GRAPHIC_ASSETS.len());
         assert_eq!(icons.len(), REQUIRED_ICONS.len());
         assert_eq!(icons_slash.len(), REQUIRED_ICONS.len());
+        assert_eq!(brand.len(), 1);
+        assert_eq!(bg.len(), 2);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn brand_and_ambient_svgs_load_valid_markup() {
+        let assets = EmbeddedAssets;
+
+        let logo = assets
+            .load("brand/logo.svg")
+            .expect("logo load should succeed")
+            .expect("missing brand/logo.svg");
+        let logo_svg = std::str::from_utf8(&logo).expect("brand/logo.svg must be UTF-8");
+        assert!(logo_svg.starts_with("<svg "));
+        assert!(logo_svg.contains(r#"viewBox="0 0 28 28""#));
+        assert!(logo_svg.contains("#131A24"));
+        assert!(logo_svg.contains("#67A89E"));
+        assert!(logo_svg.contains("#F4F7FA"));
+        assert!(logo_svg.ends_with("</svg>"));
+
+        let aurora = assets
+            .load("bg/aurora.svg")
+            .expect("aurora load should succeed")
+            .expect("missing bg/aurora.svg");
+        let aurora_svg = std::str::from_utf8(&aurora).expect("bg/aurora.svg must be UTF-8");
+        assert!(aurora_svg.starts_with(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" preserveAspectRatio="none">"#
+        ));
+        assert!(aurora_svg.contains("<radialGradient"));
+        assert!(aurora_svg.contains("#497A73"));
+        assert!(aurora_svg.contains("#4E6B85"));
+        assert!(aurora_svg.contains("#3C635E"));
+        assert!(aurora_svg.ends_with("</svg>"));
+
+        let curve = assets
+            .load("bg/bayesian-curve.svg")
+            .expect("bayesian-curve load should succeed")
+            .expect("missing bg/bayesian-curve.svg");
+        let curve_svg = std::str::from_utf8(&curve).expect("bg/bayesian-curve.svg must be UTF-8");
+        assert!(curve_svg.starts_with("<svg "));
+        assert!(curve_svg.contains(r#"viewBox="0 0 420 68""#));
+        assert!(curve_svg.contains("#67A89E"));
+        assert!(curve_svg.contains(r#"stroke-width="1.5""#));
+        assert!(curve_svg.contains("<linearGradient"));
+        assert!(curve_svg.ends_with("</svg>"));
     }
 
     #[test]

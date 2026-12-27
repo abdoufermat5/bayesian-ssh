@@ -137,6 +137,92 @@ impl PaletteTokens {
     pub fn terminal_bg(&self) -> Rgba {
         with_alpha(self.bg_base, 0.88)
     }
+
+    /// Returns `true` when the active theme is a light surface palette (e.g. Atelier Porcelain).
+    #[inline]
+    pub fn is_light(&self) -> bool {
+        self.bg_base.r > 0.5
+    }
+
+    /// Translucent background for floating top-bar spatial islands.
+    #[inline]
+    pub fn island_bg(&self) -> Rgba {
+        if self.is_light() {
+            with_alpha(self.bg_surface, 0.90)
+        } else {
+            with_alpha(self.bg_surface, 0.82)
+        }
+    }
+
+    /// Hairline rim border for floating top-bar spatial islands.
+    #[inline]
+    pub fn island_border(&self) -> Rgba {
+        if self.is_light() {
+            hex_alpha(0x0F172A, 0.12)
+        } else {
+            hex_alpha(0xFFFFFF, 0.11)
+        }
+    }
+
+    /// Translucent background for the bottom adaptive spatial dock.
+    #[inline]
+    pub fn dock_bg(&self) -> Rgba {
+        if self.is_light() {
+            with_alpha(self.bg_surface, 0.94)
+        } else {
+            with_alpha(self.bg_surface, 0.90)
+        }
+    }
+
+    /// Specular rim border for the bottom adaptive spatial dock.
+    #[inline]
+    pub fn dock_border(&self) -> Rgba {
+        if self.is_light() {
+            hex_alpha(0x0F172A, 0.14)
+        } else {
+            hex_alpha(0xFFFFFF, 0.15)
+        }
+    }
+
+    /// Translucent glass fill for Spatial Canvas cards.
+    #[inline]
+    pub fn card_bg(&self) -> Rgba {
+        if self.is_light() {
+            with_alpha(self.bg_surface, 0.92)
+        } else {
+            with_alpha(self.bg_surface, 0.80)
+        }
+    }
+
+    /// Subtle hairline border for Spatial Canvas cards.
+    #[inline]
+    pub fn card_border(&self) -> Rgba {
+        if self.is_light() {
+            hex_alpha(0x0F172A, 0.10)
+        } else {
+            hex_alpha(0xFFFFFF, 0.10)
+        }
+    }
+
+    /// Deep recessed card fill hosting live GPU terminal surfaces.
+    #[inline]
+    pub fn terminal_card_bg(&self) -> Rgba {
+        if self.is_light() {
+            self.bg_base
+        } else {
+            hex_alpha(0x080A0E, 0.96)
+        }
+    }
+
+    /// Active mode pill fill inside the adaptive spatial dock.
+    #[inline]
+    pub fn dock_active_bg(&self) -> Rgba {
+        if self.is_light() {
+            hex_alpha(0x0F172A, 0.08)
+        } else {
+            hex_alpha(0x1B232E, 0.95)
+        }
+    }
 }
 
 /// Elevation shadow for sculpted floating top islands and the adaptive dock.
@@ -247,5 +333,39 @@ impl PqcPolicy {
             Self::Require => "Refuse classical-only SSH handshakes; fail closed without PQC.",
             Self::WarnClassical => "Connect to legacy hosts but surface an ochre CL warning pill.",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx_eq(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-5
+    }
+
+    #[test]
+    fn spatial_surface_tokens_distinguish_dark_and_light_palettes() {
+        let dark = PaletteTokens::from_palette(ThemeId::AetherNight.palette());
+        assert!(!dark.is_light());
+        assert!(approx_eq(dark.island_bg().a, 0.82));
+        assert!(approx_eq(dark.island_border().a, 0.11));
+        assert!(approx_eq(dark.dock_bg().a, 0.90));
+        assert!(approx_eq(dark.dock_border().a, 0.15));
+        assert!(approx_eq(dark.card_bg().a, 0.80));
+        assert!(approx_eq(dark.card_border().a, 0.10));
+        assert!(approx_eq(dark.terminal_card_bg().a, 0.96));
+        assert!(approx_eq(dark.dock_active_bg().a, 0.95));
+
+        let light = PaletteTokens::from_palette(ThemeId::AtelierPorcelain.palette());
+        assert!(light.is_light());
+        assert!(approx_eq(light.island_bg().a, 0.90));
+        assert!(approx_eq(light.island_border().a, 0.12));
+        assert!(approx_eq(light.dock_bg().a, 0.94));
+        assert!(approx_eq(light.dock_border().a, 0.14));
+        assert!(approx_eq(light.card_bg().a, 0.92));
+        assert!(approx_eq(light.card_border().a, 0.10));
+        assert!(approx_eq(light.terminal_card_bg().r, light.bg_base.r));
+        assert!(approx_eq(light.dock_active_bg().a, 0.08));
     }
 }

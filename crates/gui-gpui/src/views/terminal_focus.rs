@@ -1,21 +1,24 @@
-//! Primary Terminal workspace (`WorkspaceMode::Focus`).
+//! Full-Bleed Multi-Split Terminal workspace (`WorkspaceMode::Focus` — Penpot `02.B`).
 //!
-//! Clean 32px session tab strip with crisp vector iconography + 1/2/3 split GPU terminal panes.
-//! Broadcast guardrail and Pair Ops bars stay completely hidden until explicitly toggled on.
+//! Sleek 34px inline session strip (`Map ^B`, session tabs, `+` shell, `1P | 2P | 3P`,
+//! `Broadcast`, `Pair`) + asymmetric Penpot `02.B` GPU terminal split grid:
+//! - `1P`: single full-bleed rounded-20px GPU terminal pane
+//! - `2P`: 2 equal side-by-side panes (`gap 12px`)
+//! - `3P`: asymmetric left 56% full-height primary pane + right stacked secondary panes.
 
-use bssh_gui_core::events::OverlayKind;
+use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
 use bssh_gui_core::pair_ops::PeerRole;
 use bssh_gui_core::terminal::TerminalSessionSummary;
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, relative};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{
     ghost_button, pill_chip, primary_cta_button, section_eyebrow, status_dot, tinted_button,
 };
 use crate::components::terminal_pane::{TerminalPaneSpec, render_terminal_pane};
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon, shadow_card, shadow_island};
 
-/// Renders the full-bleed Terminal workspace.
+/// Renders the Penpot `02.B` Full-Bleed Multi-Split Terminal workspace.
 pub fn render_terminal_focus(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
@@ -28,14 +31,14 @@ pub fn render_terminal_focus(
         .min_h_0()
         .min_w_0()
         .w_full()
-        .px(px(10.0))
+        .px(px(20.0))
         .py(px(8.0))
-        .gap(px(8.0));
+        .gap(px(10.0));
 
-    // Clean 32px session tab & layout strip
+    // Top sleek 34px inline session & layout strip
     stage = stage.child(render_session_tab_bar(ws, tokens, cx));
 
-    // Contextual Broadcast bar — ONLY shown when Broadcast is toggled ON
+    // Contextual Broadcast bar & Divergence banner — ONLY shown when Broadcast is toggled ON
     if ws.core.is_broadcast_active() {
         stage = stage.child(render_broadcast_strip(ws, tokens, cx));
         if let Some(diff) = ws.core.broadcast.compute_diff()
@@ -55,7 +58,7 @@ pub fn render_terminal_focus(
         stage = stage.child(render_pair_ops_strip(ws, tokens, cx));
     }
 
-    // Main terminal pane(s)
+    // Asymmetric Penpot 02.B GPU terminal pane grid
     stage = stage.child(render_pane_grid(ws, tokens, cx));
 
     stage.into_any_element()
@@ -68,19 +71,59 @@ fn render_session_tab_bar(
 ) -> AnyElement {
     let active_id = ws.core.active_session_id();
     let sessions = ws.core.sessions.list_sessions();
-    let pane_count = ws.focus_pane_count;
+    let pane_count = ws.focus_pane_count.clamp(1, 3);
     let broadcast_on = ws.core.is_broadcast_active();
     let pair_active = ws.core.pair_ops.state().active;
     let hover_wash = tokens.hover_wash();
+    let border_strong = tokens.border_strong;
 
-    let mut tabs = div()
+    let mut left_strip = div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(6.0))
         .flex_1()
         .min_w_0()
-        .overflow_hidden();
+        .overflow_hidden()
+        .child(
+            div()
+                .id("focus-map-btn")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.5))
+                .h(px(28.0))
+                .px(px(11.0))
+                .rounded_full()
+                .bg(tokens.bg_elevated)
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .cursor_pointer()
+                .flex_shrink_0()
+                .hover(move |s| s.bg(hover_wash).border_color(border_strong))
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.core.set_mode(WorkspaceMode::Canvas);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }))
+                .child(icon("network", 12.0, tokens.accent_sage))
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text_primary)
+                        .whitespace_nowrap()
+                        .child("Map ^B"),
+                ),
+        )
+        .child(
+            div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .bg(tokens.border_subtle)
+                .flex_shrink_0(),
+        );
 
     for session in sessions {
         let sid = session.id;
@@ -91,20 +134,20 @@ fn render_session_tab_bar(
             tokens.text_muted
         };
 
-        tabs = tabs.child(
+        left_strip = left_strip.child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .h(px(28.0))
-                .pl(px(8.0))
-                .pr(px(4.0))
+                .pl(px(10.0))
+                .pr(px(5.0))
                 .gap(px(4.0))
-                .rounded(px(6.0))
+                .rounded_full()
                 .bg(if is_active {
                     tokens.bg_elevated
                 } else {
-                    tokens.tint(tokens.text_primary, 0.0)
+                    tokens.tint(tokens.bg_surface, 0.45)
                 })
                 .border_1()
                 .border_color(if is_active {
@@ -155,7 +198,7 @@ fn render_session_tab_bar(
                         .justify_center()
                         .w(px(18.0))
                         .h(px(18.0))
-                        .rounded(px(4.0))
+                        .rounded_full()
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_wash))
                         .on_click(cx.listener(move |this, _ev, window, cx| {
@@ -174,20 +217,21 @@ fn render_session_tab_bar(
         );
     }
 
-    tabs = tabs.child(
+    left_strip = left_strip.child(
         div()
             .id("term-tab-add")
             .flex()
             .items_center()
             .justify_center()
-            .w(px(26.0))
-            .h(px(26.0))
-            .rounded(px(6.0))
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded_full()
+            .bg(tokens.tint(tokens.bg_surface, 0.45))
             .border_1()
             .border_color(tokens.border_subtle)
             .cursor_pointer()
             .flex_shrink_0()
-            .hover(move |s| s.bg(hover_wash))
+            .hover(move |s| s.bg(hover_wash).border_color(border_strong))
             .on_click(cx.listener(|this, _ev, window, cx| {
                 match this.core.spawn_local_shell("shell") {
                     Ok(_) => window.focus(&this.focus_handle, cx),
@@ -198,21 +242,37 @@ fn render_session_tab_bar(
             .child(icon("plus", 13.0, tokens.text_secondary)),
     );
 
-    let mut splits = div().flex().flex_row().items_center().gap(px(3.0)).child(
-        div()
-            .flex()
-            .items_center()
-            .pr(px(3.0))
-            .child(icon("columns", 12.0, tokens.text_muted)),
-    );
+    let mut splits = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(px(28.0))
+        .px(px(3.0))
+        .gap(px(2.0))
+        .rounded_full()
+        .bg(tokens.tint(tokens.bg_surface, 0.55))
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .pl(px(5.0))
+                .pr(px(3.0))
+                .child(icon("columns", 11.5, tokens.text_muted)),
+        );
+
     for count in [1usize, 2, 3] {
         let active = pane_count == count;
         splits = splits.child(
             div()
                 .id(("focus-layout", count))
-                .px(px(6.5))
-                .py(px(3.0))
-                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(22.0))
+                .px(px(7.5))
+                .rounded_full()
                 .bg(if active {
                     tokens.bg_elevated
                 } else {
@@ -222,11 +282,15 @@ fn render_session_tab_bar(
                 .border_color(if active {
                     tokens.border_strong
                 } else {
-                    tokens.border_subtle
+                    tokens.tint(tokens.border_subtle, 0.0)
                 })
                 .font_family(FONT_MONO)
                 .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
                 .text_color(if active {
                     tokens.text_primary
                 } else {
@@ -259,6 +323,7 @@ fn render_session_tab_bar(
         .items_center()
         .gap(px(6.0))
         .flex_shrink_0()
+        .child(splits)
         .child(
             div()
                 .id("broadcast-active-toggle")
@@ -266,13 +331,13 @@ fn render_session_tab_bar(
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
-                .h(px(26.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded_full()
                 .bg(if broadcast_on {
                     tokens.tint(tokens.ai_amber, 0.14)
                 } else {
-                    tokens.tint(tokens.text_primary, 0.0)
+                    tokens.tint(tokens.bg_surface, 0.45)
                 })
                 .border_1()
                 .border_color(if broadcast_on {
@@ -281,7 +346,7 @@ fn render_session_tab_bar(
                     tokens.border_subtle
                 })
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_wash))
+                .hover(move |s| s.bg(hover_wash).border_color(border_strong))
                 .on_click(cx.listener(|this, _ev, window, cx| {
                     let next = !this.core.is_broadcast_active();
                     this.core.set_broadcast_active(next);
@@ -309,13 +374,13 @@ fn render_session_tab_bar(
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
-                .h(px(26.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded_full()
                 .bg(if pair_active {
                     tokens.tint(tokens.accent_sage, 0.14)
                 } else {
-                    tokens.tint(tokens.text_primary, 0.0)
+                    tokens.tint(tokens.bg_surface, 0.45)
                 })
                 .border_1()
                 .border_color(if pair_active {
@@ -324,7 +389,7 @@ fn render_session_tab_bar(
                     tokens.border_subtle
                 })
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_wash))
+                .hover(move |s| s.bg(hover_wash).border_color(border_strong))
                 .on_click(cx.listener(|this, _ev, _window, cx| {
                     this.toggle_overlay(OverlayKind::PairOps);
                     cx.notify();
@@ -338,19 +403,17 @@ fn render_session_tab_bar(
                         .whitespace_nowrap()
                         .child(if pair_active { "Pair Live" } else { "Pair" }),
                 ),
-        )
-        .child(div().w(px(1.0)).h(px(16.0)).bg(tokens.border_subtle))
-        .child(splits);
+        );
 
     div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .h(px(32.0))
+        .h(px(34.0))
         .gap(px(10.0))
         .flex_shrink_0()
-        .child(tabs)
+        .child(left_strip)
         .child(controls)
         .into_any_element()
 }
@@ -367,9 +430,9 @@ fn render_broadcast_strip(
         .flex_row()
         .items_center()
         .justify_between()
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(7.0))
+        .px(px(12.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
         .bg(hex_alpha(0xC2995E, 0.10))
         .border_1()
         .border_color(tokens.tint(tokens.ai_amber, 0.35))
@@ -463,10 +526,10 @@ fn render_pair_ops_strip(
         .flex_row()
         .items_center()
         .justify_between()
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(7.0))
-        .bg(tokens.bg_surface)
+        .px(px(12.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
+        .bg(tokens.card_bg())
         .border_1()
         .border_color(tokens.tint(tokens.accent_sage, 0.35))
         .flex_shrink_0()
@@ -547,9 +610,9 @@ fn render_divergence_banner(
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(7.0))
+        .px(px(12.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
         .bg(hex_alpha(0xC47070, 0.12))
         .border_1()
         .border_color(tokens.tint(tokens.status_err, 0.38))
@@ -573,12 +636,12 @@ fn render_pane_grid(
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
     let active_id = ws.core.active_session_id();
-    let palette = ws.core.palette();
     let all_sessions = ws.core.sessions.list_sessions();
     let count = ws.focus_pane_count.clamp(1, 3);
     let prefixes = ["focus-p1", "focus-p2", "focus-p3"];
 
-    // Place the currently active session first so clicking a tab or spawning a shell shows it immediately.
+    // Always place the currently active session in pane 0 so newly spawned shells or clicked tabs
+    // are immediately visible and focused.
     let mut visible: Vec<TerminalSessionSummary> = Vec::with_capacity(count);
     if let Some(aid) = active_id
         && let Some(active_session) = all_sessions.iter().find(|s| s.id == aid)
@@ -594,16 +657,20 @@ fn render_pane_grid(
         }
     }
 
-    if visible.is_empty() {
+    let mut iter = visible.into_iter();
+    let Some(primary) = iter.next() else {
         return div()
             .flex()
             .flex_1()
+            .min_h_0()
+            .min_w_0()
             .items_center()
             .justify_center()
-            .rounded(px(8.0))
-            .bg(tokens.bg_base)
+            .rounded(px(20.0))
+            .bg(tokens.terminal_card_bg())
             .border_1()
-            .border_color(tokens.border_subtle)
+            .border_color(tokens.card_border())
+            .shadow(shadow_island())
             .child(
                 div()
                     .flex()
@@ -650,50 +717,198 @@ fn render_pane_grid(
                     ),
             )
             .into_any_element();
-    }
+    };
 
-    let mut grid = div()
-        .flex()
-        .flex_row()
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .w_full()
-        .gap(px(8.0));
+    let pane1 = iter.next();
+    let pane2 = iter.next();
 
-    for (idx, s) in visible.into_iter().enumerate() {
-        let focused = active_id == Some(s.id) || (active_id.is_none() && idx == 0);
-        let selection = ws
-            .term_selection
-            .filter(|(sid, _, _)| *sid == s.id)
-            .map(|(_, start, end)| (start, end));
+    match count {
+        1 => render_framed_pane(prefixes[0], primary, true, true, ws, tokens, cx),
+        2 => {
+            let left_pane = render_framed_pane(prefixes[0], primary, true, false, ws, tokens, cx);
+            let right_pane = match pane1 {
+                Some(sec) => render_framed_pane(prefixes[1], sec, false, false, ws, tokens, cx),
+                None => render_empty_split_slot(1, tokens, cx),
+            };
 
-        grid = grid.child(
             div()
+                .flex()
+                .flex_row()
                 .flex_1()
-                .min_w_0()
                 .min_h_0()
-                .child(render_terminal_pane(
-                    TerminalPaneSpec {
-                        id_prefix: prefixes[idx],
-                        session_id: s.id,
-                        title: s.title,
-                        route: s.host_uri,
-                        pqc: s.pqc,
-                        font_size: ws.core.effects.font_size_px,
-                        line_height: ws.core.effects.line_height,
-                        focused,
-                        sessions: ws.core.sessions.clone(),
-                        palette,
-                        selection,
-                        progress: Some(s.progress),
-                        last_command: s.last_error_block,
-                    },
-                    tokens,
-                    cx,
-                )),
-        );
-    }
+                .min_w_0()
+                .w_full()
+                .gap(px(12.0))
+                .child(left_pane)
+                .child(right_pane)
+                .into_any_element()
+        }
+        _ => {
+            // Exact Penpot 02.B asymmetric 3-pane split:
+            // Left 56% full-height primary pane 0; Right flex_1 vertical stack with pane 1 & pane 2.
+            let left_pane = render_framed_pane(prefixes[0], primary, true, false, ws, tokens, cx);
+            let top_right = match pane1 {
+                Some(sec) => render_framed_pane(prefixes[1], sec, false, false, ws, tokens, cx),
+                None => render_empty_split_slot(1, tokens, cx),
+            };
+            let bottom_right = match pane2 {
+                Some(ter) => render_framed_pane(prefixes[2], ter, false, false, ws, tokens, cx),
+                None => render_empty_split_slot(2, tokens, cx),
+            };
 
-    grid.into_any_element()
+            div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .w(relative(0.56))
+                        .h_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(left_pane),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .gap(px(12.0))
+                        .child(top_right)
+                        .child(bottom_right),
+                )
+                .into_any_element()
+        }
+    }
+}
+
+fn render_framed_pane(
+    id_prefix: &'static str,
+    session: TerminalSessionSummary,
+    is_primary: bool,
+    single_pane: bool,
+    ws: &BsshWorkspace,
+    tokens: &PaletteTokens,
+    cx: &mut Context<BsshWorkspace>,
+) -> AnyElement {
+    let sid = session.id;
+    let focused = ws
+        .core
+        .active_session_id()
+        .map_or(is_primary, |aid| aid == sid);
+    let selection = ws
+        .term_selection
+        .filter(|(sel_sid, _, _)| *sel_sid == sid)
+        .map(|(_, start, end)| (start, end));
+
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .w_full()
+        .h_full()
+        .rounded(px(20.0))
+        .overflow_hidden()
+        .shadow(if single_pane {
+            shadow_island()
+        } else {
+            shadow_card()
+        })
+        .child(render_terminal_pane(
+            TerminalPaneSpec {
+                id_prefix,
+                session_id: sid,
+                title: session.title,
+                route: session.host_uri,
+                pqc: session.pqc,
+                font_size: ws.core.effects.font_size_px,
+                line_height: ws.core.effects.line_height,
+                focused,
+                sessions: ws.core.sessions.clone(),
+                palette: ws.core.palette(),
+                selection,
+                progress: Some(session.progress),
+                last_command: session.last_error_block,
+            },
+            tokens,
+            cx,
+        ))
+        .into_any_element()
+}
+
+fn render_empty_split_slot(
+    slot_idx: usize,
+    tokens: &PaletteTokens,
+    cx: &mut Context<BsshWorkspace>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .gap(px(10.0))
+        .rounded(px(20.0))
+        .bg(tokens.card_bg())
+        .border_1()
+        .border_color(tokens.card_border())
+        .shadow(shadow_card())
+        .child(icon("terminal", 18.0, tokens.text_muted))
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(11.0))
+                .text_color(tokens.text_secondary)
+                .child(format!("Split Pane {}", slot_idx + 1)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    tinted_button(
+                        ("focus-slot-shell", slot_idx),
+                        "+ Local Shell",
+                        tokens.accent_sage,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        match this.core.spawn_local_shell("shell") {
+                            Ok(_) => window.focus(&this.focus_handle, cx),
+                            Err(err) => this.push_toast(format!("Failed to open shell: {err}")),
+                        }
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    ghost_button(
+                        ("focus-slot-connect", slot_idx),
+                        "Connect (^K)",
+                        tokens.text_secondary,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.toggle_overlay(OverlayKind::Spotlight);
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    })),
+                ),
+        )
+        .into_any_element()
 }
