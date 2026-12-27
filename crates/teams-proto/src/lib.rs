@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod layout;
+pub mod pqc;
 pub mod wire;
 
 /// Protocol version spoken by this crate. Sent in [`PROTOCOL_HEADER`].
