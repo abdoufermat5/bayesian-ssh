@@ -8,12 +8,16 @@ use std::time::{Duration, Instant};
 pub mod ansible;
 pub mod aws;
 pub mod cloud_providers;
+pub mod discover;
 pub mod docker;
 pub mod gcp;
+pub mod ip_filter;
 pub mod proxmox;
+pub mod secrets;
 pub mod ssh_config;
 pub mod sync;
 pub mod tailscale;
+pub mod tls;
 pub mod vmware;
 
 /// How long a provider command may run before it is killed.
@@ -22,6 +26,38 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// A place connections can be discovered from.
 pub trait InventoryProvider {
     fn fetch(&self, source: &Source) -> Result<Vec<DiscoveredHost>>;
+
+    /// Probe connectivity and return a concise preview summary without mutating
+    /// the local database. Providers can override this for lightweight checks
+    /// (e.g. TLS fingerprint capture on untrusted certs).
+    fn test_connection(&self, source: &Source) -> Result<discover::SourceTestResult> {
+        let hosts = self.fetch(source)?;
+        let node_count = hosts
+            .iter()
+            .filter(|h| {
+                matches!(
+                    h.provider_meta
+                        .as_ref()
+                        .and_then(|m| m.resource_kind.as_deref()),
+                    Some("node" | "esxi")
+                )
+            })
+            .count();
+        let guest_count = hosts.len().saturating_sub(node_count);
+        let cluster_name = hosts
+            .iter()
+            .find_map(|h| h.provider_meta.as_ref().and_then(|m| m.cluster.clone()));
+        Ok(discover::SourceTestResult {
+            ok: true,
+            summary: format!("Discovered {} host(s)", hosts.len()),
+            cluster_name,
+            host_count: hosts.len(),
+            node_count,
+            guest_count,
+            untrusted_cert_fingerprint: None,
+            warnings: Vec::new(),
+        })
+    }
 }
 
 pub fn provider_for(kind: SourceKind) -> Box<dyn InventoryProvider> {
