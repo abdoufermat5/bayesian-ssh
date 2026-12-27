@@ -1,11 +1,15 @@
 //! Live Trust Workbench backend for `bssh-gui-core`.
 //!
-//! Coordinates asynchronous PQC KEX fleet scanning, SSH agent / Kerberos /
-//! OIDC ephemeral SSH CA identity inspection, and local Teams vault +
-//! hash-chained audit verification without blocking UI threads.
+//! Coordinates asynchronous PQC KEX fleet scanning, SSH agent / keypair /
+//! Kerberos / OIDC ephemeral SSH CA identity management, security audits,
+//! and E2E Teams vault unlock, sync, device approval, and audit verification
+//! without blocking UI threads.
 
+mod actions;
 mod probes;
+mod teams_bridge;
 
+pub use actions::{fix_private_key_permissions_in_dir, map_audit_report, validate_ssh_key_name};
 pub use probes::{aggregate_pqc_summary, parse_host_for_pqc_scan, parse_klist_summary};
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13,6 +17,7 @@ use std::time::Duration;
 
 use bayesian_ssh::services::pqc::probe_host_kex;
 use bayesian_ssh::services::ssh_ca::{build_authorize_url, generate_pkce, request_ephemeral_cert};
+use bayesian_ssh::services::teams::crypto::DeviceKeys;
 use chrono::Utc;
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -20,8 +25,9 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use self::probes::{
-    find_local_ssh_pubkey, inspect_oidc_ca_local, inspect_teams_local, load_oidc_ca_config,
-    map_kex_to_badge, probe_kerberos_status, probe_ssh_agent_keys, run_local_audit_verification,
+    KerberosProbeResult, find_local_ssh_pubkey, inspect_oidc_ca_local, inspect_teams_local,
+    load_oidc_ca_config, map_kex_to_badge, probe_kerberos_status, probe_ssh_agent_keys,
+    resolve_ssh_agent_socket, run_local_audit_verification, scan_ssh_keys_detailed,
 };
 use crate::app_core::PqcReadinessSummary;
 use crate::events::{CoreEvent, EventBus, PqcBadge, ToastLevel};
@@ -31,7 +37,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 static TRUST_RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
 
-fn trust_runtime() -> Option<&'static tokio::runtime::Runtime> {
+pub(super) fn trust_runtime() -> Option<&'static tokio::runtime::Runtime> {
     TRUST_RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
@@ -54,24 +60,77 @@ pub struct PqcScanProgress {
     pub last_completed_at: Option<String>,
 }
 
-/// Snapshot of local SSH agent, Kerberos, and OIDC Ephemeral SSH CA identity state.
+/// Detailed metadata for a local SSH keypair discovered under `~/.ssh/`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SshKeyDetail {
+    pub name: String,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub public_key: String,
+    pub public_key_path: String,
+    pub private_key_path: Option<String>,
+    pub private_key_permission: String,
+    pub is_secure: bool,
+}
+
+/// Snapshot of local SSH agent, keypairs, Kerberos, and OIDC Ephemeral SSH CA identity state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AuthIdentitySnapshot {
     pub ssh_agent_keys: Vec<String>,
+    pub ssh_keys_detailed: Vec<SshKeyDetail>,
+    pub agent_socket: Option<String>,
     pub kerberos_principal: Option<String>,
     pub kerberos_valid: bool,
     pub kerberos_detail: String,
+    pub kerberos_tools_available: bool,
+    pub kerberos_suggested_principal: Option<String>,
     pub oidc_ca_configured: bool,
     pub oidc_ca_status: String,
     pub oidc_cert_valid_until: Option<String>,
+}
+
+/// A single finding produced by the local security audit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditFindingItem {
+    pub severity: String,
+    pub title: String,
+    pub description: String,
+    pub remediation: String,
+}
+
+/// Snapshot of the latest local security audit report.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SecurityAuditSnapshot {
+    pub ran: bool,
+    pub score: i32,
+    pub grade: String,
+    pub rating: String,
+    pub critical: usize,
+    pub warning: usize,
+    pub info: usize,
+    pub findings: Vec<AuditFindingItem>,
+    pub last_run_at: Option<String>,
+}
+
+/// A pending teammate device awaiting admin key approval in a Teams vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamsPendingDevice {
+    pub device_id: Uuid,
+    pub label: String,
+    pub fingerprint: String,
+    pub requested_at: String,
 }
 
 /// Snapshot of local Teams E2E vault configuration, sync status, and audit chain verification.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TeamsVaultSnapshot {
     pub configured: bool,
+    pub team_id: Option<Uuid>,
     pub team_name: Option<String>,
     pub server_url: Option<String>,
+    pub unlocked: bool,
+    pub shared_count: usize,
+    pub pending_devices: Vec<TeamsPendingDevice>,
     pub last_sync_status: String,
     pub audit_chain_valid: Option<bool>,
     pub audit_chain_entries: usize,
@@ -84,11 +143,20 @@ pub struct TrustSnapshot {
     pub scan: PqcScanProgress,
     pub auth: AuthIdentitySnapshot,
     pub teams: TeamsVaultSnapshot,
+    pub audit: SecurityAuditSnapshot,
 }
 
-struct TrustInner {
-    bus: EventBus,
-    snapshot: TrustSnapshot,
+pub(super) struct TrustInner {
+    pub(super) bus: EventBus,
+    pub(super) snapshot: TrustSnapshot,
+    pub(super) revision: u64,
+    pub(super) unlocked_teams_key: Option<Arc<DeviceKeys>>,
+}
+
+impl TrustInner {
+    pub(super) fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
 }
 
 /// Completion callback receiving the fleet PQC summary and per-host badges.
@@ -97,7 +165,7 @@ pub type PqcScanCallback = Arc<dyn Fn(PqcReadinessSummary, Vec<(Uuid, PqcBadge)>
 /// Thread-safe handle driving live Trust Workbench background operations.
 #[derive(Clone)]
 pub struct TrustWorkbenchState {
-    inner: Arc<Mutex<TrustInner>>,
+    pub(super) inner: Arc<Mutex<TrustInner>>,
 }
 
 impl TrustWorkbenchState {
@@ -106,16 +174,37 @@ impl TrustWorkbenchState {
             inner: Arc::new(Mutex::new(TrustInner {
                 bus,
                 snapshot: TrustSnapshot::default(),
+                revision: 0,
+                unlocked_teams_key: None,
             })),
         }
     }
 
+    /// Returns a cloned snapshot of all live Trust Workbench panels.
     pub fn snapshot(&self) -> TrustSnapshot {
         self.inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .snapshot
             .clone()
+    }
+
+    /// Monotonic revision counter bumped on every snapshot mutation so UI can poll cleanly.
+    pub fn revision(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .revision
+    }
+
+    pub(super) fn emit_toast(&self, level: ToastLevel, message: String) {
+        let bus = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .bus
+            .clone();
+        bus.emit(CoreEvent::Toast { level, message });
     }
 
     /// Runs a bounded-concurrency (`8` workers) SSH KEX probe across `hosts`,
@@ -138,6 +227,7 @@ impl TrustWorkbenchState {
                 last_error: None,
                 last_completed_at: guard.snapshot.scan.last_completed_at.clone(),
             };
+            guard.bump();
             guard.bus.clone()
         };
 
@@ -211,18 +301,23 @@ impl TrustWorkbenchState {
         });
     }
 
-    /// Inspects SSH agent keys, Kerberos ticket state, and OIDC Ephemeral SSH CA config.
+    /// Inspects SSH agent keys, `~/.ssh` keypairs, Kerberos ticket state, and OIDC SSH CA config.
     pub fn refresh_auth_status(&self) {
         let Some(rt) = trust_runtime() else {
             return;
         };
         let state = self.clone();
         rt.spawn(async move {
-            let ssh_agent_keys = probe_ssh_agent_keys().await;
-            let (kerberos_principal, kerberos_valid, kerberos_detail) =
-                tokio::task::spawn_blocking(probe_kerberos_status)
-                    .await
-                    .unwrap_or_else(|_| (None, false, "Kerberos probe task failed".to_string()));
+            let agent_socket = tokio::task::spawn_blocking(resolve_ssh_agent_socket)
+                .await
+                .unwrap_or(None);
+            let ssh_agent_keys = probe_ssh_agent_keys(agent_socket.as_deref()).await;
+            let ssh_keys_detailed = tokio::task::spawn_blocking(scan_ssh_keys_detailed)
+                .await
+                .unwrap_or_default();
+            let krb = tokio::task::spawn_blocking(probe_kerberos_status)
+                .await
+                .unwrap_or_else(|_| KerberosProbeResult::failed("Kerberos probe task failed"));
             let (oidc_ca_configured, oidc_ca_status, oidc_cert_valid_until) =
                 tokio::task::spawn_blocking(inspect_oidc_ca_local)
                     .await
@@ -231,13 +326,18 @@ impl TrustWorkbenchState {
             let mut guard = state.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.snapshot.auth = AuthIdentitySnapshot {
                 ssh_agent_keys,
-                kerberos_principal,
-                kerberos_valid,
-                kerberos_detail,
+                ssh_keys_detailed,
+                agent_socket,
+                kerberos_principal: krb.principal,
+                kerberos_valid: krb.valid,
+                kerberos_detail: krb.detail,
+                kerberos_tools_available: krb.tools_available,
+                kerberos_suggested_principal: krb.suggested_principal,
                 oidc_ca_configured,
                 oidc_ca_status,
                 oidc_cert_valid_until,
             };
+            guard.bump();
         });
     }
 
@@ -309,14 +409,17 @@ impl TrustWorkbenchState {
                 .await
                 .unwrap_or_default();
             let mut guard = state.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let unlocked = guard.unlocked_teams_key.is_some();
             let prev = &guard.snapshot.teams;
-            let merged = TeamsVaultSnapshot {
-                audit_chain_valid: next.audit_chain_valid.or(prev.audit_chain_valid),
-                audit_chain_entries: if next.audit_chain_entries > 0 {
-                    next.audit_chain_entries
+            guard.snapshot.teams = TeamsVaultSnapshot {
+                unlocked,
+                pending_devices: if unlocked {
+                    prev.pending_devices.clone()
                 } else {
-                    prev.audit_chain_entries
+                    Vec::new()
                 },
+                audit_chain_valid: next.audit_chain_valid.or(prev.audit_chain_valid),
+                audit_chain_entries: next.audit_chain_entries.max(prev.audit_chain_entries),
                 audit_chain_detail: if next.audit_chain_detail.is_empty() {
                     prev.audit_chain_detail.clone()
                 } else {
@@ -324,30 +427,7 @@ impl TrustWorkbenchState {
                 },
                 ..next
             };
-            guard.snapshot.teams = merged;
-        });
-    }
-
-    /// Triggers a background Teams vault sync check and emits a completion toast.
-    pub fn trigger_teams_sync(&self) {
-        let Some(rt) = trust_runtime() else {
-            return;
-        };
-        let state = self.clone();
-        rt.spawn(async move {
-            let local = tokio::task::spawn_blocking(inspect_teams_local)
-                .await
-                .unwrap_or_default();
-            if !local.configured {
-                let msg = "Teams vault not configured — run `bssh teams init` first".to_string();
-                state.set_teams_sync_status(local, msg, ToastLevel::Warning);
-                return;
-            }
-            let status_msg = format!(
-                "Teams vault synced locally ({}) — device keys remain E2E sealed",
-                local.server_url.as_deref().unwrap_or("configured server")
-            );
-            state.set_teams_sync_status(local, status_msg, ToastLevel::Success);
+            guard.bump();
         });
     }
 
@@ -369,6 +449,7 @@ impl TrustWorkbenchState {
                 guard.snapshot.teams.audit_chain_valid = Some(valid);
                 guard.snapshot.teams.audit_chain_entries = entries;
                 guard.snapshot.teams.audit_chain_detail = detail.clone();
+                guard.bump();
                 guard.bus.clone()
             };
             bus.emit(CoreEvent::Toast {
@@ -385,6 +466,7 @@ impl TrustWorkbenchState {
     fn increment_scan_completed(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.snapshot.scan.completed += 1;
+        guard.bump();
     }
 
     fn finish_scan(&self, error: Option<String>) {
@@ -392,6 +474,7 @@ impl TrustWorkbenchState {
         guard.snapshot.scan.running = false;
         guard.snapshot.scan.last_error = error;
         guard.snapshot.scan.last_completed_at = Some(Utc::now().format("%H:%M:%S UTC").to_string());
+        guard.bump();
     }
 
     fn set_oidc_status(
@@ -408,27 +491,12 @@ impl TrustWorkbenchState {
             if valid_until.is_some() {
                 guard.snapshot.auth.oidc_cert_valid_until = valid_until;
             }
+            guard.bump();
             guard.bus.clone()
         };
         bus.emit(CoreEvent::Toast {
             level,
             message: status,
-        });
-    }
-
-    fn set_teams_sync_status(&self, mut next: TeamsVaultSnapshot, msg: String, level: ToastLevel) {
-        next.last_sync_status = msg.clone();
-        let bus = {
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            next.audit_chain_valid = guard.snapshot.teams.audit_chain_valid;
-            next.audit_chain_entries = guard.snapshot.teams.audit_chain_entries;
-            next.audit_chain_detail = guard.snapshot.teams.audit_chain_detail.clone();
-            guard.snapshot.teams = next;
-            guard.bus.clone()
-        };
-        bus.emit(CoreEvent::Toast {
-            level,
-            message: msg,
         });
     }
 }

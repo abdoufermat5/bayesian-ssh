@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -6,18 +6,23 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::database::Database;
-use bayesian_ssh::models::{Connection, Snippet, SnippetRisk, Source, SourceKind, TunnelKind};
+use bayesian_ssh::models::{Snippet, SnippetRisk, Source, SourceKind, TunnelKind};
 use bayesian_ssh::services::ai::synthesis::strip_ansi_escapes;
 use bayesian_ssh::services::inventory::{provider_for, sync};
 use chrono::Utc;
 use uuid::Uuid;
 
+use super::batch_recordings::scan_disk_recordings;
 use super::topology::{
     build_topology_from_connections, connection_to_fleet_item, format_bastion_spec,
     format_tunnel_spec,
 };
-use super::{AppCore, FleetItem, ReplayEntry, SnippetEntry, TunnelEntry, compute_pqc_summary};
+use super::{
+    AppCore, ConnectionInput, FleetItem, ReplayEntry, SessionHistoryItem, SnippetEntry,
+    TunnelEntry, compute_pqc_summary,
+};
 use crate::bayesian::ExtendedBayesianEngine;
+use crate::credentials_live::{self, VaultStatusSnapshot};
 use crate::events::{CoreEvent, PqcBadge, ToastLevel};
 use crate::tunnels_live::{create_saved_tunnel, delete_saved_tunnel};
 
@@ -97,6 +102,8 @@ impl AppCore {
         let t_previews = std::time::Instant::now();
         let mut bayesian = ExtendedBayesianEngine::new();
         let mut replays = Vec::new();
+        let mut session_history = Vec::with_capacity(history.len());
+        let mut seen_cast_paths = HashSet::new();
         for entry in history {
             let uri = conn_uri_by_name
                 .get(&entry.connection_name)
@@ -104,25 +111,43 @@ impl AppCore {
                 .unwrap_or("");
             bayesian.observe_session(&entry.connection_name, uri, None, None, None);
 
+            let entry_id = Uuid::parse_str(&entry.session_id).unwrap_or_else(|_| Uuid::new_v4());
+            let started_at = entry.started_at.format("%Y-%m-%d %H:%M UTC").to_string();
+            let duration_secs = entry
+                .duration
+                .map(|d| d.num_seconds().max(0) as u64)
+                .unwrap_or(0);
+            let rec_path_buf = entry.recording_path.as_ref().map(PathBuf::from);
+            session_history.push(SessionHistoryItem {
+                id: entry_id,
+                host: entry.connection_name.clone(),
+                started_at: started_at.clone(),
+                duration_secs,
+                exit_code: entry.exit_code,
+                recording_path: rec_path_buf.clone(),
+            });
+
             if let Some(recording_path) = entry.recording_path {
                 let rec_path = Path::new(&recording_path);
+                seen_cast_paths.insert(rec_path.to_path_buf());
                 let preview_lines = read_cast_preview_lines(rec_path, MAX_CAST_PREVIEW_LINES);
                 let pqc_signed = Path::new(&format!("{recording_path}.sig")).exists();
-                let duration_secs = entry
-                    .duration
-                    .map(|d| d.num_seconds().max(0) as u64)
-                    .unwrap_or(0);
                 replays.push(ReplayEntry {
-                    id: Uuid::parse_str(&entry.session_id).unwrap_or_else(|_| Uuid::new_v4()),
+                    id: entry_id,
                     host: entry.connection_name,
-                    recorded_at: entry.started_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                    recorded_at: started_at,
                     duration_secs,
                     pqc_signed,
                     preview_lines,
-                    cast_path: Some(PathBuf::from(recording_path)),
+                    cast_path: rec_path_buf,
                 });
             }
         }
+        replays.extend(scan_disk_recordings(
+            &config,
+            &seen_cast_paths,
+            MAX_CAST_PREVIEW_LINES,
+        ));
         tracing::debug!(
             target: "bssh_perf",
             history_query_ms = format_args!("{history_query_ms:.2}"),
@@ -132,6 +157,8 @@ impl AppCore {
             "AppCore::reload_from_db history+replays"
         );
 
+        let conn_ids: Vec<Uuid> = connections.iter().map(|c| c.id).collect();
+        self.vault_status = credentials_live::vault_status(&config, &conn_ids);
         self.topology =
             build_topology_from_connections(&connections, &db_tunnels, default_bastion.as_deref());
         self.fleet = fleet;
@@ -139,6 +166,7 @@ impl AppCore {
         self.tunnels = tunnels;
         self.snippets = snippets;
         self.replays = replays;
+        self.session_history = session_history;
         self.bayesian = bayesian;
     }
 
@@ -147,6 +175,8 @@ impl AppCore {
         self.tunnels.clear();
         self.snippets.clear();
         self.replays.clear();
+        self.session_history.clear();
+        self.vault_status = VaultStatusSnapshot::default();
         self.bayesian = ExtendedBayesianEngine::new();
         self.topology = build_topology_from_connections(&[], &[], None);
         self.pqc_summary = compute_pqc_summary(&self.fleet);
@@ -161,37 +191,15 @@ impl AppCore {
         bastion: Option<String>,
         tags: Vec<String>,
     ) -> Result<FleetItem> {
-        let name = name.trim().to_string();
-        let host = host.trim().to_string();
-        if name.is_empty() {
-            bail!("connection name cannot be empty");
-        }
-        if host.is_empty() {
-            bail!("connection host cannot be empty");
-        }
-        let user = normalize_user(&user);
-        let effective_port = if port == 0 { 22 } else { port };
-
-        let mut conn = Connection::new(name, host, user, effective_port);
-        conn.bastion = bastion
-            .map(|b| b.trim().to_string())
-            .filter(|b| !b.is_empty());
-        conn.tags = tags
-            .into_iter()
-            .filter_map(|t| Connection::normalize_tag(&t))
-            .collect();
-
-        let db = self.open_active_db()?;
-        db.add_connection(&conn)?;
-        self.reload_from_db();
-        self.refresh_workspaces();
-
-        Ok(self
-            .fleet
-            .iter()
-            .find(|item| item.id == conn.id)
-            .cloned()
-            .unwrap_or_else(|| connection_to_fleet_item(&conn, None)))
+        self.create_connection_full(ConnectionInput {
+            name,
+            host,
+            user,
+            port,
+            bastion,
+            tags,
+            ..ConnectionInput::default()
+        })
     }
 
     #[expect(
@@ -208,40 +216,22 @@ impl AppCore {
         bastion: Option<String>,
         tags: Vec<String>,
     ) -> Result<FleetItem> {
-        let name = name.trim().to_string();
-        let host = host.trim().to_string();
-        if name.is_empty() {
-            bail!("connection name cannot be empty");
-        }
-        if host.is_empty() {
-            bail!("connection host cannot be empty");
-        }
-        let db = self.open_active_db()?;
-        let mut conn = db
-            .connection(&id.to_string())?
-            .ok_or_else(|| anyhow!("connection {id} not found"))?;
-        conn.name = name;
-        conn.host = host;
-        conn.user = normalize_user(&user);
-        conn.port = if port == 0 { 22 } else { port };
-        conn.bastion = bastion
-            .map(|b| b.trim().to_string())
-            .filter(|b| !b.is_empty());
-        conn.tags = tags
-            .into_iter()
-            .filter_map(|t| Connection::normalize_tag(&t))
-            .collect();
-
-        db.update_connection(&conn)?;
-        self.reload_from_db();
-        self.refresh_workspaces();
-
-        Ok(self
-            .fleet
-            .iter()
-            .find(|item| item.id == conn.id)
-            .cloned()
-            .unwrap_or_else(|| connection_to_fleet_item(&conn, None)))
+        let existing = self.get_connection(id);
+        self.update_connection_full(
+            id,
+            ConnectionInput {
+                name,
+                host,
+                user,
+                port,
+                key_path: existing.as_ref().and_then(|c| c.key_path.clone()),
+                bastion,
+                bastion_user: existing.as_ref().and_then(|c| c.bastion_user.clone()),
+                tags,
+                forward_agent: existing.as_ref().is_some_and(|c| c.forward_agent),
+                use_kerberos: existing.as_ref().is_some_and(|c| c.use_kerberos),
+            },
+        )
     }
 
     pub fn delete_connection(&mut self, id: Uuid) -> Result<bool> {
@@ -424,7 +414,7 @@ impl AppCore {
     }
 }
 
-fn normalize_user(raw: &str) -> String {
+pub(super) fn normalize_user(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         std::env::var("USER")

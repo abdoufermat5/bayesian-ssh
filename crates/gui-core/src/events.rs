@@ -54,6 +54,7 @@ pub enum OverlayKind {
     Tunnels,
     Snippets,
     PairOps,
+    Shortcuts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

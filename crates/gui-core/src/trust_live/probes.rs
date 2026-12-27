@@ -6,18 +6,20 @@ use std::time::Duration;
 use anyhow::Result;
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::database::Database;
+use bayesian_ssh::services::agent;
 use bayesian_ssh::services::ai::audit as ai_audit;
 use bayesian_ssh::services::kerberos;
 use bayesian_ssh::services::pqc::KexClassification;
 use bayesian_ssh::services::pqc::signature::{
     ChainedAuditEntry, HybridVerifyingKey, verify_audit_chain as verify_pqc_chain,
 };
+use bayesian_ssh::services::security;
 use bayesian_ssh::services::ssh_ca::OidcCaConfig;
 use bayesian_ssh::services::teams::TeamsStore;
 use bayesian_ssh::services::teams::session::{load_identity, local_teams};
 use serde::Deserialize;
 
-use super::TeamsVaultSnapshot;
+use super::{SshKeyDetail, TeamsVaultSnapshot};
 use crate::app_core::PqcReadinessSummary;
 use crate::events::PqcBadge;
 
@@ -27,6 +29,27 @@ const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(2);
 struct PqcAuditChainFile {
     verifying_key: HybridVerifyingKey,
     entries: Vec<ChainedAuditEntry>,
+}
+
+/// Structured result from probing local Kerberos tools and ticket cache.
+pub(super) struct KerberosProbeResult {
+    pub principal: Option<String>,
+    pub valid: bool,
+    pub detail: String,
+    pub tools_available: bool,
+    pub suggested_principal: Option<String>,
+}
+
+impl KerberosProbeResult {
+    pub(super) fn failed(detail: impl Into<String>) -> Self {
+        Self {
+            principal: None,
+            valid: false,
+            detail: detail.into(),
+            tools_available: false,
+            suggested_principal: None,
+        }
+    }
 }
 
 /// Parses a host string or `ssh://user@host:port` URI into `(hostname, port)` for PQC probing.
@@ -150,9 +173,24 @@ pub(super) fn map_kex_to_badge(kex: KexClassification) -> PqcBadge {
     }
 }
 
-pub(super) async fn probe_ssh_agent_keys() -> Vec<String> {
-    let cmd = tokio::process::Command::new("ssh-add").arg("-L").output();
-    let Ok(Ok(output)) = tokio::time::timeout(SUBPROCESS_TIMEOUT, cmd).await else {
+/// Resolves a live SSH agent socket from `SSH_AUTH_SOCK` or well-known local paths.
+pub(super) fn resolve_ssh_agent_socket() -> Option<String> {
+    if let Ok(sock) = std::env::var("SSH_AUTH_SOCK") {
+        let trimmed = sock.trim();
+        if !trimmed.is_empty() && agent::is_valid_socket(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    agent::find_ssh_agent_socket()
+}
+
+pub(super) async fn probe_ssh_agent_keys(agent_socket: Option<&str>) -> Vec<String> {
+    let mut command = tokio::process::Command::new("ssh-add");
+    command.arg("-L");
+    if let Some(sock) = agent_socket {
+        command.env("SSH_AUTH_SOCK", sock);
+    }
+    let Ok(Ok(output)) = tokio::time::timeout(SUBPROCESS_TIMEOUT, command.output()).await else {
         return Vec::new();
     };
     if !output.status.success() {
@@ -166,35 +204,56 @@ pub(super) async fn probe_ssh_agent_keys() -> Vec<String> {
         .collect()
 }
 
-pub(super) fn probe_kerberos_status() -> (Option<String>, bool, String) {
-    match kerberos::status() {
-        Ok(st) if !st.tools_available => (
-            None,
-            false,
-            "Kerberos tools (klist/kinit) unavailable".into(),
-        ),
-        Ok(st) if st.valid => {
-            let principal = st.principal.clone();
-            let detail = match (&principal, st.seconds_remaining) {
-                (Some(p), Some(rem)) if rem > 0 => {
-                    format!("Valid TGT for {p} ({}m left)", rem / 60)
-                }
-                (Some(p), _) => format!("Valid TGT for {p}"),
-                (None, _) => "Valid Kerberos ticket".into(),
-            };
-            (principal, true, detail)
+/// Scans `~/.ssh/*.pub` and returns sorted [`SshKeyDetail`] entries.
+pub(super) fn scan_ssh_keys_detailed() -> Vec<SshKeyDetail> {
+    let mut keys: Vec<SshKeyDetail> = security::scan_ssh_keys()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|k| SshKeyDetail {
+            name: k.name,
+            key_type: k.key_type,
+            fingerprint: k.fingerprint,
+            public_key: k.public_key,
+            public_key_path: k.public_key_path,
+            private_key_path: k.private_key_path,
+            private_key_permission: k.private_key_permission,
+            is_secure: k.is_secure,
+        })
+        .collect();
+    keys.sort_by(|a, b| a.name.cmp(&b.name));
+    keys
+}
+
+pub(super) fn probe_kerberos_status() -> KerberosProbeResult {
+    let st = match kerberos::status() {
+        Ok(st) => st,
+        Err(err) => return KerberosProbeResult::failed(format!("Kerberos check failed: {err}")),
+    };
+    if !st.tools_available {
+        return KerberosProbeResult {
+            suggested_principal: st.suggested_principal,
+            ..KerberosProbeResult::failed("Kerberos tools (klist/kinit) unavailable")
+        };
+    }
+    let detail = if st.valid {
+        match (&st.principal, st.seconds_remaining) {
+            (Some(p), Some(rem)) if rem > 0 => format!("Valid TGT for {p} ({}m left)", rem / 60),
+            (Some(p), _) => format!("Valid TGT for {p}"),
+            (None, _) => "Valid Kerberos ticket".into(),
         }
-        Ok(st) => {
-            let detail = if st.has_ticket {
-                "Kerberos ticket expired".into()
-            } else if let Some(realm) = st.default_realm {
-                format!("No active ticket (realm {realm})")
-            } else {
-                "No active Kerberos ticket".into()
-            };
-            (st.principal, false, detail)
-        }
-        Err(err) => (None, false, format!("Kerberos check failed: {err}")),
+    } else if st.has_ticket {
+        "Kerberos ticket expired".into()
+    } else if let Some(realm) = st.default_realm {
+        format!("No active ticket (realm {realm})")
+    } else {
+        "No active Kerberos ticket".into()
+    };
+    KerberosProbeResult {
+        principal: st.principal,
+        valid: st.valid,
+        detail,
+        tools_available: true,
+        suggested_principal: st.suggested_principal,
     }
 }
 
@@ -205,8 +264,7 @@ fn config_root_dir() -> PathBuf {
 }
 
 pub(super) fn load_oidc_ca_config() -> Option<OidcCaConfig> {
-    let path = config_root_dir().join("oidc-ca.json");
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = std::fs::read_to_string(config_root_dir().join("oidc-ca.json")).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
@@ -216,13 +274,9 @@ pub(super) fn inspect_oidc_ca_local() -> (bool, String, Option<String>) {
         .map(|h| h.join(".ssh"))
         .and_then(|ssh_dir| find_bssh_ca_cert(&ssh_dir));
     match (cfg, cert_found) {
-        (Some(c), Some(cert_path)) => (
+        (Some(c), Some(p)) => (
             true,
-            format!(
-                "Configured ({}) — cert at {}",
-                c.issuer_url,
-                cert_path.display()
-            ),
+            format!("Configured ({}) — cert at {}", c.issuer_url, p.display()),
             None,
         ),
         (Some(c), None) => (
@@ -230,12 +284,9 @@ pub(super) fn inspect_oidc_ca_local() -> (bool, String, Option<String>) {
             format!("Configured ({}) — no cached ephemeral cert", c.issuer_url),
             None,
         ),
-        (None, Some(cert_path)) => (
+        (None, Some(p)) => (
             false,
-            format!(
-                "Cached cert found at {} (no oidc-ca.json)",
-                cert_path.display()
-            ),
+            format!("Cached cert found at {} (no oidc-ca.json)", p.display()),
             None,
         ),
         (None, None) => (false, "OIDC SSH CA not configured".to_string(), None),
@@ -243,8 +294,7 @@ pub(super) fn inspect_oidc_ca_local() -> (bool, String, Option<String>) {
 }
 
 fn find_bssh_ca_cert(ssh_dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(ssh_dir).ok()?;
-    for entry in entries.flatten() {
+    for entry in std::fs::read_dir(ssh_dir).ok()?.flatten() {
         let name = entry.file_name();
         let s = name.to_string_lossy();
         if s.starts_with("bssh-ca-") && s.ends_with(".pub") {
@@ -267,6 +317,20 @@ pub(super) fn find_local_ssh_pubkey() -> Option<String> {
     None
 }
 
+pub(super) fn count_shared_connections(db: &Database) -> usize {
+    let Ok(sources) = local_teams(db) else {
+        return 0;
+    };
+    sources
+        .iter()
+        .map(|(_, src)| {
+            db.connections_for_source(src.id).map_or(0, |rows| {
+                rows.iter().filter(|c| c.stale_since.is_none()).count()
+            })
+        })
+        .sum()
+}
+
 pub(super) fn inspect_teams_local() -> TeamsVaultSnapshot {
     let Ok(cfg) = AppConfig::load(None) else {
         return TeamsVaultSnapshot {
@@ -286,6 +350,10 @@ pub(super) fn inspect_teams_local() -> TeamsVaultSnapshot {
     let team_sources = local_teams(store.database()).unwrap_or_default();
 
     let configured = identity.is_some() || !teams.is_empty();
+    let team_id = team_sources
+        .first()
+        .map(|(id, _)| *id)
+        .or_else(|| teams.first().map(|t| t.team_id));
     let server_url = identity
         .as_ref()
         .map(|i| i.server_url.clone())
@@ -298,6 +366,7 @@ pub(super) fn inspect_teams_local() -> TeamsVaultSnapshot {
                 .first()
                 .map(|t| format!("team-{}", &t.team_id.to_string()[..8]))
         });
+    let shared_count = count_shared_connections(store.database());
     let pending_edits: usize = teams
         .iter()
         .map(|t| store.outbox(t.team_id).map_or(0, |rows| rows.len()))
@@ -312,8 +381,12 @@ pub(super) fn inspect_teams_local() -> TeamsVaultSnapshot {
 
     TeamsVaultSnapshot {
         configured,
+        team_id,
         team_name,
         server_url,
+        unlocked: false,
+        shared_count,
+        pending_devices: Vec::new(),
         last_sync_status,
         audit_chain_valid: None,
         audit_chain_entries: 0,
@@ -322,28 +395,25 @@ pub(super) fn inspect_teams_local() -> TeamsVaultSnapshot {
 }
 
 fn verify_pqc_audit_file(path: &Path) -> Result<(usize, Result<()>)> {
-    let raw = std::fs::read_to_string(path)?;
-    let parsed: PqcAuditChainFile = serde_json::from_str(&raw)?;
+    let parsed: PqcAuditChainFile = serde_json::from_str(&std::fs::read_to_string(path)?)?;
     let count = parsed.entries.len();
-    let verdict = verify_pqc_chain(&parsed.entries, &parsed.verifying_key);
-    Ok((count, verdict))
+    Ok((
+        count,
+        verify_pqc_chain(&parsed.entries, &parsed.verifying_key),
+    ))
 }
 
 pub(super) fn run_local_audit_verification() -> (bool, usize, String) {
     let pqc_path = config_root_dir().join("pqc-audit-chain.json");
     if pqc_path.is_file() {
         return match verify_pqc_audit_file(&pqc_path) {
-            Ok((count, Ok(()))) => (
+            Ok((n, Ok(()))) => (
                 true,
-                count,
-                format!("PQC hybrid audit chain verified ({count} entries)"),
+                n,
+                format!("PQC hybrid audit chain verified ({n} entries)"),
             ),
-            Ok((count, Err(err))) => (
-                false,
-                count,
-                format!("PQC hybrid audit chain INVALID: {err}"),
-            ),
-            Err(err) => (false, 0, format!("Failed to read PQC audit chain: {err}")),
+            Ok((n, Err(e))) => (false, n, format!("PQC hybrid audit chain INVALID: {e}")),
+            Err(e) => (false, 0, format!("Failed to read PQC audit chain: {e}")),
         };
     }
 

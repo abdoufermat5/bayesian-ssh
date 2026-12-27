@@ -365,6 +365,56 @@ impl RemoteSftpState {
             }
         });
     }
+
+    pub fn rename(&self, from: String, to: String) {
+        let (valid_from, valid_to) = match ops::validate_rename_paths(&from, &to) {
+            Ok(paths) => paths,
+            Err(err) => {
+                let bus = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .bus
+                    .clone();
+                bus.emit(CoreEvent::Toast {
+                    level: ToastLevel::Error,
+                    message: format!("Rename failed: {err}"),
+                });
+                return;
+            }
+        };
+        if valid_from == valid_to {
+            return;
+        }
+
+        let (conn, session, bus) = {
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(conn) = guard.connection.clone() else {
+                return;
+            };
+            (conn, guard.session.clone(), guard.bus.clone())
+        };
+
+        let state = self.clone();
+        sftp_runtime().spawn(async move {
+            let cfg = AppConfig::load(None).unwrap_or_default();
+            match ops::rename_with_fallback(session.as_ref(), &cfg, &conn, &valid_from, &valid_to)
+                .await
+            {
+                Ok(()) => {
+                    bus.emit(CoreEvent::Toast {
+                        level: ToastLevel::Success,
+                        message: format!("Renamed {valid_from} -> {valid_to}"),
+                    });
+                    state.refresh();
+                }
+                Err(err) => bus.emit(CoreEvent::Toast {
+                    level: ToastLevel::Error,
+                    message: format!("Rename failed: {err}"),
+                }),
+            }
+        });
+    }
 }
 
 #[cfg(test)]

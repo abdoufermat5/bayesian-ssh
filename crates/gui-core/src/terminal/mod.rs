@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::events::EventBus;
 use crate::events::PqcBadge;
 use crate::osc::{CommandBlock, OscProgress, OscTracker};
+use crate::recorder::LiveSessionRecorder;
 use crate::theme::{RgbaColor, ThemePalette};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +110,7 @@ pub(super) struct ManagerInner {
     pub(super) bus: EventBus,
     pub(super) order: Vec<Uuid>,
     pub(super) sessions: HashMap<Uuid, SessionState>,
+    pub(super) recorder: LiveSessionRecorder,
 }
 
 #[derive(Clone)]
@@ -123,7 +125,16 @@ impl SessionManager {
                 bus,
                 order: Vec::new(),
                 sessions: HashMap::new(),
+                recorder: LiveSessionRecorder::new(),
             })),
         }
+    }
+
+    pub fn set_recorder(&self, recorder: LiveSessionRecorder) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.recorder = recorder;
     }
 }

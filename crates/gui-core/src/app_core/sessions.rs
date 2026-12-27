@@ -2,15 +2,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::services::ai::synthesis::{
     ErrorDiagnosisRequest, ErrorDiagnosisResult, SynthesizedRunbook, diagnose_offline_heuristics,
     parse_asciicast_v2, synthesize_runbook_offline,
 };
+use bayesian_ssh::services::recording::recordings_dir;
 use uuid::Uuid;
 
 use super::{AppCore, ReplayEntry};
 use crate::ai_control::LiveHandoffItem;
 use crate::events::WorkspaceMode;
+use crate::osc::CommandBlock;
 use crate::transports_live::{TransportProtocol, detect_protocol, mux_attach_command};
 
 impl AppCore {
@@ -112,6 +115,9 @@ impl AppCore {
                         let _ = sessions.write_input(id, payload.as_bytes());
                     });
             }
+            if self.settings.terminal.auto_record_sessions && !self.is_session_recording(id) {
+                let _ = self.start_session_recording(id);
+            }
             self.active_session = Some(id);
             self.set_mode(WorkspaceMode::Focus);
             return Ok(id);
@@ -133,48 +139,54 @@ impl AppCore {
         )?;
         self.sessions
             .set_session_workspace(id, self.active_workspace.clone());
+        if self.settings.terminal.auto_record_sessions && !self.is_session_recording(id) {
+            let _ = self.start_session_recording(id);
+        }
         self.active_session = Some(id);
         self.set_mode(WorkspaceMode::Focus);
         Ok(id)
     }
 
-    /// Executes a command across multiple selected fleet hosts by connecting (or reusing)
-    /// sessions and dispatching the command line to each target.
-    pub fn run_batch_command(&mut self, fleet_ids: &[Uuid], command: &str) -> Result<String> {
-        let trimmed = command.trim();
-        if fleet_ids.is_empty() {
-            bail!("select at least one host for batch execution");
-        }
-        if trimmed.is_empty() {
-            bail!("batch command cannot be empty");
-        }
-        let payload = format!("{trimmed}\r");
-        let mut dispatched = 0usize;
-        let mut failed = 0usize;
-        for &fleet_id in fleet_ids {
-            match self.connect_fleet_item(fleet_id) {
-                Ok(session_id) => {
-                    if self.write_session_input(session_id, payload.as_bytes()) {
-                        dispatched += 1;
-                    } else {
-                        failed += 1;
-                    }
-                }
-                Err(_) => failed += 1,
-            }
-        }
-        if dispatched == 0 {
-            bail!("failed to dispatch batch command to any selected host");
-        }
-        Ok(format!(
-            "dispatched to {dispatched}/{} host(s){}",
-            fleet_ids.len(),
-            if failed > 0 {
-                format!(" ({failed} failed)")
-            } else {
-                String::new()
-            }
-        ))
+    pub fn is_session_recording(&self, session_id: Uuid) -> bool {
+        self.recorder.is_recording(session_id)
+    }
+
+    pub fn start_session_recording(&mut self, session_id: Uuid) -> Result<PathBuf> {
+        let dir = AppConfig::load(Some(self.active_workspace.clone()))
+            .map(|cfg| recordings_dir(&cfg))
+            .unwrap_or_else(|_| {
+                dirs::config_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("bayesian-ssh")
+                    .join("recordings")
+            });
+        let host_label = self
+            .sessions
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.title)
+            .unwrap_or_else(|| "session".to_string());
+        let (cols, rows) = self
+            .sessions
+            .grid_dimensions(session_id)
+            .unwrap_or((120, 34));
+        self.recorder
+            .start(session_id, &host_label, cols as u16, rows as u16, &dir)
+    }
+
+    pub fn stop_session_recording(&mut self, session_id: Uuid) -> Option<PathBuf> {
+        let path = self.recorder.stop(session_id)?;
+        self.reload_from_db();
+        Some(path)
+    }
+
+    pub fn search_terminal_lines(&self, session_id: Uuid, query: &str) -> Vec<usize> {
+        self.sessions.search_lines(session_id, query)
+    }
+
+    pub fn last_command_block(&self, session_id: Uuid) -> Option<CommandBlock> {
+        self.sessions.last_command_block(session_id)
     }
 
     /// Accepts an AI `handoff_session` payload: opens or focuses the target host session,

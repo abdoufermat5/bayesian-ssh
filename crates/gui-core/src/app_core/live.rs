@@ -2,10 +2,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use bayesian_ssh::config::AppConfig;
+use bayesian_ssh::database::Database;
 use uuid::Uuid;
 
 use super::AppCore;
-use crate::events::PqcBadge;
+use crate::events::{CoreEvent, PqcBadge, ToastLevel};
 use crate::settings_store;
 
 impl AppCore {
@@ -93,5 +95,51 @@ impl AppCore {
         self.settings.theme = self.theme;
         self.settings.effects = self.effects.clone();
         settings_store::save(&self.settings)
+    }
+
+    /// Copies a local SSH public key to a saved fleet host via non-interactive `ssh-copy-id`.
+    pub fn copy_ssh_key_to_host(&self, pub_key_path: String, host_id: Uuid) {
+        match self
+            .open_active_db()
+            .and_then(|db| db.connection(&host_id.to_string()))
+        {
+            Ok(Some(conn)) => self.trust.copy_key_to_host(pub_key_path, conn),
+            Ok(None) => self.bus.emit(CoreEvent::Toast {
+                level: ToastLevel::Error,
+                message: format!("Host {host_id} not found in active workspace"),
+            }),
+            Err(err) => self.bus.emit(CoreEvent::Toast {
+                level: ToastLevel::Error,
+                message: format!("Failed to load host for ssh-copy-id: {err}"),
+            }),
+        }
+    }
+
+    /// Runs the local security audit against the active workspace configuration and hosts.
+    pub fn run_security_audit(&self) {
+        match AppConfig::load(Some(self.active_workspace.clone())).and_then(|config| {
+            let conns = Database::new(&config)?.list_connections(None, false)?;
+            Ok((config, conns))
+        }) {
+            Ok((config, conns)) => self.trust.run_security_audit(config, conns),
+            Err(err) => self.bus.emit(CoreEvent::Toast {
+                level: ToastLevel::Error,
+                message: format!("Failed to launch security audit: {err}"),
+            }),
+        }
+    }
+
+    /// Tightens insecure local SSH private key permissions to `0600` (Unix) and re-runs audit.
+    pub fn fix_ssh_key_permissions(&self) {
+        match AppConfig::load(Some(self.active_workspace.clone())).and_then(|config| {
+            let conns = Database::new(&config)?.list_connections(None, false)?;
+            Ok((config, conns))
+        }) {
+            Ok((config, conns)) => self.trust.fix_key_permissions(config, conns),
+            Err(err) => self.bus.emit(CoreEvent::Toast {
+                level: ToastLevel::Error,
+                message: format!("Failed to fix SSH key permissions: {err}"),
+            }),
+        }
     }
 }

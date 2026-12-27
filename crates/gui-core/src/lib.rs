@@ -4,11 +4,13 @@ pub mod ai_control;
 pub mod app_core;
 pub mod bayesian;
 pub mod broadcast;
+pub mod credentials_live;
 pub mod events;
 pub mod files;
 pub mod osc;
 pub mod pair_client;
 pub mod pair_ops;
+pub mod recorder;
 pub mod replay_player;
 pub mod settings_store;
 pub mod sftp;
@@ -25,20 +27,26 @@ pub use ai_control::{
     McpClientStatus, PolicySummary, analyze_command_against_policy,
 };
 pub use app_core::{
-    AiProposalItem, AppCore, FleetItem, PqcReadinessSummary, ReplayEntry, SnippetEntry,
-    TunnelEntry, WorkspaceSummary, WorkspaceSwitchImpact,
+    AiProposalItem, AppCore, BatchHostOutput, ConnectionInput, FleetItem, PqcReadinessSummary,
+    ReplayEntry, SessionHistoryItem, SnippetEntry, TunnelEntry, WorkspaceSummary,
+    WorkspaceSwitchImpact,
 };
 pub use bayesian::{ExtendedBayesianEngine, PredictedAction};
 pub use broadcast::{
     BroadcastController, BroadcastDiffEntry, BroadcastDiffSummary, BroadcastTarget,
 };
+pub use credentials_live::VaultStatusSnapshot;
 pub use events::{CoreEvent, EventBus, OverlayKind, PqcBadge, ToastLevel, WorkspaceMode};
 pub use files::{FileEntry, LocalFileBrowser};
 pub use osc::{CommandBlock, OscEvent, OscProgress, OscTracker, ProgressState};
 pub use pair_client::{PairClientConfig, PairClientHandle, PairConnectionStatus};
 pub use pair_ops::{PairOpsSession, PairOpsState, PairPeer, PeerRole};
+pub use recorder::LiveSessionRecorder;
 pub use replay_player::{ReplayMarker, ReplayPlayer};
-pub use settings_store::{DefaultMuxMode, PersistedGuiSettings, PqcPolicySetting};
+pub use settings_store::{
+    DefaultMuxMode, DockItemId, EnabledModules, PersistedGuiSettings, PqcPolicySetting,
+    TerminalBehaviorConfig, WorkspacePreset,
+};
 pub use sftp::{
     RemoteSftpEntry, RemoteSftpSnapshot, RemoteSftpState, TransferDirection, TransferJob,
     TransferStatus,

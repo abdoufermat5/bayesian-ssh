@@ -1,9 +1,13 @@
+mod batch_recordings;
 mod connections;
 mod live;
 mod sessions;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_parity;
 mod topology;
+mod vault_backup;
 mod workspaces;
 
 use std::path::{Path, PathBuf};
@@ -19,10 +23,12 @@ use self::topology::build_topology_from_connections;
 use crate::ai_control::AiControlPlane;
 use crate::bayesian::ExtendedBayesianEngine;
 use crate::broadcast::BroadcastController;
+use crate::credentials_live::VaultStatusSnapshot;
 use crate::events::{CoreEvent, EventBus, OverlayKind, PqcBadge, ToastLevel, WorkspaceMode};
 use crate::files::LocalFileBrowser;
 use crate::pair_client::PairClientHandle;
 use crate::pair_ops::PairOpsSession;
+use crate::recorder::LiveSessionRecorder;
 use crate::replay_player::ReplayPlayer;
 use crate::settings_store::{self, PersistedGuiSettings};
 use crate::sftp::RemoteSftpState;
@@ -34,6 +40,37 @@ use crate::trust_live::TrustWorkbenchState;
 use crate::tunnels_live::LiveTunnelManager;
 
 pub(super) type PendingPqcResult = Arc<Mutex<Option<(PqcReadinessSummary, Vec<(Uuid, PqcBadge)>)>>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConnectionInput {
+    pub name: String,
+    pub host: String,
+    pub user: String,
+    pub port: u16,
+    pub key_path: Option<String>,
+    pub bastion: Option<String>,
+    pub bastion_user: Option<String>,
+    pub tags: Vec<String>,
+    pub forward_agent: bool,
+    pub use_kerberos: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchHostOutput {
+    pub host_name: String,
+    pub success: bool,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHistoryItem {
+    pub id: Uuid,
+    pub host: String,
+    pub started_at: String,
+    pub duration_secs: u64,
+    pub exit_code: Option<i32>,
+    pub recording_path: Option<PathBuf>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetItem {
@@ -178,6 +215,10 @@ pub struct AppCore {
     pub tunnels: Vec<TunnelEntry>,
     pub snippets: Vec<SnippetEntry>,
     pub local_ssh_keys: Vec<(String, String)>,
+    pub vault_status: VaultStatusSnapshot,
+    pub recorder: LiveSessionRecorder,
+    pub last_batch_results: Vec<BatchHostOutput>,
+    pub session_history: Vec<SessionHistoryItem>,
     pub(super) active_session: Option<Uuid>,
     pub(super) broadcast_active: bool,
     pub(super) pending_pqc_result: PendingPqcResult,
@@ -191,6 +232,8 @@ impl AppCore {
         let theme = settings.theme;
         let effects = settings.effects.clone();
         let sessions = SessionManager::new(bus.clone());
+        let recorder = LiveSessionRecorder::new();
+        sessions.set_recorder(recorder.clone());
         let remote_sftp = RemoteSftpState::new(bus.clone());
         let live_tunnels = LiveTunnelManager::new(bus.clone());
         let transports = ExternalTransportRegistry::with_bus(bus.clone());
@@ -230,6 +273,10 @@ impl AppCore {
             tunnels: Vec::new(),
             snippets: Vec::new(),
             local_ssh_keys: Vec::new(),
+            vault_status: VaultStatusSnapshot::default(),
+            recorder,
+            last_batch_results: Vec::new(),
+            session_history: Vec::new(),
             active_session: None,
             broadcast_active: false,
             pending_pqc_result: Arc::new(Mutex::new(None)),

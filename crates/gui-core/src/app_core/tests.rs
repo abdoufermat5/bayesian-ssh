@@ -12,10 +12,12 @@ use super::{
 use crate::ai_control::AiControlPlane;
 use crate::bayesian::ExtendedBayesianEngine;
 use crate::broadcast::BroadcastController;
+use crate::credentials_live::VaultStatusSnapshot;
 use crate::events::{EventBus, OverlayKind, PqcBadge, WorkspaceMode};
 use crate::files::LocalFileBrowser;
 use crate::pair_client::PairClientHandle;
 use crate::pair_ops::PairOpsSession;
+use crate::recorder::LiveSessionRecorder;
 use crate::replay_player::ReplayPlayer;
 use crate::settings_store::PersistedGuiSettings;
 use crate::sftp::RemoteSftpState;
@@ -27,9 +29,11 @@ use crate::trust_live::TrustWorkbenchState;
 use crate::tunnels_live::LiveTunnelManager;
 
 impl AppCore {
-    fn with_test_fixtures() -> Self {
+    pub(super) fn with_test_fixtures() -> Self {
         let bus = EventBus::new();
         let sessions = SessionManager::new(bus.clone());
+        let recorder = LiveSessionRecorder::new();
+        sessions.set_recorder(recorder.clone());
         let remote_sftp = RemoteSftpState::new(bus.clone());
         let live_tunnels = LiveTunnelManager::new(bus.clone());
         let transports = ExternalTransportRegistry::with_bus(bus.clone());
@@ -218,6 +222,10 @@ impl AppCore {
             tunnels,
             snippets: Vec::new(),
             local_ssh_keys: Vec::new(),
+            vault_status: VaultStatusSnapshot::default(),
+            recorder,
+            last_batch_results: Vec::new(),
+            session_history: Vec::new(),
             active_session: Some(db_session),
             broadcast_active: false,
             pending_pqc_result: Arc::new(Mutex::new(None)),

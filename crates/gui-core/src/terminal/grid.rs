@@ -14,7 +14,7 @@ use super::{
     palette_cache_key,
 };
 use crate::events::CoreEvent;
-use crate::osc::OscEvent;
+use crate::osc::{CommandBlock, OscEvent};
 use crate::theme::{RgbaColor, ThemePalette};
 
 impl SessionManager {
@@ -22,12 +22,13 @@ impl SessionManager {
         if bytes.is_empty() {
             return;
         }
-        let (bus, finished_blocks) = {
+        let (bus, recorder, finished_blocks) = {
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let bus = guard.bus.clone();
+            let recorder = guard.recorder.clone();
             let mut finished = Vec::new();
             if let Some(session) = guard.sessions.get_mut(&id) {
                 for ev in session.osc.feed_bytes(bytes) {
@@ -41,8 +42,10 @@ impl SessionManager {
             } else {
                 return;
             }
-            (bus, finished)
+            (bus, recorder, finished)
         };
+
+        recorder.record_output(id, bytes);
 
         // Emit dirty-signal without cloning raw PTY byte buffers on every read chunk.
         bus.emit(CoreEvent::SessionOutput {
@@ -316,6 +319,57 @@ impl SessionManager {
         if let Some(session) = guard.sessions.get_mut(&id) {
             session.popped_out = popped;
         }
+    }
+
+    pub fn last_command_block(&self, id: Uuid) -> Option<CommandBlock> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .sessions
+            .get(&id)
+            .and_then(|s| s.osc.blocks().last().cloned())
+    }
+
+    pub fn search_lines(&self, id: Uuid, query: &str) -> Vec<usize> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(session) = guard.sessions.get(&id) else {
+            return Vec::new();
+        };
+        let grid = session.term.grid();
+        let cols = grid.columns();
+        let rows = grid.screen_lines();
+        if cols == 0 || rows == 0 {
+            return Vec::new();
+        }
+        let display_offset = grid.display_offset() as i32;
+        let mut matches = Vec::new();
+        let mut line_buf = String::with_capacity(cols);
+        for row in 0..rows {
+            let line_idx = Line(row as i32 - display_offset);
+            line_buf.clear();
+            for col in 0..cols {
+                let cell = &grid[line_idx][Column(col)];
+                if !cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    line_buf.push(cell.c);
+                }
+            }
+            if line_buf.to_ascii_lowercase().contains(&needle) {
+                matches.push(row);
+            }
+        }
+        matches
     }
 }
 

@@ -104,18 +104,21 @@ impl SessionManager {
                         Err(_) => break,
                     }
                 }
-                let exit_code = {
+                let (exit_code, recorder) = {
                     let mut guard = manager
                         .inner
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard
+                    let recorder = guard.recorder.clone();
+                    let exit_code = guard
                         .sessions
                         .get_mut(&id)
                         .and_then(|s| s.pty.as_mut())
                         .and_then(|pty| pty.child.wait().ok())
-                        .map(|status| status.exit_code() as i32)
+                        .map(|status| status.exit_code() as i32);
+                    (exit_code, recorder)
                 };
+                let _ = recorder.stop(id);
                 bus.emit(CoreEvent::SessionExited {
                     session_id: id,
                     exit_code,
@@ -232,18 +235,21 @@ impl SessionManager {
                         Err(_) => break,
                     }
                 }
-                let exit_code = {
+                let (exit_code, recorder) = {
                     let mut guard = manager
                         .inner
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard
+                    let recorder = guard.recorder.clone();
+                    let exit_code = guard
                         .sessions
                         .get_mut(&id)
                         .and_then(|s| s.pty.as_mut())
                         .and_then(|pty| pty.child.wait().ok())
-                        .map(|status| status.exit_code() as i32)
+                        .map(|status| status.exit_code() as i32);
+                    (exit_code, recorder)
                 };
+                let _ = recorder.stop(id);
                 bus.emit(CoreEvent::SessionExited {
                     session_id: id,
                     exit_code,
@@ -329,14 +335,16 @@ impl SessionManager {
     }
 
     pub fn close_session(&self, id: Uuid) {
-        let removed = {
+        let (removed, recorder) = {
             let mut guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.order.retain(|sid| *sid != id);
-            guard.sessions.remove(&id)
+            let recorder = guard.recorder.clone();
+            (guard.sessions.remove(&id), recorder)
         };
+        let _ = recorder.stop(id);
         if let Some(mut session) = removed
             && let Some(mut pty) = session.pty.take()
         {

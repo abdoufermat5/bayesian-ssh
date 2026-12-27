@@ -118,6 +118,35 @@ pub(super) async fn delete_with_fallback(
     }
 }
 
+pub(super) fn validate_rename_paths(from: &str, to: &str) -> Result<(String, String)> {
+    let valid_from = sftp_shared::validate_remote_path(from, false).map_err(|e| anyhow!(e))?;
+    let valid_to = sftp_shared::validate_remote_path(to, false).map_err(|e| anyhow!(e))?;
+    Ok((valid_from.to_string(), valid_to.to_string()))
+}
+
+pub(super) async fn rename_with_fallback(
+    session: Option<&Arc<dyn SftpSession>>,
+    cfg: &AppConfig,
+    conn: &Connection,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    let (valid_from, valid_to) = validate_rename_paths(from, to)?;
+    if valid_from == valid_to {
+        return Ok(());
+    }
+    if let Some(sftp) = session {
+        tokio::time::timeout(SFTP_OP_TIMEOUT, sftp.rename(&valid_from, &valid_to))
+            .await
+            .map_err(|_| anyhow!("Remote rename timed out"))?
+            .map_err(|e| anyhow!(e))
+    } else {
+        sftp_shared::rename_remote_entry(cfg, &conn.name, &valid_from, &valid_to)
+            .await
+            .map_err(|e| anyhow!(e))
+    }
+}
+
 pub(super) async fn stream_upload_native(
     sftp: Arc<dyn SftpSession>,
     local_path: &Path,
@@ -325,4 +354,24 @@ fn format_unix_timestamp(ts: Option<i64>) -> String {
     ts.and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0))
         .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "-".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_rename_paths_rejects_empty_control_and_protected() {
+        assert!(validate_rename_paths("", "/tmp/b").is_err());
+        assert!(validate_rename_paths("/tmp/a", "   ").is_err());
+        assert!(validate_rename_paths("/tmp/a\nb", "/tmp/c").is_err());
+        assert!(validate_rename_paths("/", "/tmp/root").is_err());
+        assert!(validate_rename_paths("/tmp/a", "~").is_err());
+        assert!(validate_rename_paths("/tmp/..", "/tmp/b").is_err());
+
+        let (from, to) =
+            validate_rename_paths(" /var/log/a.txt ", "/var/log/b.txt").expect("valid paths");
+        assert_eq!(from, "/var/log/a.txt");
+        assert_eq!(to, "/var/log/b.txt");
+    }
 }
