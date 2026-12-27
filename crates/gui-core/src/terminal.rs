@@ -5,7 +5,7 @@ use std::thread;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::Config;
 use alacritty_terminal::term::cell::Flags;
@@ -477,6 +477,95 @@ impl SessionManager {
         Ok(())
     }
 
+    pub fn scroll_display(&self, id: Uuid, delta_lines: i32) {
+        let bus = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(session) = guard.sessions.get_mut(&id) {
+                session.term.scroll_display(Scroll::Delta(delta_lines));
+                Some(guard.bus.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(bus) = bus {
+            bus.emit(CoreEvent::SessionOutput {
+                session_id: id,
+                bytes: Vec::new(),
+            });
+        }
+    }
+
+    pub fn grid_dimensions(&self, id: Uuid) -> Option<(usize, usize)> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = guard.sessions.get(&id)?;
+        Some((session.term.columns(), session.term.screen_lines()))
+    }
+
+    pub fn extract_text(&self, id: Uuid, start: (usize, usize), end: (usize, usize)) -> String {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(session) = guard.sessions.get(&id) else {
+            return String::new();
+        };
+        let grid = session.term.grid();
+        let cols = grid.columns();
+        let rows = grid.screen_lines();
+        if cols == 0 || rows == 0 {
+            return String::new();
+        }
+
+        let ((start_col, start_row), (end_col, end_row)) =
+            if start.1 > end.1 || (start.1 == end.1 && start.0 > end.0) {
+                (end, start)
+            } else {
+                (start, end)
+            };
+
+        let max_col = cols.saturating_sub(1);
+        let max_row = rows.saturating_sub(1);
+        let start_row = start_row.min(max_row);
+        let end_row = end_row.min(max_row);
+        let display_offset = grid.display_offset() as i32;
+
+        let mut lines = Vec::with_capacity(end_row - start_row + 1);
+        for row in start_row..=end_row {
+            let line_idx = Line(row as i32 - display_offset);
+            let col_start = if row == start_row {
+                start_col.min(max_col)
+            } else {
+                0
+            };
+            let col_end = if row == end_row {
+                end_col.min(max_col)
+            } else {
+                max_col
+            };
+            let mut text = String::new();
+            if col_start <= col_end {
+                for col in col_start..=col_end {
+                    let cell = &grid[line_idx][Column(col)];
+                    if !cell
+                        .flags
+                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                    {
+                        text.push(cell.c);
+                    }
+                }
+            }
+            lines.push(text.trim_end_matches(' ').to_string());
+        }
+
+        lines.join("\n")
+    }
+
     pub fn snapshot_grid(&self, id: Uuid, palette: &ThemePalette) -> Option<TerminalGridSnapshot> {
         let guard = self
             .inner
@@ -736,5 +825,44 @@ mod tests {
         let err = sessions[0].last_error_block.as_ref().expect("error block");
         assert_eq!(err.command, "pg_ctl status");
         assert_eq!(err.exit_code, Some(3));
+    }
+
+    #[test]
+    fn scroll_display_and_extract_text() {
+        let bus = EventBus::new();
+        let mut rx = bus.subscribe();
+        let mgr = SessionManager::new(bus);
+        let id = mgr.open_virtual_session(
+            "scroll-test".into(),
+            "local://shell".into(),
+            PqcBadge::Unknown,
+            false,
+            40,
+            5,
+            "line-00\r\nline-01\r\nline-02\r\nline-03\r\nline-04\r\nline-05\r\nline-06\r\nline-07",
+        );
+
+        assert_eq!(mgr.grid_dimensions(id), Some((40, 5)));
+
+        // Live viewport shows the last 5 lines: line-03 .. line-07.
+        let extracted = mgr.extract_text(id, (0, 0), (6, 1));
+        assert_eq!(extracted, "line-03\nline-04");
+        // Reversed coordinates should normalize identically.
+        let reversed = mgr.extract_text(id, (6, 1), (0, 0));
+        assert_eq!(reversed, "line-03\nline-04");
+
+        // Scroll up 3 lines into scrollback history so line-00 becomes visible at row 0.
+        mgr.scroll_display(id, 3);
+        let event = rx.try_recv().expect("scroll emits session output event");
+        assert!(matches!(
+            event,
+            CoreEvent::SessionOutput { session_id, bytes } if session_id == id && bytes.is_empty()
+        ));
+
+        let palette = ThemeId::AetherNight.palette();
+        let scrolled = mgr.snapshot_grid(id, &palette).expect("scrolled snapshot");
+        let first_row: String = scrolled.lines[0].iter().map(|c| c.ch).collect();
+        assert!(first_row.starts_with("line-00"), "got: {first_row:?}");
+        assert_eq!(mgr.extract_text(id, (0, 0), (6, 0)), "line-00");
     }
 }

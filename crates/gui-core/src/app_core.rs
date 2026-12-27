@@ -1,11 +1,15 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::database::Database;
+use bayesian_ssh::models::{Connection, Snippet, SnippetRisk, Tunnel, TunnelKind};
 use bayesian_ssh::services::ai::synthesis::{
     ErrorDiagnosisRequest, ErrorDiagnosisResult, SynthesizedRunbook, diagnose_offline_heuristics,
-    parse_asciicast_v2, synthesize_runbook_offline,
+    parse_asciicast_v2, strip_ansi_escapes, synthesize_runbook_offline,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -13,10 +17,14 @@ use uuid::Uuid;
 use crate::bayesian::ExtendedBayesianEngine;
 use crate::broadcast::BroadcastController;
 use crate::events::{CoreEvent, EventBus, OverlayKind, PqcBadge, ToastLevel, WorkspaceMode};
+use crate::files::LocalFileBrowser;
 use crate::pair_ops::PairOpsSession;
 use crate::terminal::SessionManager;
 use crate::theme::{GpuEffectsConfig, ThemeId, ThemePalette};
-use crate::topology::TopologyGraph;
+use crate::topology::{EdgeKind, NodeKind, TopologyGraph, TopologyNode};
+
+const MAX_CAST_PREVIEW_BYTES: u64 = 128 * 1024;
+const MAX_CAST_PREVIEW_LINES: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetItem {
@@ -90,6 +98,7 @@ pub struct AppCore {
     pub broadcast: BroadcastController,
     pub bayesian: ExtendedBayesianEngine,
     pub pair_ops: PairOpsSession,
+    pub local_files: LocalFileBrowser,
     pub fleet: Vec<FleetItem>,
     pub pqc_summary: PqcReadinessSummary,
     pub ai_proposals: Vec<AiProposalItem>,
@@ -104,191 +113,232 @@ impl AppCore {
     pub fn bootstrap() -> Self {
         let bus = EventBus::new();
         let sessions = SessionManager::new(bus.clone());
-        let topology = TopologyGraph::seed_sample_fleet();
-        let mut bayesian = ExtendedBayesianEngine::new();
-        bayesian.seed_defaults();
-
-        let pq_hybrid = PqcBadge::PostQuantum {
-            algorithm: "mlkem768x25519-sha256".to_string(),
-        };
-        let classical = PqcBadge::Classical {
-            algorithm: "curve25519-sha256".to_string(),
-        };
-
-        let db_session = sessions.open_virtual_session(
-            "prod-db-01".to_string(),
-            "ssh://pg@prod-db-01.internal:22".to_string(),
-            pq_hybrid.clone(),
-            true,
-            100,
-            28,
-            concat!(
-                "\x1b]7;file://prod-db-01/var/lib/postgresql\x07",
-                "bssh mux v3.0.0-alpha.1 | PQC mlkem768x25519-sha256 | route: local -> bastion-eu -> prod-db-01\r\n",
-                "PostgreSQL 16.4 primary · WAL lag 0.02ms · 14 active backends\r\n",
-                "pg@prod-db-01:/var/lib/postgresql$ "
-            ),
-        );
-        let bastion_session = sessions.open_virtual_session(
-            "bastion-eu".to_string(),
-            "ssh://ops@bastion-eu.internal:22".to_string(),
-            pq_hybrid.clone(),
-            false,
-            100,
-            28,
-            concat!(
-                "\x1b]7;file://bastion-eu/etc/ssh\x07",
-                "bssh mux v3.0.0-alpha.1 | PQC mlkem768x25519-sha256 | direct edge jump host\r\n",
-                "OpenSSH 9.9p1 · 6 active mux channels · load 0.18\r\n",
-                "ops@bastion-eu:/etc/ssh$ "
-            ),
-        );
-        let k8s_session = sessions.open_virtual_session(
-            "k8s/gateway".to_string(),
-            "k8s://prod/gateway".to_string(),
-            pq_hybrid.clone(),
-            true,
-            100,
-            28,
-            concat!(
-                "\x1b]7;file://k8s-gateway/app\x07",
-                "k8s exec pod/gateway-7d9c4b (ns: prod) | PQC relay verified\r\n",
-                "Envoy 1.31 ready · p99 11.4ms · 0 restarts\r\n",
-                "app@gateway:/app$ "
-            ),
-        );
-
-        let mut broadcast = BroadcastController::new();
-        broadcast.add_target(bastion_session, "bastion-eu", false);
-        broadcast.add_target(db_session, "prod-db-01", true);
-        broadcast.add_target(k8s_session, "k8s/gateway", true);
-
-        let mut pair_ops = PairOpsSession::default();
-        let peer_id = Uuid::new_v4();
-        pair_ops.add_peer(peer_id, "sre-standby", true);
-
-        let mut fleet = seed_fleet(pq_hybrid, classical);
-        merge_database_connections(&mut fleet);
-        let pqc_summary = compute_pqc_summary(&fleet);
-
-        let ai_proposals = vec![
-            AiProposalItem {
-                id: Uuid::new_v4(),
-                host: "prod-db-01".into(),
-                command: "ALTER SYSTEM SET max_wal_size = '4GB'; SELECT pg_reload_conf();".into(),
-                reason: "Checkpoint spikes detected during bulk ingest window".into(),
-                diff_preview: "- max_wal_size = 1GB\n+ max_wal_size = 4GB".into(),
-                risk_level: "medium".into(),
-                approved: None,
-            },
-            AiProposalItem {
-                id: Uuid::new_v4(),
-                host: "pve-lxc-104".into(),
-                command: "sed -i 's/curve25519/mlkem768x25519/' /etc/ssh/sshd_config && sshd -t"
-                    .into(),
-                reason: "Upgrade classical SSH host to hybrid post-quantum KEX".into(),
-                diff_preview:
-                    "- KexAlgorithms curve25519-sha256\n+ KexAlgorithms mlkem768x25519-sha256"
-                        .into(),
-                risk_level: "low".into(),
-                approved: None,
-            },
-        ];
-
-        let replays = vec![
-            ReplayEntry {
-                id: Uuid::new_v4(),
-                host: "prod-db-01".into(),
-                recorded_at: "2026-12-26 22:14 UTC".into(),
-                duration_secs: 412,
-                pqc_signed: true,
-                preview_lines: vec![
-                    "$ pg_stat_activity --watch".into(),
-                    "idle_in_transaction: 0 | active: 14".into(),
-                    "$ VACUUM (ANALYZE) events;".into(),
-                ],
-            },
-            ReplayEntry {
-                id: Uuid::new_v4(),
-                host: "bastion-eu".into(),
-                recorded_at: "2026-12-26 18:02 UTC".into(),
-                duration_secs: 185,
-                pqc_signed: true,
-                preview_lines: vec![
-                    "$ sshd -T | grep kexalgorithms".into(),
-                    "kexalgorithms mlkem768x25519-sha256".into(),
-                ],
-            },
-        ];
-
-        let tunnels = vec![
-            TunnelEntry {
-                id: Uuid::new_v4(),
-                name: "Postgres Primary".into(),
-                spec: "-L 5432:127.0.0.1:5432".into(),
-                host: "prod-db-01".into(),
-                active: true,
-            },
-            TunnelEntry {
-                id: Uuid::new_v4(),
-                name: "EU SOCKS5".into(),
-                spec: "-D 1080".into(),
-                host: "bastion-eu".into(),
-                active: false,
-            },
-            TunnelEntry {
-                id: Uuid::new_v4(),
-                name: "K8s Gateway".into(),
-                spec: "-L 8443:127.0.0.1:443".into(),
-                host: "k8s/gateway".into(),
-                active: true,
-            },
-        ];
-
-        let snippets = vec![
-            SnippetEntry {
-                id: Uuid::new_v4(),
-                name: "Active Postgres Queries".into(),
-                command: "psql -c \"SELECT pid, state, query FROM pg_stat_activity WHERE state != 'idle';\"".into(),
-                risk: "safe".into(),
-                tags: vec!["postgres".into(), "readonly".into()],
-            },
-            SnippetEntry {
-                id: Uuid::new_v4(),
-                name: "Audit SSH KEX".into(),
-                command: "sshd -T | grep -i kexalgorithms".into(),
-                risk: "safe".into(),
-                tags: vec!["pqc".into(), "security".into()],
-            },
-            SnippetEntry {
-                id: Uuid::new_v4(),
-                name: "Restart Edge Gateway".into(),
-                command: "kubectl rollout restart deploy/gateway -n prod".into(),
-                risk: "elevated".into(),
-                tags: vec!["k8s".into(), "prod".into()],
-            },
-        ];
-
-        Self {
+        let mut core = Self {
             bus,
             theme: ThemeId::default(),
             effects: GpuEffectsConfig::default(),
             mode: WorkspaceMode::Focus,
             overlay: OverlayKind::None,
             sessions,
-            topology,
-            broadcast,
-            bayesian,
-            pair_ops,
-            fleet,
-            pqc_summary,
-            ai_proposals,
-            replays,
-            tunnels,
-            snippets,
-            active_session: Some(db_session),
+            topology: build_topology_from_connections(&[], &[]),
+            broadcast: BroadcastController::new(),
+            bayesian: ExtendedBayesianEngine::new(),
+            pair_ops: PairOpsSession::default(),
+            local_files: LocalFileBrowser::new(),
+            fleet: Vec::new(),
+            pqc_summary: compute_pqc_summary(&[]),
+            ai_proposals: Vec::new(),
+            replays: Vec::new(),
+            tunnels: Vec::new(),
+            snippets: Vec::new(),
+            active_session: None,
             broadcast_active: false,
+        };
+        core.reload_from_db();
+        core
+    }
+
+    pub fn reload_from_db(&mut self) {
+        let Ok(db) = open_db() else {
+            self.fleet.clear();
+            self.tunnels.clear();
+            self.snippets.clear();
+            self.replays.clear();
+            self.bayesian = ExtendedBayesianEngine::new();
+            self.topology = build_topology_from_connections(&[], &[]);
+            self.pqc_summary = compute_pqc_summary(&self.fleet);
+            return;
+        };
+
+        let connections = db.list_connections(None, false).unwrap_or_default();
+        let mut conn_name_by_id = HashMap::with_capacity(connections.len());
+        let mut conn_uri_by_name = HashMap::with_capacity(connections.len());
+        let mut fleet = Vec::with_capacity(connections.len());
+
+        for conn in &connections {
+            let item = connection_to_fleet_item(conn);
+            conn_name_by_id.insert(conn.id, conn.name.clone());
+            conn_uri_by_name.insert(conn.name.clone(), item.host_uri.clone());
+            fleet.push(item);
         }
+
+        let prev_active_tunnels: HashSet<Uuid> = self
+            .tunnels
+            .iter()
+            .filter(|t| t.active)
+            .map(|t| t.id)
+            .collect();
+        let db_tunnels = db.list_tunnels().unwrap_or_default();
+        let tunnels = db_tunnels
+            .iter()
+            .map(|t| TunnelEntry {
+                id: t.id,
+                name: t.name.clone(),
+                spec: format_tunnel_spec(t),
+                host: conn_name_by_id
+                    .get(&t.connection_id)
+                    .cloned()
+                    .unwrap_or_else(|| t.connection_id.to_string()),
+                active: prev_active_tunnels.contains(&t.id),
+            })
+            .collect();
+
+        let snippets = db
+            .list_snippets()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| SnippetEntry {
+                id: s.id,
+                name: s.name,
+                command: s.body,
+                risk: s.risk.as_str().to_string(),
+                tags: s.tags,
+            })
+            .collect();
+
+        let history = db
+            .session_history(None, 50, None, false)
+            .unwrap_or_default();
+        let mut bayesian = ExtendedBayesianEngine::new();
+        let mut replays = Vec::new();
+        for entry in history {
+            let uri = conn_uri_by_name
+                .get(&entry.connection_name)
+                .map(String::as_str)
+                .unwrap_or("");
+            bayesian.observe_session(&entry.connection_name, uri, None, None, None);
+
+            if let Some(recording_path) = entry.recording_path {
+                let rec_path = Path::new(&recording_path);
+                let preview_lines = read_cast_preview_lines(rec_path, MAX_CAST_PREVIEW_LINES);
+                let pqc_signed = Path::new(&format!("{recording_path}.sig")).exists();
+                let duration_secs = entry
+                    .duration
+                    .map(|d| d.num_seconds().max(0) as u64)
+                    .unwrap_or(0);
+                replays.push(ReplayEntry {
+                    id: Uuid::parse_str(&entry.session_id).unwrap_or_else(|_| Uuid::new_v4()),
+                    host: entry.connection_name,
+                    recorded_at: entry.started_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                    duration_secs,
+                    pqc_signed,
+                    preview_lines,
+                });
+            }
+        }
+
+        self.topology = build_topology_from_connections(&connections, &db_tunnels);
+        self.fleet = fleet;
+        self.pqc_summary = compute_pqc_summary(&self.fleet);
+        self.tunnels = tunnels;
+        self.snippets = snippets;
+        self.replays = replays;
+        self.bayesian = bayesian;
+    }
+
+    pub fn create_connection(
+        &mut self,
+        name: String,
+        host: String,
+        user: String,
+        port: u16,
+        bastion: Option<String>,
+        tags: Vec<String>,
+    ) -> Result<FleetItem> {
+        let name = name.trim().to_string();
+        let host = host.trim().to_string();
+        if name.is_empty() {
+            bail!("connection name cannot be empty");
+        }
+        if host.is_empty() {
+            bail!("connection host cannot be empty");
+        }
+        let user = {
+            let trimmed = user.trim();
+            if trimmed.is_empty() {
+                std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .unwrap_or_else(|_| "root".to_string())
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let effective_port = if port == 0 { 22 } else { port };
+
+        let mut conn = Connection::new(name, host, user, effective_port);
+        conn.bastion = bastion
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty());
+        conn.tags = tags
+            .into_iter()
+            .filter_map(|t| Connection::normalize_tag(&t))
+            .collect();
+
+        let db = open_db()?;
+        db.add_connection(&conn)?;
+        self.reload_from_db();
+
+        Ok(self
+            .fleet
+            .iter()
+            .find(|item| item.id == conn.id)
+            .cloned()
+            .unwrap_or_else(|| connection_to_fleet_item(&conn)))
+    }
+
+    pub fn delete_connection(&mut self, id: Uuid) -> Result<bool> {
+        let db = open_db()?;
+        let removed = db.remove_connection(&id.to_string())?;
+        self.reload_from_db();
+        Ok(removed)
+    }
+
+    pub fn create_snippet(
+        &mut self,
+        name: String,
+        command: String,
+        tags: Vec<String>,
+    ) -> Result<()> {
+        let name = name.trim().to_string();
+        let command = command.trim().to_string();
+        if name.is_empty() {
+            bail!("snippet name cannot be empty");
+        }
+        if command.is_empty() {
+            bail!("snippet command cannot be empty");
+        }
+        let cleaned_tags = tags
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+
+        let snippet = Snippet::new(
+            name,
+            command,
+            None,
+            Vec::new(),
+            cleaned_tags,
+            SnippetRisk::Readonly,
+        );
+        let db = open_db()?;
+        db.add_snippet(&snippet)?;
+        self.reload_from_db();
+        Ok(())
+    }
+
+    pub fn delete_snippet(&mut self, id: Uuid) -> Result<()> {
+        let db = open_db()?;
+        let _ = db.remove_snippet(&id.to_string())?;
+        self.reload_from_db();
+        Ok(())
+    }
+
+    pub fn list_local_ssh_keys(&self) -> Vec<(String, String)> {
+        let Some(ssh_dir) = dirs::home_dir().map(|h| h.join(".ssh")) else {
+            return Vec::new();
+        };
+        scan_ssh_pub_keys_in_dir(&ssh_dir)
     }
 
     pub fn palette(&self) -> ThemePalette {
@@ -346,7 +396,7 @@ impl AppCore {
     /// a session tab for hypervisor/container/cloud targets.
     pub fn connect_fleet_item(&mut self, fleet_id: Uuid) -> Result<Uuid> {
         let Some(item) = self.fleet.iter().find(|f| f.id == fleet_id).cloned() else {
-            anyhow::bail!("fleet host not found");
+            bail!("fleet host not found");
         };
 
         if let Some(existing) = self
@@ -564,120 +614,273 @@ impl AppCore {
     }
 }
 
-fn seed_fleet(pq_hybrid: PqcBadge, classical: PqcBadge) -> Vec<FleetItem> {
-    vec![
-        FleetItem {
-            id: Uuid::new_v4(),
-            name: "bastion-eu".into(),
-            host_uri: "ssh://ops@bastion-eu.internal:22".into(),
-            source_kind: "SSH".into(),
-            pqc: pq_hybrid.clone(),
-            online: true,
-            latency_ms: Some(14),
-            tags: vec!["edge".into(), "eu".into()],
-            is_prod: false,
-        },
-        FleetItem {
-            id: Uuid::new_v4(),
-            name: "prod-db-01".into(),
-            host_uri: "ssh://pg@prod-db-01.internal:22".into(),
-            source_kind: "SSH".into(),
-            pqc: pq_hybrid.clone(),
-            online: true,
-            latency_ms: Some(22),
-            tags: vec!["prod".into(), "postgres".into()],
-            is_prod: true,
-        },
-        FleetItem {
-            id: Uuid::new_v4(),
-            name: "pve-lxc-104".into(),
-            host_uri: "pve://node01/lxc/104".into(),
-            source_kind: "Proxmox".into(),
-            pqc: classical.clone(),
-            online: true,
-            latency_ms: Some(19),
-            tags: vec!["proxmox".into(), "staging".into()],
-            is_prod: false,
-        },
-        FleetItem {
-            id: Uuid::new_v4(),
-            name: "vc01/vm-42".into(),
-            host_uri: "vsphere://vc01/vm-42".into(),
-            source_kind: "VMware".into(),
-            pqc: classical,
-            online: true,
-            latency_ms: Some(31),
-            tags: vec!["vmware".into(), "legacy".into()],
-            is_prod: false,
-        },
-        FleetItem {
-            id: Uuid::new_v4(),
-            name: "k8s/gateway".into(),
-            host_uri: "k8s://prod/gateway".into(),
-            source_kind: "Kubernetes".into(),
-            pqc: pq_hybrid.clone(),
-            online: true,
-            latency_ms: Some(26),
-            tags: vec!["prod".into(), "k8s".into()],
-            is_prod: true,
-        },
-        FleetItem {
-            id: Uuid::new_v4(),
-            name: "ssm/i-0a9f".into(),
-            host_uri: "ssm://eu-west-1/i-0a9f".into(),
-            source_kind: "AWS SSM".into(),
-            pqc: pq_hybrid.clone(),
-            online: true,
-            latency_ms: Some(48),
-            tags: vec!["aws".into(), "zero-ip".into()],
-            is_prod: true,
-        },
-        FleetItem {
-            id: Uuid::new_v4(),
-            name: "redis-cache".into(),
-            host_uri: "docker://redis-cache".into(),
-            source_kind: "Docker".into(),
-            pqc: pq_hybrid,
-            online: true,
-            latency_ms: Some(23),
-            tags: vec!["docker".into(), "cache".into()],
-            is_prod: false,
-        },
-    ]
+fn open_db() -> Result<Database> {
+    let config = AppConfig::load(None).context("failed to load bssh config")?;
+    Database::new(&config).context("failed to open bssh SQLite database")
 }
 
-fn merge_database_connections(fleet: &mut Vec<FleetItem>) {
-    let Ok(config) = AppConfig::load(None) else {
-        return;
+fn connection_to_fleet_item(conn: &Connection) -> FleetItem {
+    let is_prod = conn
+        .tags
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("prod") || t.eq_ignore_ascii_case("production"));
+    let source_kind = if conn.source_id.is_some() {
+        "Synced".to_string()
+    } else {
+        "SSH".to_string()
     };
-    let Ok(db) = Database::new(&config) else {
-        return;
-    };
-    let Ok(connections) = db.list_connections(None, false) else {
-        return;
-    };
+    FleetItem {
+        id: conn.id,
+        name: conn.name.clone(),
+        host_uri: format!("ssh://{}@{}:{}", conn.user, conn.host, conn.port),
+        source_kind,
+        pqc: PqcBadge::Unknown,
+        online: conn.stale_since.is_none(),
+        latency_ms: None,
+        tags: conn.tags.clone(),
+        is_prod,
+    }
+}
+
+fn format_tunnel_spec(tunnel: &Tunnel) -> String {
+    match tunnel.kind {
+        TunnelKind::Local => format!(
+            "-L {}:{}:{}:{}",
+            tunnel.bind_host,
+            tunnel.bind_port,
+            tunnel.remote_host.as_deref().unwrap_or("127.0.0.1"),
+            tunnel.remote_port.unwrap_or(tunnel.bind_port),
+        ),
+        TunnelKind::Remote => format!(
+            "-R {}:{}:{}:{}",
+            tunnel.bind_host,
+            tunnel.bind_port,
+            tunnel.remote_host.as_deref().unwrap_or("127.0.0.1"),
+            tunnel.remote_port.unwrap_or(tunnel.bind_port),
+        ),
+        TunnelKind::Dynamic => format!("-D {}:{}", tunnel.bind_host, tunnel.bind_port),
+    }
+}
+
+fn build_topology_from_connections(
+    connections: &[Connection],
+    tunnels: &[Tunnel],
+) -> TopologyGraph {
+    let mut graph = TopologyGraph::new();
+    graph.add_node(TopologyNode {
+        id: "local".into(),
+        label: "workstation".into(),
+        uri: "local://shell".into(),
+        kind: NodeKind::LocalWorkstation,
+        x: 80.0,
+        y: 220.0,
+        pqc: PqcBadge::PostQuantum {
+            algorithm: "local-pty".to_string(),
+        },
+        latency_ms: Some(0),
+        status_online: true,
+        tags: vec!["local".into()],
+    });
+
+    if connections.is_empty() {
+        return graph;
+    }
+
+    // Index existing connections by name and host so bastions that are themselves
+    // saved connections reuse their real node instead of duplicating.
+    let mut conn_node_by_key: HashMap<String, String> = HashMap::new();
+    for conn in connections {
+        let node_id = conn.id.to_string();
+        conn_node_by_key.insert(conn.name.clone(), node_id.clone());
+        conn_node_by_key.insert(conn.host.clone(), node_id);
+    }
+
+    let mut referenced_bastions: HashSet<String> = HashSet::new();
+    let mut external_bastions: Vec<String> = Vec::new();
+    for conn in connections {
+        if let Some(bastion) = conn
+            .bastion
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+        {
+            if let Some(existing_id) = conn_node_by_key.get(bastion) {
+                referenced_bastions.insert(existing_id.clone());
+            } else if referenced_bastions.insert(format!("bastion:{bastion}")) {
+                external_bastions.push(bastion.to_string());
+            }
+        }
+    }
+
+    let mut bastion_row = 0usize;
+    let mut direct_row = 0usize;
+    let mut behind_bastion_row = 0usize;
+
+    for bastion in &external_bastions {
+        let bastion_id = format!("bastion:{bastion}");
+        graph.add_node(TopologyNode {
+            id: bastion_id.clone(),
+            label: bastion.clone(),
+            uri: format!("ssh://{bastion}"),
+            kind: NodeKind::Bastion,
+            x: 300.0,
+            y: 110.0 + bastion_row as f32 * 110.0,
+            pqc: PqcBadge::Unknown,
+            latency_ms: None,
+            status_online: true,
+            tags: vec!["bastion".into()],
+        });
+        let _ = graph.connect_nodes("local", &bastion_id, EdgeKind::JumpRoute, None);
+        bastion_row += 1;
+    }
 
     for conn in connections {
-        if fleet.iter().any(|item| item.name == conn.name) {
-            continue;
-        }
-        let is_prod = conn
-            .tags
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case("prod") || t.eq_ignore_ascii_case("production"));
-        let uri = format!("ssh://{}@{}:{}", conn.user, conn.host, conn.port);
-        fleet.push(FleetItem {
-            id: conn.id,
-            name: conn.name,
-            host_uri: uri,
-            source_kind: "Saved DB".into(),
+        let node_id = conn.id.to_string();
+        let has_bastion = conn
+            .bastion
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|b| !b.is_empty());
+        let is_bastion = referenced_bastions.contains(&node_id)
+            || conn
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("bastion") || t.eq_ignore_ascii_case("jump"));
+
+        let (kind, x, y) = if is_bastion && !has_bastion {
+            let y = 110.0 + bastion_row as f32 * 110.0;
+            bastion_row += 1;
+            (NodeKind::Bastion, 300.0, y)
+        } else if has_bastion {
+            let y = 110.0 + behind_bastion_row as f32 * 110.0;
+            behind_bastion_row += 1;
+            (NodeKind::SshHost, 580.0, y)
+        } else {
+            let y = 110.0 + direct_row as f32 * 110.0;
+            direct_row += 1;
+            (NodeKind::SshHost, 340.0, y)
+        };
+
+        graph.add_node(TopologyNode {
+            id: node_id,
+            label: conn.name.clone(),
+            uri: format!("ssh://{}@{}:{}", conn.user, conn.host, conn.port),
+            kind,
+            x,
+            y,
             pqc: PqcBadge::Unknown,
-            online: conn.stale_since.is_none(),
             latency_ms: None,
-            tags: conn.tags,
-            is_prod,
+            status_online: conn.stale_since.is_none(),
+            tags: conn.tags.clone(),
         });
     }
+
+    for conn in connections {
+        let target_id = conn.id.to_string();
+        let parent_id = conn
+            .bastion
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(|b| {
+                conn_node_by_key
+                    .get(b)
+                    .cloned()
+                    .unwrap_or_else(|| format!("bastion:{b}"))
+            })
+            .unwrap_or_else(|| "local".to_string());
+        let _ = graph.connect_nodes(&parent_id, &target_id, EdgeKind::JumpRoute, None);
+    }
+
+    for tunnel in tunnels {
+        let target_id = tunnel.connection_id.to_string();
+        let edge_kind = match tunnel.kind {
+            TunnelKind::Local => EdgeKind::LocalTunnel,
+            TunnelKind::Remote => EdgeKind::RemoteTunnel,
+            TunnelKind::Dynamic => EdgeKind::SocksProxy,
+        };
+        let _ = graph.connect_nodes(
+            "local",
+            &target_id,
+            edge_kind,
+            Some(format_tunnel_spec(tunnel)),
+        );
+    }
+
+    graph
+}
+
+fn read_cast_preview_lines(path: &Path, max_lines: usize) -> Vec<String> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut raw = String::new();
+    if file
+        .take(MAX_CAST_PREVIEW_BYTES)
+        .read_to_string(&mut raw)
+        .is_err()
+    {
+        return Vec::new();
+    }
+
+    let mut preview = Vec::new();
+    for line in raw.lines().skip(1) {
+        if preview.len() >= max_lines {
+            break;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(items) = val.as_array() else {
+            continue;
+        };
+        if items.len() != 3 || items[1].as_str() != Some("o") {
+            continue;
+        }
+        let Some(data) = items[2].as_str() else {
+            continue;
+        };
+        let stripped = strip_ansi_escapes(data);
+        for chunk in stripped.lines() {
+            let trimmed = chunk.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            preview.push(trimmed.to_string());
+            if preview.len() >= max_lines {
+                break;
+            }
+        }
+    }
+    preview
+}
+
+fn scan_ssh_pub_keys_in_dir(ssh_dir: &Path) -> Vec<(String, String)> {
+    let Ok(read_dir) = std::fs::read_dir(ssh_dir) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("pub") || !path.is_file() {
+            continue;
+        }
+        let filename = entry.file_name().to_string_lossy().into_owned();
+        let key_type = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|content| {
+                content
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty() && !line.starts_with('#'))
+                    .and_then(|line| line.split_whitespace().next())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        keys.push((filename, key_type));
+    }
+    keys.sort_by(|a, b| a.0.cmp(&b.0));
+    keys
 }
 
 fn compute_pqc_summary(fleet: &[FleetItem]) -> PqcReadinessSummary {
@@ -688,7 +891,7 @@ fn compute_pqc_summary(fleet: &[FleetItem]) -> PqcReadinessSummary {
         .filter(|h| matches!(h.pqc, PqcBadge::Classical { .. }))
         .count();
     let readiness_percent = if total_hosts == 0 {
-        100.0
+        0.0
     } else {
         (pq_hosts as f32 / total_hosts as f32) * 100.0
     };
@@ -731,9 +934,180 @@ fn slugify_filename(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    impl AppCore {
+        fn with_test_fixtures() -> Self {
+            let bus = EventBus::new();
+            let sessions = SessionManager::new(bus.clone());
+            let topology = TopologyGraph::seed_sample_fleet();
+            let mut bayesian = ExtendedBayesianEngine::new();
+            bayesian.seed_defaults();
+
+            let pq_hybrid = PqcBadge::PostQuantum {
+                algorithm: "mlkem768x25519-sha256".to_string(),
+            };
+            let classical = PqcBadge::Classical {
+                algorithm: "curve25519-sha256".to_string(),
+            };
+
+            let db_session = sessions.open_virtual_session(
+                "prod-db-01".to_string(),
+                "ssh://pg@prod-db-01.internal:22".to_string(),
+                pq_hybrid.clone(),
+                true,
+                100,
+                28,
+                "pg@prod-db-01:/var/lib/postgresql$ ",
+            );
+            let bastion_session = sessions.open_virtual_session(
+                "bastion-eu".to_string(),
+                "ssh://ops@bastion-eu.internal:22".to_string(),
+                pq_hybrid.clone(),
+                false,
+                100,
+                28,
+                "ops@bastion-eu:/etc/ssh$ ",
+            );
+            let k8s_session = sessions.open_virtual_session(
+                "k8s/gateway".to_string(),
+                "k8s://prod/gateway".to_string(),
+                pq_hybrid.clone(),
+                true,
+                100,
+                28,
+                "app@gateway:/app$ ",
+            );
+
+            let mut broadcast = BroadcastController::new();
+            broadcast.add_target(bastion_session, "bastion-eu", false);
+            broadcast.add_target(db_session, "prod-db-01", true);
+            broadcast.add_target(k8s_session, "k8s/gateway", true);
+
+            let fleet = vec![
+                FleetItem {
+                    id: Uuid::new_v4(),
+                    name: "bastion-eu".into(),
+                    host_uri: "ssh://ops@bastion-eu.internal:22".into(),
+                    source_kind: "SSH".into(),
+                    pqc: pq_hybrid.clone(),
+                    online: true,
+                    latency_ms: Some(14),
+                    tags: vec!["edge".into(), "eu".into()],
+                    is_prod: false,
+                },
+                FleetItem {
+                    id: Uuid::new_v4(),
+                    name: "prod-db-01".into(),
+                    host_uri: "ssh://pg@prod-db-01.internal:22".into(),
+                    source_kind: "SSH".into(),
+                    pqc: pq_hybrid.clone(),
+                    online: true,
+                    latency_ms: Some(22),
+                    tags: vec!["prod".into(), "postgres".into()],
+                    is_prod: true,
+                },
+                FleetItem {
+                    id: Uuid::new_v4(),
+                    name: "pve-lxc-104".into(),
+                    host_uri: "pve://node01/lxc/104".into(),
+                    source_kind: "Proxmox".into(),
+                    pqc: classical.clone(),
+                    online: true,
+                    latency_ms: Some(19),
+                    tags: vec!["proxmox".into(), "staging".into()],
+                    is_prod: false,
+                },
+                FleetItem {
+                    id: Uuid::new_v4(),
+                    name: "vc01/vm-42".into(),
+                    host_uri: "vsphere://vc01/vm-42".into(),
+                    source_kind: "VMware".into(),
+                    pqc: classical,
+                    online: true,
+                    latency_ms: Some(31),
+                    tags: vec!["vmware".into(), "legacy".into()],
+                    is_prod: false,
+                },
+                FleetItem {
+                    id: Uuid::new_v4(),
+                    name: "k8s/gateway".into(),
+                    host_uri: "k8s://prod/gateway".into(),
+                    source_kind: "Kubernetes".into(),
+                    pqc: pq_hybrid.clone(),
+                    online: true,
+                    latency_ms: Some(26),
+                    tags: vec!["prod".into(), "k8s".into()],
+                    is_prod: true,
+                },
+                FleetItem {
+                    id: Uuid::new_v4(),
+                    name: "ssm/i-0a9f".into(),
+                    host_uri: "ssm://eu-west-1/i-0a9f".into(),
+                    source_kind: "AWS SSM".into(),
+                    pqc: pq_hybrid.clone(),
+                    online: true,
+                    latency_ms: Some(48),
+                    tags: vec!["aws".into(), "zero-ip".into()],
+                    is_prod: true,
+                },
+                FleetItem {
+                    id: Uuid::new_v4(),
+                    name: "redis-cache".into(),
+                    host_uri: "docker://redis-cache".into(),
+                    source_kind: "Docker".into(),
+                    pqc: pq_hybrid,
+                    online: true,
+                    latency_ms: Some(23),
+                    tags: vec!["docker".into(), "cache".into()],
+                    is_prod: false,
+                },
+            ];
+            let pqc_summary = compute_pqc_summary(&fleet);
+
+            let ai_proposals = vec![AiProposalItem {
+                id: Uuid::new_v4(),
+                host: "prod-db-01".into(),
+                command: "ALTER SYSTEM SET max_wal_size = '4GB';".into(),
+                reason: "Checkpoint spikes detected".into(),
+                diff_preview: "- max_wal_size = 1GB\n+ max_wal_size = 4GB".into(),
+                risk_level: "medium".into(),
+                approved: None,
+            }];
+
+            let tunnels = vec![TunnelEntry {
+                id: Uuid::new_v4(),
+                name: "Postgres Primary".into(),
+                spec: "-L 5432:127.0.0.1:5432".into(),
+                host: "prod-db-01".into(),
+                active: true,
+            }];
+
+            Self {
+                bus,
+                theme: ThemeId::default(),
+                effects: GpuEffectsConfig::default(),
+                mode: WorkspaceMode::Focus,
+                overlay: OverlayKind::None,
+                sessions,
+                topology,
+                broadcast,
+                bayesian,
+                pair_ops: PairOpsSession::default(),
+                local_files: LocalFileBrowser::new(),
+                fleet,
+                pqc_summary,
+                ai_proposals,
+                replays: Vec::new(),
+                tunnels,
+                snippets: Vec::new(),
+                active_session: Some(db_session),
+                broadcast_active: false,
+            }
+        }
+    }
+
     #[test]
     fn spotlight_filter_respects_query_and_pq_flag() {
-        let core = AppCore::bootstrap();
+        let core = AppCore::with_test_fixtures();
         let all = core.spotlight_filter("", false);
         assert!(all.len() >= 7);
 
@@ -748,7 +1122,7 @@ mod tests {
 
     #[test]
     fn ai_proposal_and_tunnel_mutations_work() {
-        let mut core = AppCore::bootstrap();
+        let mut core = AppCore::with_test_fixtures();
         let prop_id = core.ai_proposals[0].id;
         core.approve_ai_proposal(prop_id, true);
         assert_eq!(core.ai_proposals[0].approved, Some(true));
@@ -761,7 +1135,7 @@ mod tests {
 
     #[test]
     fn send_input_active_respects_broadcast_and_prod_lock() {
-        let mut core = AppCore::bootstrap();
+        let mut core = AppCore::with_test_fixtures();
         let palette = core.palette();
         let active_id = core.active_session_id().expect("active session");
         assert_eq!(core.send_input_active(b"echo single\r\n"), 1);
@@ -806,7 +1180,7 @@ mod tests {
 
     #[test]
     fn diagnose_last_error_redacts_secrets() {
-        let core = AppCore::bootstrap();
+        let core = AppCore::with_test_fixtures();
         let active_id = core.active_session_id().expect("active session");
         core.sessions.feed_output(
             active_id,
@@ -828,7 +1202,7 @@ mod tests {
 
     #[test]
     fn export_replay_runbook_writes_redacted_markdown() {
-        let mut core = AppCore::bootstrap();
+        let mut core = AppCore::with_test_fixtures();
         core.replays.push(ReplayEntry {
             id: Uuid::new_v4(),
             host: "staging-api".into(),
@@ -855,5 +1229,81 @@ mod tests {
         assert!(!written.contains("topSecretValue"));
         assert!(runbook.redactions_applied >= 1);
         assert_eq!(runbook.snippets.len(), 2);
+    }
+
+    #[test]
+    fn empty_fleet_reports_zero_pqc_and_local_only_topology() {
+        let summary = compute_pqc_summary(&[]);
+        assert_eq!(summary.total_hosts, 0);
+        assert_eq!(summary.readiness_percent, 0.0);
+        assert!(summary.remediation_targets.is_empty());
+
+        let graph = build_topology_from_connections(&[], &[]);
+        assert_eq!(graph.nodes().len(), 1);
+        assert_eq!(graph.nodes()[0].kind, NodeKind::LocalWorkstation);
+        assert!(graph.edges().is_empty());
+    }
+
+    #[test]
+    fn topology_from_real_connections_links_bastions_and_hosts() {
+        let direct = Connection::new("edge".into(), "edge.example".into(), "ops".into(), 22);
+        let mut behind = Connection::new("db".into(), "10.0.0.5".into(), "pg".into(), 5432);
+        behind.bastion = Some("jump.example".into());
+
+        let graph = build_topology_from_connections(&[direct.clone(), behind.clone()], &[]);
+        assert_eq!(graph.nodes().len(), 4);
+        assert_eq!(
+            graph.route_chain_to(&direct.id.to_string()),
+            vec!["local".to_string(), direct.id.to_string()]
+        );
+        assert_eq!(
+            graph.route_chain_to(&behind.id.to_string()),
+            vec![
+                "local".to_string(),
+                "bastion:jump.example".to_string(),
+                behind.id.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn ssh_pub_key_scanner_ignores_private_keys() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("id_ed25519"), b"PRIVATE KEY MATERIAL")
+            .expect("write private key");
+        std::fs::write(
+            tmp.path().join("id_ed25519.pub"),
+            b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host\n",
+        )
+        .expect("write ed25519 pub");
+        std::fs::write(
+            tmp.path().join("id_rsa.pub"),
+            b"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAB user@host\n",
+        )
+        .expect("write rsa pub");
+
+        let keys = scan_ssh_pub_keys_in_dir(tmp.path());
+        assert_eq!(
+            keys,
+            vec![
+                ("id_ed25519.pub".to_string(), "ssh-ed25519".to_string()),
+                ("id_rsa.pub".to_string(), "ssh-rsa".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn cast_preview_strips_ansi_and_caps_lines() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cast_path = tmp.path().join("demo.cast");
+        let content = concat!(
+            "{\"version\":2,\"width\":80,\"height\":24}\n",
+            "[0.1,\"o\",\"\\u001b[32mhello world\\u001b[0m\\r\\nsecond line\\r\\n\"]\n",
+            "[0.2,\"i\",\"ignored input\\r\\n\"]\n",
+        );
+        std::fs::write(&cast_path, content).expect("write cast");
+
+        let lines = read_cast_preview_lines(&cast_path, 12);
+        assert_eq!(lines, vec!["hello world", "second line"]);
     }
 }

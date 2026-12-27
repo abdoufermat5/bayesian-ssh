@@ -4,6 +4,7 @@ pub mod app_core;
 pub mod bayesian;
 pub mod broadcast;
 pub mod events;
+pub mod files;
 pub mod osc;
 pub mod pair_ops;
 pub mod terminal;
@@ -18,6 +19,7 @@ pub use broadcast::{
     BroadcastController, BroadcastDiffEntry, BroadcastDiffSummary, BroadcastTarget,
 };
 pub use events::{CoreEvent, EventBus, OverlayKind, PqcBadge, ToastLevel, WorkspaceMode};
+pub use files::{FileEntry, LocalFileBrowser};
 pub use osc::{CommandBlock, OscEvent, OscProgress, OscTracker, ProgressState};
 pub use pair_ops::{PairOpsSession, PairOpsState, PairPeer, PeerRole};
 pub use terminal::{
