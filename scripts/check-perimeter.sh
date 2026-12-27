@@ -15,8 +15,7 @@ cd "$(dirname "$0")/.."
 fail=0
 private='bssh[-_]cloud'
 
-mapfile -t manifests < <(git ls-files 'Cargo.toml' '*/Cargo.toml' 'Cargo.lock' \
-    'desktop/package.json' 'desktop/package-lock.json')
+mapfile -t manifests < <(git ls-files 'Cargo.toml' '*/Cargo.toml' 'Cargo.lock')
 if [ "${#manifests[@]}" -gt 0 ] && hits=$(grep -nEi "$private" "${manifests[@]}"); then
     echo "perimeter: manifests reference the private server:" >&2
     echo "$hits" >&2
@@ -26,13 +25,6 @@ fi
 if hits=$(grep -n '^source = ' Cargo.lock \
     | grep -v '"registry+https://github.com/rust-lang/crates.io-index"'); then
     echo "perimeter: Cargo.lock has crates from outside crates.io:" >&2
-    echo "$hits" >&2
-    fail=1
-fi
-
-if [ -f desktop/package-lock.json ] && hits=$(grep -nE '"resolved"[[:space:]]*:' desktop/package-lock.json \
-    | grep -Ev '"resolved"[[:space:]]*:[[:space:]]*"https://registry\.npmjs\.org/'); then
-    echo "perimeter: desktop/package-lock.json has non-npmjs resolved URLs:" >&2
     echo "$hits" >&2
     fail=1
 fi
@@ -55,11 +47,10 @@ for toml in "${cargo_tomls[@]}"; do
 done
 
 # The Teams client may name the server in docs and user-facing strings, but no
-# code may import it. Rust `use`/`extern crate` and JS imports are what matter.
+# code may import it. Rust `use` and `extern crate` imports are what matter.
 if hits=$(git grep -nEi \
     -e "(use|extern crate)[[:space:]]+$private" \
-    -e "(from|require\()[[:space:]]*['\"][^'\"]*$private" \
-    -- '*.rs' '*.ts' '*.js' '*.svelte'); then
+    -- '*.rs'); then
     echo "perimeter: source imports the private server:" >&2
     echo "$hits" >&2
     fail=1

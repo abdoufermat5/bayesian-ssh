@@ -387,8 +387,8 @@ pub(super) fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-/// Best-effort desktop notification (notify-send on Linux, osascript on macOS).
-/// Mirrors `crates/gui/src/tray.rs`; never fails, never blocks, does nothing in tests.
+/// Best-effort desktop notification (`notify-send` on Linux, `osascript` on macOS).
+/// Never fails, never blocks, and is a no-op in tests.
 pub fn desktop_notify(title: &str, body: &str) {
     if cfg!(test) {
         return;

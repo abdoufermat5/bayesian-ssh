@@ -10,13 +10,7 @@ fn candidate_binaries() -> &'static [&'static str] {
 }
 
 /// Launch the native GPUI desktop app detached in the background
-pub async fn execute(legacy: bool, _gpui: bool, _config: AppConfig) -> Result<()> {
-    if legacy {
-        eprintln!(
-            "The legacy Tauri/Svelte frontend has been retired in v3; launching native GPU workstation `bayesian-ssh-gpui` instead."
-        );
-    }
-
+pub async fn execute(_config: AppConfig) -> Result<()> {
     let candidates = candidate_binaries();
 
     // Prefer the GUI installed/built next to this executable (same install or

@@ -1,8 +1,8 @@
 //! Kerberos ticket management (klist / kinit wrappers and krb5.conf parsing).
 //!
-//! Shared service used by both the CLI and the desktop GUI. The GUI exposes
-//! thin Tauri command wrappers around [`status`], [`renew_ticket`] and
-//! [`acquire_ticket`].
+//! Shared service used by both the CLI and the native GPUI desktop app.
+//! `bssh-gui-core` wraps [`status`], [`renew_ticket`] and [`acquire_ticket`]
+//! for the Trust Workbench.
 
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use serde::Serialize;

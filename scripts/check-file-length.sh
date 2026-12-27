@@ -36,10 +36,9 @@ case "${1:-}" in
         ;;
 esac
 
-# Collect all tracked and untracked (non-ignored) source files.
+# Collect all tracked and untracked (non-ignored) Rust source files.
 mapfile -t raw_files < <(
-    git ls-files --cached --others --exclude-standard -- \
-        '*.rs' '*.ts' '*.js' '*.mjs' '*.cjs' '*.svelte' '*.css' | sort -u
+    git ls-files --cached --others --exclude-standard -- '*.rs' | sort -u
 )
 
 files=()

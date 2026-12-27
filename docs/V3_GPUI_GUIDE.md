@@ -7,7 +7,7 @@ Bayesian SSH v3 replaces the fixed-sidebar desktop shell with a native GPU-accel
 | `bssh-gui-core` | `crates/gui-core` | Framework-agnostic core engine (`AppCore`, terminal session manager, themes, topology graph, broadcast controller, Pair Ops E2E framing, OSC parser, Extended Bayesian engine) |
 | `bayesian-ssh-gpui` | `crates/gui-gpui` | Native GPUI window shell, Spatial Canvas views, floating chrome, keybindings, and platform integration (`gpui_platform`) |
 
-Both crates are versioned at `3.0.0-alpha.1` under the MIT license.
+Both crates ship in lockstep with `bayesian-ssh` (`3.0.0-rc.1`) under the MIT license.
 
 ---
 
@@ -21,10 +21,11 @@ The workstation removes persistent sidebars so the terminal and topology stage o
 2. **Center — `SessionSpotlightIsland`**: Clickable `^K` Spotlight trigger plus active session tabs displaying cryptographic `PQ` / `CL` negotiation badges.
 3. **Right — `TelemetryPqcIsland`**: Active theme indicator, fleet PQC readiness percentage pill, Pair Ops status pill, Tunnels & Snippets drawer triggers, and Settings gear trigger.
 
-### Adaptive 6-Mode Floating Dock (`crates/gui-gpui/src/components/dock.rs`)
+### Customizable Floating Dock (`crates/gui-gpui/src/components/dock.rs`)
 
-- **Standard Modes**: A centered glass pill provides 1-click access to **Canvas**, **Fleet**, **Files**, **AI Jail** (with pending approval count badge), **Trust**, and **Replay**, separated by a divider from the quick **Focus** toggle.
-- **Focus Mode (`WorkspaceMode::Focus`)**: The dock collapses into a minimal **Focus Pill** showing the active session title, `PQ`/`CL` badge, and pane count. Clicking **Expand Dock** returns to the Spatial Canvas.
+- **Hover-to-Expand with Pin Toggle**: By default the dock stays compact and expands smoothly on hover (`dock_always_expanded = false`); click the inline pin button (or toggle it in **Settings → Workspace & Deck**) to keep it permanently expanded.
+- **Modular Presets & Reordering**: Choose from 3 presets (`MinimalSsh`, `Operator` default, `FullEnterprise`) or independently enable/disable 11 components and pin/reorder items in the dock (`Canvas`, `Fleet`, `Files`, `Tunnels`, `Snippets`, `Pair Ops`, `AI Jail`, `Trust`, `Replay`, `Focus`, `Settings`).
+- **Focus Mode (`WorkspaceMode::Focus`)**: Collapses into a minimal **Focus Pill** showing active session title, `PQ`/`CL` badge, and pane count. Clicking **Expand Dock** returns to the Spatial Canvas.
 
 ---
 
@@ -51,7 +52,7 @@ Visual effects (`window_blur`, `aurora_opacity`, `reduced_motion`, `font_size_px
 
 ## 3. Keyboard Shortcuts
 
-All global shortcuts are registered in `bind_workspace_keys` (`crates/gui-gpui/src/app.rs`) under the `BsshWorkspace` key context:
+All global shortcuts are registered in `bind_workspace_keys` (`crates/gui-gpui/src/app/mod.rs`) under the `BsshWorkspace` key context:
 
 | Shortcut | Action | Behavior |
 | --- | --- | --- |

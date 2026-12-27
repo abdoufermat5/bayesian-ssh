@@ -1,9 +1,9 @@
 //! Shared PTY primitives built on top of `portable-pty`.
 //!
-//! Both the desktop GUI (`crates/gui`) and the CLI can spawn, read,
-//! write and resize a local PTY from a single definition. GUI-specific
-//! concerns (Tauri event emission, detached-session buffering) live in the
-//! GUI crate and pass callbacks into [`read_loop`].
+//! Both the native GPUI desktop app (`crates/gui-core`) and the CLI can
+//! spawn, read, write and resize a local PTY from a single definition.
+//! UI-specific concerns (terminal grid updates, detached-session buffering)
+//! live in `bssh-gui-core` and pass callbacks into [`read_loop`].
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
@@ -12,7 +12,7 @@ use std::io::{Read, Write};
 pub const DEFAULT_ROWS: u16 = 24;
 /// Default terminal columns used when spawning a new PTY.
 pub const DEFAULT_COLS: u16 = 80;
-/// `TERM` value forced for xterm.js compatibility (vim/nano/htop rendering).
+/// `TERM` value forced for 256-color terminal emulator compatibility (vim/nano/htop rendering).
 pub const TERM_ENV: &str = "xterm-256color";
 /// Size of the chunk read from the PTY master in the read loop.
 /// Matched to the 4 KiB Linux kernel PTY read granularity so full kernel
@@ -52,7 +52,7 @@ pub struct PtySpawnOptions<'a> {
 ///
 /// Inherits the parent environment (so Kerberos `KRB5CCNAME` and
 /// `SSH_AUTH_SOCK` are passed down to the child) and forces
-/// `TERM=xterm-256color` for xterm.js compatibility.
+/// `TERM=xterm-256color` for full-screen terminal application compatibility.
 pub fn spawn(options: PtySpawnOptions<'_>) -> Result<SpawnedPty, String> {
     let mut cmd_builder = CommandBuilder::new(options.cmd_name);
     cmd_builder.args(options.args);
@@ -69,7 +69,7 @@ pub fn spawn(options: PtySpawnOptions<'_>) -> Result<SpawnedPty, String> {
         cmd_builder.env(key, value);
     }
 
-    // Ensure TERM is set for xterm.js compatibility — without this,
+    // Ensure TERM is set for full-screen TUI compatibility — without this,
     // vim/nano/htop won't render.
     cmd_builder.env("TERM", TERM_ENV);
 

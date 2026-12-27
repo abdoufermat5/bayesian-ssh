@@ -2,7 +2,7 @@
 //!
 //! Uploads one local file or directory to many connections concurrently,
 //! reporting progress as serializable [`UploadEvent`]s so both the CLI
-//! (progress bars) and the desktop GUI (Tauri events) can consume the same
+//! (progress bars) and the desktop GUI (`bssh-gui-core`) can consume the same
 //! stream. Per-host failures never abort the run: they are returned as
 //! [`HostUploadResult`]s in the same order as the requested targets.
 

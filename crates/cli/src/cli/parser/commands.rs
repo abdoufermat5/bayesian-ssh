@@ -466,14 +466,7 @@ pub enum Commands {
 
     /// Launch the native GPUI desktop workstation (runs detached in the background)
     #[command(display_order = 607, alias = "gui", long_about = help::DESKTOP_LONG_ABOUT)]
-    Desktop {
-        /// Deprecated no-op (legacy Tauri frontend was retired in v3; launches GPUI)
-        #[arg(long, conflicts_with = "gpui")]
-        legacy: bool,
-        /// Launch the native GPUI desktop workstation (default)
-        #[arg(long, conflicts_with = "legacy")]
-        gpui: bool,
-    },
+    Desktop,
 
     /// Run a command on remote host(s) and print output locally
     #[command(display_order = 201, alias = "run", long_about = help::EXEC_LONG_ABOUT)]

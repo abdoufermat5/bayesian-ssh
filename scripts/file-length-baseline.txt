@@ -10,7 +10,7 @@
 745 crates/cli/src/cli/commands/snippet.rs
 653 crates/cli/src/cli/commands/transfer.rs
 806 crates/cli/src/cli/commands/tunnel.rs
-686 crates/cli/src/cli/parser/commands.rs
+679 crates/cli/src/cli/parser/commands.rs
 791 crates/cli/src/services/ai/analyzer/lexer.rs
 969 crates/cli/src/services/ai/analyzer/rules/table.rs
 835 crates/cli/src/services/ai/analyzer/tests.rs

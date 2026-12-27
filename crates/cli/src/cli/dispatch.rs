@@ -328,9 +328,7 @@ impl Cli {
                 runbook,
                 out,
             } => commands::replay::execute(session, speed, idle_cap, runbook, out, config).await,
-            Commands::Desktop { legacy, gpui } => {
-                commands::desktop::execute(legacy, gpui, config).await
-            }
+            Commands::Desktop => commands::desktop::execute(config).await,
             Commands::Exec {
                 target,
                 all,

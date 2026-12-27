@@ -82,9 +82,8 @@ fn find_cli_in_well_known_dirs() -> Option<PathBuf> {
 
 /// Pick an executable that understands the hidden `__askpass` subcommand.
 ///
-/// The desktop app has its own executable (`bayesian-ssh-gui` or
-/// `bayesian-ssh-desktop`) that does not implement `__askpass`, so it must
-/// point the wrapper at the CLI binary.
+/// The desktop app has its own executable (`bayesian-ssh-gpui`) that does not
+/// implement `__askpass`, so it must point the wrapper at the CLI binary.
 #[cfg(test)]
 pub(super) fn select_askpass_binary(
     current_exe: &Path,
@@ -182,7 +181,7 @@ mod tests {
     #[test]
     fn credentials_askpass_finds_cli_for_packaged_desktop_and_gui_dev() {
         let packaged = tempfile::tempdir().unwrap();
-        let gui = packaged.path().join("bayesian-ssh-desktop");
+        let gui = packaged.path().join("bayesian-ssh-gpui");
         let cli = packaged.path().join("bayesian-ssh");
         std::fs::write(&gui, b"").unwrap();
         std::fs::write(&cli, b"").unwrap();
