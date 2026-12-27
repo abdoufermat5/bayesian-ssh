@@ -1,5 +1,5 @@
 use super::{InventoryProvider, config_str, config_strings, run_command};
-use crate::models::{DiscoveredHost, Source};
+use crate::models::{DiscoveredHost, ProviderMeta, Source};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 use tracing::warn;
@@ -8,13 +8,8 @@ pub struct AwsProvider;
 
 impl InventoryProvider for AwsProvider {
     fn fetch(&self, source: &Source) -> Result<Vec<DiscoveredHost>> {
-        let regions = config_strings(&source.config, "regions");
-        if regions.is_empty() {
-            return Err(anyhow!(
-                "aws source '{}' has no regions configured",
-                source.name
-            ));
-        }
+        let profile = config_str(&source.config, "profile");
+        let regions = resolve_regions(source, profile.as_deref())?;
         let address = config_str(&source.config, "address").unwrap_or_else(|| "private".into());
         if !matches!(address.as_str(), "private" | "public" | "dns") {
             return Err(anyhow!(
@@ -23,8 +18,12 @@ impl InventoryProvider for AwsProvider {
                 address
             ));
         }
-        let profile = config_str(&source.config, "profile");
         let user = config_str(&source.config, "user");
+        let enable_ssm_console = source
+            .config
+            .get("enable_ssm_console")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
         let mut hosts = Vec::new();
         let mut skipped = 0;
@@ -47,8 +46,14 @@ impl InventoryProvider for AwsProvider {
             let output = run_command("aws", &args, "install the AWS CLI")?;
             let value: Value = serde_json::from_str(&output)
                 .context("aws describe-instances returned invalid JSON")?;
-            let (mut region_hosts, region_skipped) =
-                parse_instances(&value, &address, user.clone(), &region);
+            let (mut region_hosts, region_skipped) = parse_instances(
+                &value,
+                &address,
+                user.clone(),
+                &region,
+                profile.as_deref(),
+                enable_ssm_console,
+            );
             hosts.append(&mut region_hosts);
             skipped += region_skipped;
         }
@@ -63,11 +68,50 @@ impl InventoryProvider for AwsProvider {
     }
 }
 
+fn resolve_regions(source: &Source, profile: Option<&str>) -> Result<Vec<String>> {
+    let regions = config_strings(&source.config, "regions");
+    if !regions.is_empty() {
+        return Ok(regions);
+    }
+
+    for var in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
+        if let Ok(value) = std::env::var(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Ok(vec![trimmed.to_string()]);
+            }
+        }
+    }
+
+    let mut args = vec![
+        "configure".to_string(),
+        "get".to_string(),
+        "region".to_string(),
+    ];
+    if let Some(profile) = profile {
+        args.push("--profile".to_string());
+        args.push(profile.to_string());
+    }
+    if let Ok(output) = run_command("aws", &args, "install the AWS CLI") {
+        let trimmed = output.trim();
+        if !trimmed.is_empty() {
+            return Ok(vec![trimmed.to_string()]);
+        }
+    }
+
+    Err(anyhow!(
+        "aws source '{}' has no regions configured (set 'regions', AWS_REGION, or AWS_DEFAULT_REGION)",
+        source.name
+    ))
+}
+
 fn parse_instances(
     value: &Value,
     address: &str,
     user: Option<String>,
     region: &str,
+    profile: Option<&str>,
+    enable_ssm_console: bool,
 ) -> (Vec<DiscoveredHost>, usize) {
     let mut hosts = Vec::new();
     let mut skipped = 0;
@@ -88,6 +132,7 @@ fn parse_instances(
             continue;
         };
 
+        let ssm_uri = enable_ssm_console.then(|| format!("ssm://{region}/{instance_id}"));
         let address_value = match address {
             "public" => instance.get("PublicIpAddress"),
             "dns" => instance.get("PublicDnsName"),
@@ -95,9 +140,14 @@ fn parse_instances(
         }
         .and_then(|value| value.as_str())
         .filter(|value| !value.is_empty());
-        let Some(host) = address_value else {
-            skipped += 1;
-            continue;
+
+        let host = match (address_value, ssm_uri.as_deref()) {
+            (Some(addr), _) => addr.to_string(),
+            (None, Some(uri)) => uri.to_string(),
+            (None, None) => {
+                skipped += 1;
+                continue;
+            }
         };
 
         let mut name = None;
@@ -122,16 +172,38 @@ fn parse_instances(
         tags.push("aws".to_string());
         tags.push(region.to_string());
 
+        let az = instance
+            .pointer("/Placement/AvailabilityZone")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let status = instance
+            .pointer("/State/Name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("running")
+            .to_ascii_lowercase();
+
         hosts.push(DiscoveredHost {
             external_id: instance_id.to_string(),
             name: name
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| instance_id.to_string()),
-            host: host.to_string(),
+            host,
             user: user.clone(),
             port: None,
             key_path: None,
             tags,
+            console_uri: ssm_uri,
+            provider_meta: Some(ProviderMeta {
+                provider: Some("aws".to_string()),
+                cluster: profile.map(str::to_owned),
+                node: az.or_else(|| Some(region.to_string())),
+                resource_kind: Some("ec2".to_string()),
+                resource_id: Some(instance_id.to_string()),
+                status: Some(status),
+                ..Default::default()
+            }),
             ..Default::default()
         });
     }
@@ -145,13 +217,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_name_tag_and_skips_instances_without_private_ip() {
+    fn parses_name_tag_and_skips_instances_without_private_ip_when_ssm_disabled() {
         let value = json!({
             "Reservations": [{
                 "Instances": [
                     {
                         "InstanceId": "i-123",
                         "PrivateIpAddress": "10.0.0.7",
+                        "Placement": { "AvailabilityZone": "eu-west-1a" },
                         "Tags": [
                             { "Key": "Name", "Value": "web" },
                             { "Key": "Env", "Value": "Prod" }
@@ -162,14 +235,56 @@ mod tests {
             }]
         });
 
-        let (hosts, skipped) =
-            parse_instances(&value, "private", Some("ec2-user".into()), "eu-west-1");
+        let (hosts, skipped) = parse_instances(
+            &value,
+            "private",
+            Some("ec2-user".into()),
+            "eu-west-1",
+            Some("prod"),
+            false,
+        );
         assert_eq!(skipped, 1);
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].external_id, "i-123");
         assert_eq!(hosts[0].name, "web");
         assert_eq!(hosts[0].host, "10.0.0.7");
         assert_eq!(hosts[0].user.as_deref(), Some("ec2-user"));
+        assert_eq!(hosts[0].console_uri, None);
         assert_eq!(hosts[0].tags, ["env=prod", "aws", "eu-west-1"]);
+        let meta = hosts[0].provider_meta.as_ref().expect("provider_meta");
+        assert_eq!(meta.provider.as_deref(), Some("aws"));
+        assert_eq!(meta.cluster.as_deref(), Some("prod"));
+        assert_eq!(meta.node.as_deref(), Some("eu-west-1a"));
+        assert_eq!(meta.resource_kind.as_deref(), Some("ec2"));
+        assert_eq!(meta.resource_id.as_deref(), Some("i-123"));
+        assert_eq!(meta.status.as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn emits_ssm_fallback_host_when_instance_has_no_ip() {
+        let value = json!({
+            "Reservations": [{
+                "Instances": [{
+                    "InstanceId": "i-private",
+                    "Tags": [{ "Key": "Name", "Value": "bastionless" }]
+                }]
+            }]
+        });
+
+        let (hosts, skipped) = parse_instances(&value, "private", None, "us-east-1", None, true);
+        assert_eq!(skipped, 0);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].host, "ssm://us-east-1/i-private");
+        assert_eq!(
+            hosts[0].console_uri.as_deref(),
+            Some("ssm://us-east-1/i-private")
+        );
+        assert_eq!(
+            hosts[0]
+                .provider_meta
+                .as_ref()
+                .and_then(|m| m.node.as_deref()),
+            Some("us-east-1")
+        );
     }
 }

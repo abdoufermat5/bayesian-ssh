@@ -1,6 +1,7 @@
 //! Proxmox VE out-of-band `termproxy` WebSocket VT console transport.
 //!
 //! URI syntax:
+//! - `pve://<node>/node`
 //! - `pve://<node>/lxc/<vmid>`
 //! - `pve://<node>/qemu/<vmid>[?serial=serial0]`
 //!
@@ -10,14 +11,10 @@
 //! - Resize frame:        `"1:{cols}:{rows}:"`
 //! - Keepalive frame:     `"2"`
 
-use crate::services::inventory::proxmox::{
-    ProxmoxConfig, PveGuestKind, authenticate, build_http_client,
-};
+use crate::services::inventory::proxmox::{ProxmoxAuth, ProxmoxConfig, PveGuestKind, authenticate};
+use crate::services::inventory::tls;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,18 +29,19 @@ pub const KEEPALIVE_FRAME: &str = "2";
 
 /// Interval for automatic WebSocket keepalive frames.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Parsed Proxmox console URI target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxmoxConsoleTarget {
     pub node: String,
     pub kind: PveGuestKind,
-    pub vmid: u32,
+    pub vmid: Option<u32>,
     pub serial: Option<String>,
 }
 
 impl ProxmoxConsoleTarget {
-    /// Parse `pve://<node>/<lxc|qemu>/<vmid>[?serial=<dev>]`.
+    /// Parse `pve://<node>/node` or `pve://<node>/<lxc|qemu>/<vmid>[?serial=<dev>]`.
     pub fn parse(raw: &str) -> Result<Self> {
         let s = raw.trim();
         let rest = s.strip_prefix("pve://").ok_or_else(|| {
@@ -60,21 +58,35 @@ impl ProxmoxConsoleTarget {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .ok_or_else(|| anyhow!("Proxmox console URI '{s}' is missing node name"))?;
-        let kind_str = parts
-            .next()
-            .ok_or_else(|| anyhow!("Proxmox console URI '{s}' is missing guest kind (lxc|qemu)"))?;
-        let kind = PveGuestKind::parse(kind_str).ok_or_else(|| {
-            anyhow!("Proxmox console URI '{s}' has invalid guest kind '{kind_str}' (expected lxc or qemu)")
+        let kind_str = parts.next().ok_or_else(|| {
+            anyhow!("Proxmox console URI '{s}' is missing target kind (node|lxc|qemu)")
         })?;
-        let vmid_str = parts
-            .next()
-            .ok_or_else(|| anyhow!("Proxmox console URI '{s}' is missing numeric vmid"))?;
-        let vmid: u32 = vmid_str
-            .parse()
-            .with_context(|| format!("invalid Proxmox vmid '{vmid_str}' in '{s}'"))?;
-        if parts.next().is_some() {
-            bail!("unexpected trailing path segments in Proxmox console URI '{s}'");
-        }
+        let kind = PveGuestKind::parse(kind_str).ok_or_else(|| {
+            anyhow!(
+                "Proxmox console URI '{s}' has invalid target kind '{kind_str}' (expected node, lxc, or qemu)"
+            )
+        })?;
+
+        let vmid = match kind {
+            PveGuestKind::Node => {
+                if parts.next().is_some() {
+                    bail!("unexpected trailing path segments in Proxmox node URI '{s}'");
+                }
+                None
+            }
+            PveGuestKind::Qemu | PveGuestKind::Lxc => {
+                let vmid_str = parts
+                    .next()
+                    .ok_or_else(|| anyhow!("Proxmox console URI '{s}' is missing numeric vmid"))?;
+                let parsed: u32 = vmid_str
+                    .parse()
+                    .with_context(|| format!("invalid Proxmox vmid '{vmid_str}' in '{s}'"))?;
+                if parts.next().is_some() {
+                    bail!("unexpected trailing path segments in Proxmox console URI '{s}'");
+                }
+                Some(parsed)
+            }
+        };
 
         let mut serial = None;
         if let Some(q) = query {
@@ -95,6 +107,38 @@ impl ProxmoxConsoleTarget {
             serial,
         })
     }
+
+    /// Relative API path for requesting a `termproxy` ticket.
+    pub fn termproxy_path(&self) -> String {
+        match self.kind {
+            PveGuestKind::Node => format!("nodes/{}/termproxy", self.node),
+            PveGuestKind::Qemu | PveGuestKind::Lxc => {
+                let vmid = self.vmid.expect("guest target carries vmid");
+                format!("nodes/{}/{}/{vmid}/termproxy", self.node, self.kind)
+            }
+        }
+    }
+
+    /// Relative API path for opening the `vncwebsocket` stream.
+    pub fn websocket_path(&self) -> String {
+        match self.kind {
+            PveGuestKind::Node => format!("nodes/{}/vncwebsocket", self.node),
+            PveGuestKind::Qemu | PveGuestKind::Lxc => {
+                let vmid = self.vmid.expect("guest target carries vmid");
+                format!("nodes/{}/{}/{vmid}/vncwebsocket", self.node, self.kind)
+            }
+        }
+    }
+
+    fn display_path(&self) -> String {
+        match self.kind {
+            PveGuestKind::Node => format!("{}/node", self.node),
+            PveGuestKind::Qemu | PveGuestKind::Lxc => {
+                let vmid = self.vmid.expect("guest target carries vmid");
+                format!("{}/{}/{vmid}", self.node, self.kind)
+            }
+        }
+    }
 }
 
 /// Commands sent into an active Proxmox `termproxy` WebSocket session.
@@ -106,7 +150,7 @@ pub enum TermproxyCommand {
     Close,
 }
 
-/// Ticket and port returned by `POST /api2/json/nodes/{node}/{kind}/{vmid}/termproxy`.
+/// Ticket and port returned by `POST /api2/json/nodes/{...}/termproxy`.
 #[derive(Clone)]
 pub struct TermproxyTicket {
     pub user: String,
@@ -163,16 +207,11 @@ pub async fn connect_termproxy(
     initial_cols: u16,
     initial_rows: u16,
 ) -> Result<(mpsc::Sender<TermproxyCommand>, mpsc::Receiver<Vec<u8>>)> {
-    let http = build_http_client(cfg.insecure_tls)?;
+    let tls_policy = cfg.effective_tls_policy();
+    let http = tls::build_http_client(&tls_policy, HTTP_TIMEOUT)?;
     let auth = authenticate(&http, cfg).await?;
 
-    let ticket_url = format!(
-        "{}/api2/json/nodes/{}/{}/{}/termproxy",
-        cfg.base_url(),
-        target.node,
-        target.kind,
-        target.vmid
-    );
+    let ticket_url = format!("{}/api2/json/{}", cfg.base_url(), target.termproxy_path());
     let mut payload = serde_json::json!({});
     if let Some(ref serial) = target.serial
         && let Some(obj) = payload.as_object_mut()
@@ -187,8 +226,8 @@ pub async fn connect_termproxy(
         .await
         .with_context(|| {
             format!(
-                "failed to request Proxmox termproxy ticket for {}/{}/{}",
-                target.node, target.kind, target.vmid
+                "failed to request Proxmox termproxy ticket for {}",
+                target.display_path()
             )
         })?;
     let status = resp.status();
@@ -213,10 +252,8 @@ pub async fn connect_termproxy(
         .trim_start_matches("http://")
         .trim_end_matches('/');
     let ws_url = format!(
-        "{ws_scheme}://{host_port}/api2/json/nodes/{}/{}/{}/vncwebsocket?port={}&vncticket={}",
-        target.node,
-        target.kind,
-        target.vmid,
+        "{ws_scheme}://{host_port}/api2/json/{}?port={}&vncticket={}",
+        target.websocket_path(),
         tp.port,
         percent_encode(&tp.ticket),
     );
@@ -224,17 +261,12 @@ pub async fn connect_termproxy(
     let mut request = ws_url
         .into_client_request()
         .context("failed to construct Proxmox WebSocket request")?;
-    if let Some(header_val) = match (&cfg.token_id, &cfg.token_secret) {
-        (Some(id), Some(secret)) => {
-            HeaderValue::from_str(&format!("PVEAPIToken={id}={secret}")).ok()
-        }
-        _ => None,
-    } {
-        request.headers_mut().insert("Authorization", header_val);
-    }
+    apply_ws_auth_header(&auth, request.headers_mut());
 
-    let connector = if ws_scheme == "wss" && cfg.insecure_tls {
-        Some(build_insecure_rustls_connector()?)
+    let connector = if ws_scheme == "wss" {
+        let rustls_cfg = tls::build_rustls_client_config(&tls_policy)
+            .context("failed to build Proxmox WebSocket TLS configuration")?;
+        Some(Connector::Rustls(Arc::new(rustls_cfg)))
     } else {
         None
     };
@@ -336,6 +368,24 @@ pub async fn connect_termproxy(
     Ok((cmd_tx, out_rx))
 }
 
+fn apply_ws_auth_header(
+    auth: &ProxmoxAuth,
+    headers: &mut tokio_tungstenite::tungstenite::http::HeaderMap,
+) {
+    match auth {
+        ProxmoxAuth::ApiToken { header_value } => {
+            if let Ok(val) = HeaderValue::from_str(header_value) {
+                headers.insert("Authorization", val);
+            }
+        }
+        ProxmoxAuth::Ticket { ticket, .. } => {
+            if let Ok(val) = HeaderValue::from_str(&format!("PVEAuthCookie={ticket}")) {
+                headers.insert("Cookie", val);
+            }
+        }
+    }
+}
+
 fn parse_termproxy_ticket(value: &Value) -> Result<TermproxyTicket> {
     let data = value
         .get("data")
@@ -382,73 +432,36 @@ fn percent_encode(raw: &str) -> String {
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
-fn build_insecure_rustls_connector() -> Result<Connector> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let cfg = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
-        .with_no_client_auth();
-    Ok(Connector::Rustls(Arc::new(cfg)))
-}
-
-#[derive(Debug)]
-struct AcceptAnyServerCert;
-
-impl ServerCertVerifier for AcceptAnyServerCert {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> std::result::Result<ServerCertVerified, RustlsError> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_lxc_and_qemu_uris() {
+    fn parses_node_lxc_and_qemu_uris() {
+        let node = ProxmoxConsoleTarget::parse("pve://pve01/node").expect("node uri");
+        assert_eq!(node.node, "pve01");
+        assert_eq!(node.kind, PveGuestKind::Node);
+        assert_eq!(node.vmid, None);
+        assert_eq!(node.serial, None);
+        assert_eq!(node.termproxy_path(), "nodes/pve01/termproxy");
+        assert_eq!(node.websocket_path(), "nodes/pve01/vncwebsocket");
+
         let lxc = ProxmoxConsoleTarget::parse("pve://node01/lxc/104").expect("lxc uri");
         assert_eq!(lxc.node, "node01");
         assert_eq!(lxc.kind, PveGuestKind::Lxc);
-        assert_eq!(lxc.vmid, 104);
+        assert_eq!(lxc.vmid, Some(104));
         assert_eq!(lxc.serial, None);
+        assert_eq!(lxc.termproxy_path(), "nodes/node01/lxc/104/termproxy");
+        assert_eq!(lxc.websocket_path(), "nodes/node01/lxc/104/vncwebsocket");
 
         let qemu =
             ProxmoxConsoleTarget::parse("pve://node01/qemu/201?serial=serial0").expect("qemu uri");
         assert_eq!(qemu.node, "node01");
         assert_eq!(qemu.kind, PveGuestKind::Qemu);
-        assert_eq!(qemu.vmid, 201);
+        assert_eq!(qemu.vmid, Some(201));
         assert_eq!(qemu.serial.as_deref(), Some("serial0"));
+        assert_eq!(qemu.termproxy_path(), "nodes/node01/qemu/201/termproxy");
+        assert_eq!(qemu.websocket_path(), "nodes/node01/qemu/201/vncwebsocket");
     }
 
     #[test]
@@ -457,6 +470,39 @@ mod tests {
         assert!(ProxmoxConsoleTarget::parse("pve://node01/vbox/104").is_err());
         assert!(ProxmoxConsoleTarget::parse("pve://node01/qemu/notanumber").is_err());
         assert!(ProxmoxConsoleTarget::parse("pve://node01/qemu").is_err());
+        assert!(ProxmoxConsoleTarget::parse("pve://node01/node/104").is_err());
+    }
+
+    #[test]
+    fn applies_token_and_ticket_ws_auth_headers() {
+        let mut token_headers = tokio_tungstenite::tungstenite::http::HeaderMap::new();
+        apply_ws_auth_header(
+            &ProxmoxAuth::ApiToken {
+                header_value: "PVEAPIToken=root@pam!bssh=secret".to_string(),
+            },
+            &mut token_headers,
+        );
+        assert_eq!(
+            token_headers
+                .get("Authorization")
+                .and_then(|v| v.to_str().ok()),
+            Some("PVEAPIToken=root@pam!bssh=secret")
+        );
+        assert!(token_headers.get("Cookie").is_none());
+
+        let mut ticket_headers = tokio_tungstenite::tungstenite::http::HeaderMap::new();
+        apply_ws_auth_header(
+            &ProxmoxAuth::Ticket {
+                ticket: "PVE:ticket123".to_string(),
+                csrf_token: "csrf".to_string(),
+            },
+            &mut ticket_headers,
+        );
+        assert_eq!(
+            ticket_headers.get("Cookie").and_then(|v| v.to_str().ok()),
+            Some("PVEAuthCookie=PVE:ticket123")
+        );
+        assert!(ticket_headers.get("Authorization").is_none());
     }
 
     #[test]
@@ -480,6 +526,17 @@ mod tests {
         assert!(validate_auth_response(b"OK").is_ok());
         assert!(validate_auth_response(b"OK\n").is_ok());
         assert!(validate_auth_response(b"ERR invalid ticket").is_err());
+    }
+
+    #[test]
+    fn builds_tls_connector_from_policy() {
+        let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pinned =
+            tls::build_rustls_client_config(&tls::TlsPolicy::PinFingerprint(fp.to_string()));
+        assert!(pinned.is_ok());
+
+        let insecure = tls::build_rustls_client_config(&tls::TlsPolicy::Insecure);
+        assert!(insecure.is_ok());
     }
 
     #[test]

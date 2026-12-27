@@ -1,5 +1,5 @@
 use super::{InventoryProvider, config_bool, run_command};
-use crate::models::{DiscoveredHost, Source};
+use crate::models::{DiscoveredHost, ProviderMeta, Source};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
@@ -30,7 +30,8 @@ fn parse_status(root: &Value, include_offline: bool) -> Vec<DiscoveredHost> {
     peers
         .values()
         .filter_map(|peer| {
-            if !include_offline && peer.get("Online").and_then(|v| v.as_bool()) == Some(false) {
+            let online = peer.get("Online").and_then(|v| v.as_bool()).unwrap_or(true);
+            if !include_offline && !online {
                 return None;
             }
 
@@ -58,23 +59,38 @@ fn parse_status(root: &Value, include_offline: bool) -> Vec<DiscoveredHost> {
                 })
                 .unwrap_or_default();
             tags.push("tailscale".to_string());
-            if let Some(os) = peer.get("OS").and_then(|os| os.as_str())
-                && !os.is_empty()
-            {
-                tags.push(os.to_lowercase());
+            let os = peer
+                .get("OS")
+                .and_then(|os| os.as_str())
+                .filter(|os| !os.is_empty())
+                .map(str::to_lowercase);
+            if let Some(ref os_name) = os {
+                tags.push(os_name.clone());
             }
 
+            let id = peer.get("ID").and_then(|id| id.as_str())?.to_string();
+            let name = peer
+                .get("HostName")
+                .and_then(|name| name.as_str())?
+                .to_string();
+            let status = if online { "online" } else { "offline" }.to_string();
+
             Some(DiscoveredHost {
-                external_id: peer.get("ID").and_then(|id| id.as_str())?.to_string(),
-                name: peer
-                    .get("HostName")
-                    .and_then(|name| name.as_str())?
-                    .to_string(),
+                external_id: id.clone(),
+                name,
                 host,
                 user: None,
                 port: None,
                 key_path: None,
                 tags,
+                provider_meta: Some(ProviderMeta {
+                    provider: Some("tailscale".to_string()),
+                    node: os,
+                    resource_kind: Some("peer".to_string()),
+                    resource_id: Some(id),
+                    status: Some(status),
+                    ..Default::default()
+                }),
                 ..Default::default()
             })
         })
@@ -113,8 +129,23 @@ mod tests {
         assert_eq!(hosts[0].external_id, "peer-a");
         assert_eq!(hosts[0].host, "web.tail.ts.net");
         assert_eq!(hosts[0].tags, ["prod", "web", "tailscale", "linux"]);
+        let meta = hosts[0].provider_meta.as_ref().expect("tailscale meta");
+        assert_eq!(meta.provider.as_deref(), Some("tailscale"));
+        assert_eq!(meta.node.as_deref(), Some("linux"));
+        assert_eq!(meta.status.as_deref(), Some("online"));
 
         let hosts = parse_status(&value, true);
         assert_eq!(hosts.len(), 2);
+        let offline = hosts
+            .iter()
+            .find(|h| h.external_id == "peer-b")
+            .expect("peer-b");
+        assert_eq!(
+            offline
+                .provider_meta
+                .as_ref()
+                .and_then(|m| m.status.as_deref()),
+            Some("offline")
+        );
     }
 }

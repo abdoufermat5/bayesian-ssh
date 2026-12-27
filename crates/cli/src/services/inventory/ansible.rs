@@ -1,5 +1,5 @@
 use super::{InventoryProvider, config_str, run_command};
-use crate::models::{DiscoveredHost, Source};
+use crate::models::{DiscoveredHost, ProviderMeta, Source};
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -132,6 +132,7 @@ fn parse_inventory(root: &Value) -> Vec<DiscoveredHost> {
                 .map(|set| set.into_iter().map(str::to_string).collect())
                 .unwrap_or_default();
             tags.sort();
+            let primary_group = tags.first().cloned();
             tags.push("ansible".to_string());
 
             DiscoveredHost {
@@ -148,6 +149,13 @@ fn parse_inventory(root: &Value) -> Vec<DiscoveredHost> {
                     .and_then(|key| key.as_str())
                     .map(|key| key.to_string()),
                 tags,
+                provider_meta: Some(ProviderMeta {
+                    provider: Some("ansible".to_string()),
+                    pool: primary_group,
+                    resource_kind: Some("host".to_string()),
+                    resource_id: Some(name.to_string()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }
         })
@@ -212,6 +220,9 @@ mod tests {
         assert_eq!(web.port, Some(2222));
         assert_eq!(web.key_path.as_deref(), Some("~/.ssh/id_ed25519"));
         assert_eq!(web.tags, ["prod", "web", "ansible"]);
+        let web_meta = web.provider_meta.as_ref().expect("ansible meta");
+        assert_eq!(web_meta.provider.as_deref(), Some("ansible"));
+        assert_eq!(web_meta.pool.as_deref(), Some("prod"));
 
         let db = hosts.iter().find(|host| host.name == "db01").unwrap();
         assert_eq!(db.host, "db01");

@@ -1,41 +1,33 @@
-//! VMware vSphere / vCenter REST API inventory provider and power actions.
+//! VMware vSphere / vCenter REST API inventory provider.
 //!
 //! Authenticates via `POST /api/session` (vSphere 7.0 U2+/8.0) with automatic
 //! fallback to the legacy `POST /rest/com/vmware/cis/session` endpoint.
-//! Discovers guest IPs via VMware Tools; falls back to `vsphere://<host>/<vm>`
-//! so out-of-band serial/WebMKS rescue consoles remain reachable.
+//! Discovers ESXi host nodes (best-effort) and virtual machines with parallel
+//! guest IP lookup filtered via [`super::ip_filter`]. Falls back to
+//! `vsphere://<host>/<vm>` so out-of-band serial/WebMKS rescue consoles remain
+//! reachable even when VMware Tools is absent.
 
+use super::discover::SourceTestResult;
+use super::ip_filter::{self, IpCandidate};
 use super::proxmox::block_on_sync;
+use super::secrets::SourceSecretStore;
+use super::tls::{self, TlsPolicy};
 use super::{InventoryProvider, config_bool, config_str};
-use crate::models::{DiscoveredHost, Source};
+use crate::models::{DiscoveredHost, ProviderMeta, Source};
 use anyhow::{Context, Result, anyhow, bail};
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt;
+use std::net::IpAddr;
 use std::time::Duration;
+use tracing::warn;
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const TLS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const GUEST_IP_CONCURRENCY: usize = 12;
 pub const SESSION_HEADER: &str = "vmware-api-session-id";
-
-/// Power actions supported by the vCenter VM Power REST API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VmwarePowerAction {
-    Start,
-    Stop,
-    Reset,
-    Suspend,
-}
-
-impl VmwarePowerAction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Start => "start",
-            Self::Stop => "stop",
-            Self::Reset => "reset",
-            Self::Suspend => "suspend",
-        }
-    }
-}
 
 /// Connection configuration for a VMware vCenter REST endpoint.
 ///
@@ -46,8 +38,13 @@ pub struct VmwareConfig {
     pub username: String,
     pub password: String,
     pub insecure_tls: bool,
+    #[serde(skip)]
+    pub tls_policy: TlsPolicy,
     pub include_powered_off: bool,
     pub default_user: Option<String>,
+    pub preferred_cidr: Option<String>,
+    pub preferred_interface: Option<String>,
+    pub jump_via_hypervisor: bool,
 }
 
 impl fmt::Debug for VmwareConfig {
@@ -57,8 +54,12 @@ impl fmt::Debug for VmwareConfig {
             .field("username", &self.username)
             .field("password", &"[REDACTED]")
             .field("insecure_tls", &self.insecure_tls)
+            .field("tls_policy", &self.tls_policy)
             .field("include_powered_off", &self.include_powered_off)
             .field("default_user", &self.default_user)
+            .field("preferred_cidr", &self.preferred_cidr)
+            .field("preferred_interface", &self.preferred_interface)
+            .field("jump_via_hypervisor", &self.jump_via_hypervisor)
             .finish()
     }
 }
@@ -69,17 +70,31 @@ impl VmwareConfig {
             .ok_or_else(|| anyhow!("vmware source '{}' is missing 'endpoint'", source.name))?;
         let username = config_str(&source.config, "username")
             .ok_or_else(|| anyhow!("vmware source '{}' is missing 'username'", source.name))?;
-        let password = config_str(&source.config, "password")
+        let password = SourceSecretStore::new()
+            .resolve_config_secret(source.id, &source.config, "password")?
+            .map(|secret| secret.as_str().to_owned())
+            .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("vmware source '{}' is missing 'password'", source.name))?;
+        let tls_policy = TlsPolicy::from_config(&source.config)?;
+        let include_powered_off = source
+            .config
+            .get("include_powered_off")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
         Ok(Self {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             username,
             password,
-            insecure_tls: config_bool(&source.config, "insecure_tls"),
-            include_powered_off: config_bool(&source.config, "include_powered_off"),
+            insecure_tls: tls_policy.is_insecure(),
+            tls_policy,
+            include_powered_off,
             default_user: config_str(&source.config, "default_user")
                 .or_else(|| config_str(&source.config, "user")),
+            preferred_cidr: config_str(&source.config, "preferred_cidr"),
+            preferred_interface: config_str(&source.config, "preferred_interface")
+                .or_else(|| config_str(&source.config, "preferred_iface")),
+            jump_via_hypervisor: config_bool(&source.config, "jump_via_hypervisor"),
         })
     }
 
@@ -108,6 +123,15 @@ impl VmwareConfig {
     }
 }
 
+/// Parsed ESXi host entry from `GET /api/vcenter/host`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VcenterHost {
+    pub host: String,
+    pub name: String,
+    pub connection_state: Option<String>,
+    pub power_state: Option<String>,
+}
+
 /// Parsed VM entry from `GET /api/vcenter/vm`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VcenterVm {
@@ -125,15 +149,21 @@ impl InventoryProvider for VmwareProvider {
         let cfg = VmwareConfig::from_source(source)?;
         block_on_sync(async move { fetch_async(&cfg).await })
     }
+
+    fn test_connection(&self, source: &Source) -> Result<SourceTestResult> {
+        let cfg = VmwareConfig::from_source(source)?;
+        block_on_sync(async move { test_connection_async(&cfg).await })
+    }
 }
 
+/// Compatibility helper used by `vmware_console.rs`.
 pub(crate) fn build_http_client(insecure_tls: bool) -> Result<reqwest::Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .danger_accept_invalid_certs(insecure_tls)
-        .build()
-        .context("failed to build VMware HTTP client")
+    let policy = if insecure_tls {
+        TlsPolicy::Insecure
+    } else {
+        TlsPolicy::Verify
+    };
+    tls::build_http_client(&policy, HTTP_TIMEOUT)
 }
 
 /// Authenticate against vCenter, falling back to legacy `/rest/com/vmware/cis/session`.
@@ -203,15 +233,144 @@ fn extract_session_token(raw: &str) -> Result<String> {
     bail!("unexpected vCenter session token payload")
 }
 
+async fn test_connection_async(cfg: &VmwareConfig) -> Result<SourceTestResult> {
+    let client = tls::build_http_client(&cfg.tls_policy, HTTP_TIMEOUT)?;
+    let session = match create_session(&client, cfg).await {
+        Ok(session) => session,
+        Err(err) if is_tls_error(&err) => {
+            let fingerprint = tls::probe_server_cert_fingerprint(&cfg.endpoint, TLS_PROBE_TIMEOUT)
+                .await
+                .ok()
+                .map(|hex| TlsPolicy::format_fingerprint(&hex));
+            return Ok(SourceTestResult {
+                ok: false,
+                summary: format!("TLS verification failed: {err}"),
+                untrusted_cert_fingerprint: fingerprint,
+                ..Default::default()
+            });
+        }
+        Err(err) => return Err(err),
+    };
+
+    let vms = list_vms(&client, &session, cfg).await?;
+    let mut warnings = Vec::new();
+    let esxi_hosts = match list_esxi_hosts(&client, &session, cfg.base_url()).await {
+        Ok(hosts) => hosts,
+        Err(err) => {
+            warnings.push(format!("Could not list ESXi hosts: {err}"));
+            Vec::new()
+        }
+    };
+
+    let node_count = esxi_hosts.len();
+    let guest_count = vms.len();
+    let host_count = node_count + guest_count;
+    Ok(SourceTestResult {
+        ok: true,
+        summary: format!("Connected ({node_count} ESXi host(s), {guest_count} VM(s))"),
+        cluster_name: Some(cfg.endpoint_host()),
+        host_count,
+        node_count,
+        guest_count,
+        untrusted_cert_fingerprint: None,
+        warnings,
+    })
+}
+
 async fn fetch_async(cfg: &VmwareConfig) -> Result<Vec<DiscoveredHost>> {
-    let client = build_http_client(cfg.insecure_tls)?;
+    let client = tls::build_http_client(&cfg.tls_policy, HTTP_TIMEOUT)?;
     let session = create_session(&client, cfg).await?;
     let endpoint_host = cfg.endpoint_host();
 
+    let esxi_hosts = match list_esxi_hosts(&client, &session, cfg.base_url()).await {
+        Ok(hosts) => hosts,
+        Err(err) => {
+            warn!("vCenter ESXi host discovery skipped (best-effort): {err}");
+            Vec::new()
+        }
+    };
+
+    let vms = list_vms(&client, &session, cfg).await?;
+    let powered_on_ids: Vec<String> = vms
+        .iter()
+        .filter(|vm| vm.power_state == "POWERED_ON")
+        .map(|vm| vm.vm.clone())
+        .collect();
+
+    let guest_ips: HashMap<String, String> = stream::iter(powered_on_ids)
+        .map(|vm_id| {
+            let client = client.clone();
+            let session = session.clone();
+            let base_url = cfg.base_url().to_string();
+            let pref_cidr = cfg.preferred_cidr.clone();
+            let pref_iface = cfg.preferred_interface.clone();
+            async move {
+                let ip = discover_guest_ip(
+                    &client,
+                    &session,
+                    &base_url,
+                    &vm_id,
+                    pref_cidr.as_deref(),
+                    pref_iface.as_deref(),
+                )
+                .await;
+                ip.map(|addr| (vm_id, addr))
+            }
+        })
+        .buffer_unordered(GUEST_IP_CONCURRENCY)
+        .filter_map(|item| async move { item })
+        .collect()
+        .await;
+
+    let mut hosts = Vec::with_capacity(esxi_hosts.len() + vms.len());
+    for esxi in esxi_hosts {
+        hosts.push(esxi_to_discovered_host(esxi, cfg.default_user.as_deref()));
+    }
+    for vm in vms {
+        let discovered_ip = guest_ips.get(&vm.vm).map(String::as_str);
+        hosts.push(vm_to_discovered_host(
+            vm,
+            &endpoint_host,
+            discovered_ip,
+            cfg,
+        ));
+    }
+
+    Ok(hosts)
+}
+
+async fn list_esxi_hosts(
+    client: &reqwest::Client,
+    session: &str,
+    base_url: &str,
+) -> Result<Vec<VcenterHost>> {
+    let url = format!("{base_url}/api/vcenter/host");
+    let resp = client
+        .get(&url)
+        .header(SESSION_HEADER, session)
+        .send()
+        .await
+        .context("failed to list vCenter ESXi hosts")?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("vCenter ESXi host list request failed with HTTP {status}");
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .context("invalid JSON from vCenter ESXi host list")?;
+    Ok(parse_vcenter_hosts(&body))
+}
+
+async fn list_vms(
+    client: &reqwest::Client,
+    session: &str,
+    cfg: &VmwareConfig,
+) -> Result<Vec<VcenterVm>> {
     let list_url = format!("{}/api/vcenter/vm", cfg.base_url());
     let resp = client
         .get(&list_url)
-        .header(SESSION_HEADER, &session)
+        .header(SESSION_HEADER, session)
         .send()
         .await
         .context("failed to list vCenter VMs")?;
@@ -224,39 +383,7 @@ async fn fetch_async(cfg: &VmwareConfig) -> Result<Vec<DiscoveredHost>> {
         .json()
         .await
         .context("invalid JSON from vCenter VM list")?;
-    let vms = parse_vcenter_vms(&body, cfg.include_powered_off);
-
-    let mut hosts = Vec::with_capacity(vms.len());
-    for vm in vms {
-        let discovered_ip = if vm.power_state == "POWERED_ON" {
-            discover_guest_ip(&client, &session, cfg.base_url(), &vm.vm).await
-        } else {
-            None
-        };
-        let host = discovered_ip.unwrap_or_else(|| format!("vsphere://{endpoint_host}/{}", vm.vm));
-
-        let mut tags = vec![
-            "vmware".to_string(),
-            format!("power:{}", vm.power_state.to_ascii_lowercase()),
-        ];
-        if let Some(cpus) = vm.cpu_count {
-            tags.push(format!("cpu:{cpus}"));
-        }
-        if let Some(mem) = vm.memory_size_mib {
-            tags.push(format!("mem:{mem}MiB"));
-        }
-
-        hosts.push(DiscoveredHost {
-            external_id: vm.vm,
-            name: vm.name,
-            host,
-            user: cfg.default_user.clone(),
-            tags,
-            ..Default::default()
-        });
-    }
-
-    Ok(hosts)
+    Ok(parse_vcenter_vms(&body, cfg.include_powered_off))
 }
 
 async fn discover_guest_ip(
@@ -264,6 +391,8 @@ async fn discover_guest_ip(
     session: &str,
     base_url: &str,
     vm_id: &str,
+    preferred_cidr: Option<&str>,
+    preferred_iface: Option<&str>,
 ) -> Option<String> {
     let url = format!("{base_url}/api/vcenter/vm/{vm_id}/guest/networking/interfaces");
     let resp = client
@@ -276,42 +405,132 @@ async fn discover_guest_ip(
         return None;
     }
     let body: Value = resp.json().await.ok()?;
-    parse_guest_interfaces(&body)
+    let candidates = parse_guest_ip_candidates(&body);
+    ip_filter::select_best_ip(&candidates, preferred_cidr, preferred_iface)
 }
 
-/// Execute a vCenter VM power action (`start`, `stop`, `reset`, `suspend`).
-pub async fn execute_power_action(
-    cfg: &VmwareConfig,
-    vm_id: &str,
-    action: VmwarePowerAction,
-) -> Result<()> {
-    let client = build_http_client(cfg.insecure_tls)?;
-    let session = create_session(&client, cfg).await?;
-
-    let url = format!(
-        "{}/api/vcenter/vm/{vm_id}/power?action={}",
-        cfg.base_url(),
-        action.as_str()
-    );
-    let resp = client
-        .post(&url)
-        .header(SESSION_HEADER, &session)
-        .send()
-        .await
-        .with_context(|| {
-            format!(
-                "vCenter power action '{}' failed for {vm_id}",
-                action.as_str()
-            )
-        })?;
-    let status = resp.status();
-    if !status.is_success() {
-        bail!(
-            "vCenter power action '{}' failed with HTTP {status}",
-            action.as_str()
-        );
+fn esxi_to_discovered_host(esxi: VcenterHost, default_user: Option<&str>) -> DiscoveredHost {
+    let status = esxi
+        .connection_state
+        .as_deref()
+        .or(esxi.power_state.as_deref())
+        .map(str::to_ascii_lowercase);
+    let mut tags = vec!["vmware".to_string(), "esxi".to_string()];
+    if let Some(ref st) = status {
+        tags.push(format!("status:{st}"));
     }
-    Ok(())
+    DiscoveredHost {
+        external_id: format!("esxi:{}", esxi.host),
+        name: esxi.name.clone(),
+        host: esxi.name.clone(),
+        user: default_user.map(str::to_owned),
+        tags,
+        provider_meta: Some(ProviderMeta {
+            provider: Some("vmware".to_string()),
+            node: Some(esxi.name.clone()),
+            node_host: Some(esxi.name),
+            resource_kind: Some("esxi".to_string()),
+            resource_id: Some(esxi.host),
+            status,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn vm_to_discovered_host(
+    vm: VcenterVm,
+    endpoint_host: &str,
+    discovered_ip: Option<&str>,
+    cfg: &VmwareConfig,
+) -> DiscoveredHost {
+    let console_uri = format!("vsphere://{endpoint_host}/{}", vm.vm);
+    let host = discovered_ip
+        .map(str::to_owned)
+        .unwrap_or_else(|| console_uri.clone());
+    let status = vm.power_state.to_ascii_lowercase();
+
+    let mut tags = vec!["vmware".to_string(), format!("power:{status}")];
+    if let Some(cpus) = vm.cpu_count {
+        tags.push(format!("cpu:{cpus}"));
+    }
+    if let Some(mem) = vm.memory_size_mib {
+        tags.push(format!("mem:{mem}MiB"));
+    }
+
+    DiscoveredHost {
+        external_id: vm.vm.clone(),
+        name: vm.name,
+        host,
+        user: cfg.default_user.clone(),
+        tags,
+        console_uri: Some(console_uri),
+        provider_meta: Some(ProviderMeta {
+            provider: Some("vmware".to_string()),
+            resource_kind: Some("vm".to_string()),
+            resource_id: Some(vm.vm),
+            status: Some(status),
+            cpus: vm.cpu_count.and_then(|c| u32::try_from(c).ok()),
+            memory_mb: vm.memory_size_mib,
+            jump_via_hypervisor: cfg.jump_via_hypervisor,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn is_tls_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let msg = cause.to_string().to_ascii_lowercase();
+        msg.contains("certificate")
+            || msg.contains("unknown issuer")
+            || msg.contains("unknownissuer")
+            || msg.contains("invalid peer")
+            || msg.contains("self signed")
+            || msg.contains("self-signed")
+            || msg.contains("bad certificate")
+            || msg.contains("fingerprint mismatch")
+    })
+}
+
+/// Parse `GET /api/vcenter/host` (supports bare array and legacy `{"value": [...]}`).
+pub fn parse_vcenter_hosts(value: &Value) -> Vec<VcenterHost> {
+    let items = value
+        .as_array()
+        .or_else(|| value.get("value").and_then(Value::as_array));
+    let Some(items) = items else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in items {
+        let Some(host) = item
+            .get("host")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(host)
+            .to_string();
+        out.push(VcenterHost {
+            host: host.to_string(),
+            name,
+            connection_state: item
+                .get("connection_state")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            power_state: item
+                .get("power_state")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        });
+    }
+    out
 }
 
 /// Parse `GET /api/vcenter/vm` (supports both bare array and legacy `{"value": [...]}`).
@@ -359,16 +578,24 @@ pub fn parse_vcenter_vms(value: &Value, include_powered_off: bool) -> Vec<Vcente
     out
 }
 
-/// Extract the first non-loopback IPv4 (falling back to IPv6) from
-/// `GET /api/vcenter/vm/{vm}/guest/networking/interfaces`.
-pub fn parse_guest_interfaces(value: &Value) -> Option<String> {
-    let items = value
+/// Parse IP candidates from `GET /api/vcenter/vm/{vm}/guest/networking/interfaces`.
+pub fn parse_guest_ip_candidates(value: &Value) -> Vec<IpCandidate> {
+    let Some(items) = value
         .as_array()
-        .or_else(|| value.get("value").and_then(Value::as_array))?;
+        .or_else(|| value.get("value").and_then(Value::as_array))
+    else {
+        return Vec::new();
+    };
 
-    let mut ipv6_fallback: Option<String> = None;
-
+    let mut candidates = Vec::new();
     for iface in items {
+        let iface_name = iface
+            .get("name")
+            .or_else(|| iface.get("label"))
+            .or_else(|| iface.get("nic"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
         let Some(addresses) = iface.pointer("/ip/ip_addresses").and_then(Value::as_array) else {
             continue;
         };
@@ -376,31 +603,55 @@ pub fn parse_guest_interfaces(value: &Value) -> Option<String> {
             let Some(raw) = entry.get("ip_address").and_then(Value::as_str) else {
                 continue;
             };
-            let ip = raw.trim();
-            if let Ok(v4) = ip.parse::<std::net::Ipv4Addr>()
-                && !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_unspecified()
-            {
-                return Some(ip.to_string());
-            }
-            if ipv6_fallback.is_none()
-                && let Ok(v6) = ip.parse::<std::net::Ipv6Addr>()
-                && !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !ip.to_ascii_lowercase().starts_with("fe80:")
-            {
-                ipv6_fallback = Some(ip.to_string());
+            let cleaned = raw.trim().split('/').next().unwrap_or(raw.trim());
+            let cleaned = cleaned.split('%').next().unwrap_or(cleaned);
+            if let Ok(ip) = cleaned.trim().parse::<IpAddr>() {
+                candidates.push(IpCandidate {
+                    ip,
+                    interface: iface_name.clone(),
+                });
             }
         }
     }
+    candidates
+}
 
-    ipv6_fallback
+/// Select the best SSH-reachable IP from
+/// `GET /api/vcenter/vm/{vm}/guest/networking/interfaces`, filtering virtual
+/// and loopback addresses via [`ip_filter::select_best_ip`].
+pub fn parse_guest_interfaces(value: &Value) -> Option<String> {
+    let candidates = parse_guest_ip_candidates(value);
+    ip_filter::select_best_ip(&candidates, None, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::SourceKind;
+
+    #[test]
+    fn parses_vcenter_hosts_and_maps_esxi_node() {
+        let json = serde_json::json!([
+            {
+                "host": "host-10",
+                "name": "esxi-01.lab.local",
+                "connection_state": "CONNECTED",
+                "power_state": "POWERED_ON"
+            }
+        ]);
+        let hosts = parse_vcenter_hosts(&json);
+        assert_eq!(hosts.len(), 1);
+        let discovered = esxi_to_discovered_host(hosts[0].clone(), Some("root"));
+        assert_eq!(discovered.external_id, "esxi:host-10");
+        assert_eq!(discovered.host, "esxi-01.lab.local");
+        assert_eq!(discovered.user.as_deref(), Some("root"));
+        let meta = discovered.provider_meta.expect("provider_meta");
+        assert_eq!(meta.provider.as_deref(), Some("vmware"));
+        assert_eq!(meta.resource_kind.as_deref(), Some("esxi"));
+        assert_eq!(meta.node.as_deref(), Some("esxi-01.lab.local"));
+        assert_eq!(meta.node_host.as_deref(), Some("esxi-01.lab.local"));
+        assert_eq!(meta.status.as_deref(), Some("connected"));
+    }
 
     #[test]
     fn parses_vcenter_vms_array_and_legacy_envelope() {
@@ -434,10 +685,18 @@ mod tests {
     }
 
     #[test]
-    fn parses_guest_interfaces_prefers_ipv4() {
+    fn parses_guest_interfaces_filters_virtual_and_prefers_ipv4() {
         let json = serde_json::json!([
             {
-                "nic": "4000",
+                "name": "docker0",
+                "ip": { "ip_addresses": [{ "ip_address": "172.17.0.1" }] }
+            },
+            {
+                "name": "veth1234",
+                "ip": { "ip_addresses": [{ "ip_address": "10.99.0.1" }] }
+            },
+            {
+                "name": "ens192",
                 "ip": {
                     "ip_addresses": [
                         { "ip_address": "127.0.0.1" },
@@ -476,15 +735,61 @@ mod tests {
     }
 
     #[test]
-    fn vmware_config_redacts_password() {
+    fn vm_to_discovered_host_sets_console_uri_and_meta() {
         let cfg = VmwareConfig {
-            endpoint: "https://vc01.local:443/".to_string(),
-            username: "administrator@vsphere.local".to_string(),
-            password: "very-secret-password".to_string(),
-            insecure_tls: true,
-            include_powered_off: false,
-            default_user: None,
+            endpoint: "https://vc01.local/".to_string(),
+            username: "admin".to_string(),
+            password: "secret".to_string(),
+            insecure_tls: false,
+            tls_policy: TlsPolicy::Verify,
+            include_powered_off: true,
+            default_user: Some("ops".to_string()),
+            preferred_cidr: None,
+            preferred_interface: None,
+            jump_via_hypervisor: true,
         };
+        let vm = VcenterVm {
+            vm: "vm-7".to_string(),
+            name: "rescue-box".to_string(),
+            power_state: "POWERED_OFF".to_string(),
+            cpu_count: Some(2),
+            memory_size_mib: Some(4096),
+        };
+        let host = vm_to_discovered_host(vm, "vc01.local", None, &cfg);
+        assert_eq!(host.host, "vsphere://vc01.local/vm-7");
+        assert_eq!(
+            host.console_uri.as_deref(),
+            Some("vsphere://vc01.local/vm-7")
+        );
+        let meta = host.provider_meta.expect("provider_meta");
+        assert_eq!(meta.provider.as_deref(), Some("vmware"));
+        assert_eq!(meta.resource_kind.as_deref(), Some("vm"));
+        assert_eq!(meta.resource_id.as_deref(), Some("vm-7"));
+        assert_eq!(meta.status.as_deref(), Some("powered_off"));
+        assert_eq!(meta.cpus, Some(2));
+        assert_eq!(meta.memory_mb, Some(4096));
+        assert!(meta.jump_via_hypervisor);
+    }
+
+    #[test]
+    fn vmware_config_defaults_include_powered_off_and_redacts_password() {
+        let src = Source::new(
+            "vc01".to_string(),
+            SourceKind::Vmware,
+            serde_json::json!({
+                "endpoint": "https://vc01.local:443/",
+                "username": "administrator@vsphere.local",
+                "password": "very-secret-password",
+                "preferred_cidr": "10.20.0.0/16",
+                "preferred_interface": "ens192",
+                "jump_via_hypervisor": true
+            }),
+        );
+        let cfg = VmwareConfig::from_source(&src).expect("config");
+        assert!(cfg.include_powered_off);
+        assert!(cfg.jump_via_hypervisor);
+        assert_eq!(cfg.preferred_cidr.as_deref(), Some("10.20.0.0/16"));
+        assert_eq!(cfg.preferred_interface.as_deref(), Some("ens192"));
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("very-secret-password"));
         assert!(rendered.contains("[REDACTED]"));

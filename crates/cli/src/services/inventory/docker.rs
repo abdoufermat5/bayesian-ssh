@@ -1,15 +1,13 @@
-//! Docker / Podman container inventory provider powered by `bollard`.
-//!
-//! Discovers running (or all, when `include_stopped: true`) containers over a
-//! local Unix socket (Docker `/var/run/docker.sock` or rootless/system Podman
-//! socket), explicit `socket` path, or HTTP/TCP Docker endpoint.
+//! Docker / Podman container inventory provider powered by `bollard`, with
+//! remote Docker-over-SSH discovery via `ssh <host> docker ps --format '{{json .}}'`.
 
 use super::proxmox::block_on_sync;
-use super::{InventoryProvider, config_bool, config_str};
-use crate::models::{DiscoveredHost, Source};
+use super::{InventoryProvider, config_bool, config_str, run_command};
+use crate::models::{DiscoveredHost, ProviderMeta, Source};
 use anyhow::{Context, Result, bail};
 use bollard::query_parameters::ListContainersOptionsBuilder;
 use bollard::{API_DEFAULT_VERSION, Docker};
+use serde_json::Value;
 use std::collections::HashMap;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
@@ -44,8 +42,109 @@ pub struct DockerProvider;
 impl InventoryProvider for DockerProvider {
     fn fetch(&self, source: &Source) -> Result<Vec<DiscoveredHost>> {
         let cfg = DockerConfig::from_source(source);
+        let has_socket = cfg.socket.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !has_socket
+            && let Some(ssh_host) = cfg
+                .ssh_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return fetch_via_ssh(ssh_host, cfg.include_stopped, cfg.default_user.as_deref());
+        }
         block_on_sync(async move { fetch_async(&cfg).await })
     }
+}
+
+fn fetch_via_ssh(
+    ssh_host: &str,
+    include_stopped: bool,
+    default_user: Option<&str>,
+) -> Result<Vec<DiscoveredHost>> {
+    let mut args = vec![
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=10".to_string(),
+        "--".to_string(),
+        ssh_host.to_string(),
+        "docker".to_string(),
+        "ps".to_string(),
+    ];
+    if include_stopped {
+        args.push("--all".to_string());
+    }
+    args.push("--format".to_string());
+    // Quote format string for the remote shell so the space inside `{{json .}}` is preserved.
+    args.push("'{{json .}}'".to_string());
+
+    let output = run_command("ssh", &args, "install OpenSSH client")?;
+    Ok(parse_docker_ps_jsonl(&output, ssh_host, default_user))
+}
+
+/// Parse newline-delimited JSON objects emitted by `docker ps --format '{{json .}}'`.
+pub fn parse_docker_ps_jsonl(
+    output: &str,
+    ssh_host: &str,
+    default_user: Option<&str>,
+) -> Vec<DiscoveredHost> {
+    let mut hosts = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(id) = obj
+            .get("ID")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let raw_name = obj
+            .get("Names")
+            .and_then(Value::as_str)
+            .and_then(|s| s.split(',').next())
+            .unwrap_or(id);
+        let image = obj.get("Image").and_then(Value::as_str);
+        let state = obj
+            .get("State")
+            .or_else(|| obj.get("Status"))
+            .and_then(Value::as_str);
+        let labels = parse_docker_ps_labels(obj.get("Labels").and_then(Value::as_str));
+        hosts.push(container_to_discovered_host(
+            id,
+            raw_name,
+            image,
+            state,
+            &labels,
+            Some(ssh_host),
+            default_user,
+        ));
+    }
+    hosts
+}
+
+fn parse_docker_ps_labels(raw: Option<&str>) -> HashMap<String, String> {
+    let mut labels = HashMap::new();
+    let Some(raw) = raw else {
+        return labels;
+    };
+    for pair in raw.split(',') {
+        let entry = pair.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = entry.split_once('=') {
+            labels.insert(k.trim().to_string(), v.trim().to_string());
+        } else {
+            labels.insert(entry.to_string(), String::new());
+        }
+    }
+    labels
 }
 
 /// Connect to Docker or Podman using an explicit socket/URL or local auto-detection.
@@ -62,7 +161,7 @@ pub(crate) fn connect_docker(socket: Option<&str>, ssh_host: Option<&str>) -> Re
     if let Some(host) = ssh_host.map(str::trim).filter(|s| !s.is_empty()) {
         bail!(
             "direct SSH Docker transport for '{host}' requires bollard's 'ssh' feature; \
-             forward the remote socket locally and configure 'socket'"
+             use DockerProvider::fetch() or configure 'socket'"
         );
     }
 
@@ -125,14 +224,19 @@ pub fn container_to_discovered_host(
     ssh_host: Option<&str>,
     default_user: Option<&str>,
 ) -> DiscoveredHost {
+    let short_id = short_container_id(container_id);
     let trimmed_name = raw_name.trim().trim_start_matches('/');
     let display_name = if trimmed_name.is_empty() {
-        short_container_id(container_id).to_string()
+        short_id.to_string()
     } else {
         trimmed_name.to_string()
     };
 
-    let host_uri = match ssh_host.map(str::trim).filter(|s| !s.is_empty()) {
+    let clean_ssh_host = ssh_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let host_uri = match &clean_ssh_host {
         Some(remote) => format!("docker://{remote}/{display_name}"),
         None => format!("docker://{display_name}"),
     };
@@ -141,7 +245,11 @@ pub fn container_to_discovered_host(
     if let Some(img) = image.map(str::trim).filter(|s| !s.is_empty()) {
         tags.push(format!("image:{img}"));
     }
-    if let Some(st) = state.map(str::trim).filter(|s| !s.is_empty()) {
+    let normalized_state = state
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if let Some(ref st) = normalized_state {
         tags.push(format!("state:{st}"));
     }
     let mut label_pairs: Vec<(&String, &String)> = labels.iter().collect();
@@ -159,9 +267,19 @@ pub fn container_to_discovered_host(
     DiscoveredHost {
         external_id: container_id.to_string(),
         name: display_name,
-        host: host_uri,
+        host: host_uri.clone(),
         user: default_user.map(str::to_owned),
         tags,
+        console_uri: Some(host_uri),
+        provider_meta: Some(ProviderMeta {
+            provider: Some("docker".to_string()),
+            node: clean_ssh_host.clone(),
+            node_host: clean_ssh_host,
+            resource_kind: Some("container".to_string()),
+            resource_id: Some(short_id.to_string()),
+            status: normalized_state,
+            ..Default::default()
+        }),
         ..Default::default()
     }
 }
@@ -194,6 +312,7 @@ mod tests {
         assert_eq!(host.external_id, "abcdef0123456789abcdef");
         assert_eq!(host.name, "billing-api");
         assert_eq!(host.host, "docker://billing-api");
+        assert_eq!(host.console_uri.as_deref(), Some("docker://billing-api"));
         assert_eq!(host.user.as_deref(), Some("app"));
         assert_eq!(
             host.tags,
@@ -205,6 +324,12 @@ mod tests {
                 "label:env=prod",
             ]
         );
+        let meta = host.provider_meta.expect("provider_meta");
+        assert_eq!(meta.provider.as_deref(), Some("docker"));
+        assert_eq!(meta.resource_kind.as_deref(), Some("container"));
+        assert_eq!(meta.resource_id.as_deref(), Some("abcdef012345"));
+        assert_eq!(meta.status.as_deref(), Some("running"));
+        assert_eq!(meta.node, None);
     }
 
     #[test]
@@ -221,15 +346,53 @@ mod tests {
 
         assert_eq!(host.name, "0123456789ab");
         assert_eq!(host.host, "docker://prod-node-1/0123456789ab");
+        assert_eq!(
+            host.console_uri.as_deref(),
+            Some("docker://prod-node-1/0123456789ab")
+        );
         assert!(host.tags.contains(&"docker".to_string()));
         assert!(host.tags.contains(&"state:exited".to_string()));
+        let meta = host.provider_meta.expect("provider_meta");
+        assert_eq!(meta.node.as_deref(), Some("prod-node-1"));
+        assert_eq!(meta.node_host.as_deref(), Some("prod-node-1"));
+    }
+
+    #[test]
+    fn parses_docker_ps_jsonl_over_ssh() {
+        let jsonl = "\
+{\"ID\":\"a1b2c3d4e5f67890\",\"Names\":\"api-1\",\"Image\":\"nginx:1.27\",\"State\":\"running\",\"Labels\":\"env=prod,role=edge\"}\n\
+not-json\n\
+{\"ID\":\"ffeeddccbbaa1122\",\"Names\":\"worker\",\"Image\":\"python:3.12\",\"State\":\"exited\",\"Labels\":\"\"}\n";
+        let hosts = parse_docker_ps_jsonl(jsonl, "docker-box.local", Some("root"));
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].host, "docker://docker-box.local/api-1");
+        assert_eq!(
+            hosts[0].console_uri.as_deref(),
+            Some("docker://docker-box.local/api-1")
+        );
+        assert_eq!(hosts[0].user.as_deref(), Some("root"));
+        assert!(hosts[0].tags.contains(&"label:env=prod".to_string()));
+        assert_eq!(
+            hosts[0]
+                .provider_meta
+                .as_ref()
+                .and_then(|m| m.node.as_deref()),
+            Some("docker-box.local")
+        );
+        assert_eq!(
+            hosts[1]
+                .provider_meta
+                .as_ref()
+                .and_then(|m| m.status.as_deref()),
+            Some("exited")
+        );
     }
 
     #[test]
     fn docker_config_reads_source_fields() {
         let src = Source::new(
             "podman-local".to_string(),
-            SourceKind::SshConfig,
+            SourceKind::Docker,
             serde_json::json!({
                 "socket": "/run/user/1000/podman/podman.sock",
                 "include_stopped": true,
