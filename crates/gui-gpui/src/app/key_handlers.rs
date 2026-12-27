@@ -5,6 +5,7 @@ use gpui::{Context, KeyDownEvent, Keystroke, Window};
 
 use super::BsshWorkspace;
 use super::helpers::{clipboard_for_paste, paste_into_field};
+use crate::components::overlays::PendingConfirmAction;
 
 impl BsshWorkspace {
     pub(super) fn handle_key_down(
@@ -18,7 +19,25 @@ impl BsshWorkspace {
             return;
         }
 
-        // 1. Add / Edit Connection Modal input routing
+        // 0. Destructive / Multi-line Paste Confirmation Modal routing
+        if self.pending_confirm.is_some() {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.pending_confirm = None;
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                }
+                "enter" => {
+                    self.execute_pending_confirm();
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 1. Add / Edit Connection Modal input routing (8 fields: 0..=7)
         if self.add_host_open {
             match ks.key.as_str() {
                 "escape" => {
@@ -27,11 +46,18 @@ impl BsshWorkspace {
                     cx.notify();
                 }
                 "tab" => {
-                    self.add_host_active_field = if ks.modifiers.shift {
-                        (self.add_host_active_field + 5) % 6
-                    } else {
-                        (self.add_host_active_field + 1) % 6
-                    };
+                    let mut next = self.add_host_active_field.min(7);
+                    for _ in 0..8 {
+                        next = if ks.modifiers.shift {
+                            (next + 7) % 8
+                        } else {
+                            (next + 1) % 8
+                        };
+                        if self.add_host_route_mode <= 1 || !(next == 5 || next == 6) {
+                            break;
+                        }
+                    }
+                    self.add_host_active_field = next;
                     cx.notify();
                 }
                 "enter" => {
@@ -40,7 +66,7 @@ impl BsshWorkspace {
                     cx.notify();
                 }
                 _ => {
-                    let idx = self.add_host_active_field.min(5);
+                    let idx = self.add_host_active_field.min(7);
                     let clip = clipboard_for_paste(ks, cx);
                     if self.add_host_fields[idx].handle_key(ks, clip) {
                         cx.notify();
@@ -193,8 +219,22 @@ impl BsshWorkspace {
                 }
                 false
             }
-            OverlayKind::Snippets if self.snippet_form_open => {
-                if let Some(idx) = self.snippet_active_field {
+            OverlayKind::Snippets => {
+                if self.snippet_var_focused {
+                    if ks.key == "escape" {
+                        self.snippet_var_focused = false;
+                        cx.notify();
+                    } else {
+                        let clip = clipboard_for_paste(ks, cx);
+                        if self.snippet_var_field.handle_key(ks, clip) {
+                            cx.notify();
+                        }
+                    }
+                    return true;
+                }
+                if self.snippet_form_open
+                    && let Some(idx) = self.snippet_active_field
+                {
                     match ks.key.as_str() {
                         "escape" => {
                             self.snippet_active_field = None;
@@ -252,8 +292,11 @@ impl BsshWorkspace {
     }
 
     pub(super) fn handle_paste_action(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.pending_confirm.is_some() {
+            return;
+        }
         if self.add_host_open {
-            let idx = self.add_host_active_field.min(5);
+            let idx = self.add_host_active_field.min(7);
             paste_into_field(&mut self.add_host_fields[idx], text);
         } else if self.workspace_switcher_open && self.new_workspace_focused {
             paste_into_field(&mut self.new_workspace_field, text);
@@ -266,6 +309,8 @@ impl BsshWorkspace {
             && let Some(idx) = self.tunnel_active_field
         {
             paste_into_field(&mut self.tunnel_fields[idx.min(3)], text);
+        } else if self.core.overlay == OverlayKind::Snippets && self.snippet_var_focused {
+            paste_into_field(&mut self.snippet_var_field, text);
         } else if self.core.overlay == OverlayKind::Snippets
             && self.snippet_form_open
             && let Some(idx) = self.snippet_active_field
@@ -275,41 +320,26 @@ impl BsshWorkspace {
             && let Some(idx) = self.pair_active_field
         {
             paste_into_field(&mut self.pair_fields[idx.min(3)], text);
-        } else if self.core.mode == WorkspaceMode::Files && self.sftp_mkdir_focused {
-            paste_into_field(&mut self.sftp_mkdir_field, text);
-        } else if self.core.mode == WorkspaceMode::Fleet && self.fleet_search_focused {
-            paste_into_field(&mut self.fleet_search_field, text);
-        } else if self.core.mode == WorkspaceMode::Fleet
-            && self.fleet_sources_open
-            && let Some(idx) = self.source_active_field
-        {
-            let field = if idx == 0 {
-                &mut self.source_name_field
-            } else {
-                &mut self.source_config_field
-            };
-            paste_into_field(field, text);
-        } else if self.core.mode == WorkspaceMode::Fleet && self.batch_cmd_focused {
-            paste_into_field(&mut self.batch_cmd_field, text);
-        } else if self.core.mode == WorkspaceMode::AiJail
-            && self.ai_jail_tab == 2
-            && self.ai_intent_focused
-        {
-            paste_into_field(&mut self.ai_intent_field, text);
-        } else if self.core.mode == WorkspaceMode::AiJail
-            && self.ai_jail_tab == 2
-            && self.ai_sandbox_focused
-        {
-            paste_into_field(&mut self.ai_sandbox_field, text);
-        } else if self.core.mode == WorkspaceMode::Settings
-            && let Some(idx) = self.llm_active_field
-        {
-            paste_into_field(&mut self.llm_fields[idx.min(2)], text);
+        } else if self.paste_mode_field(text.clone()) {
+            // Handled by an active mode-specific inline field.
         } else if self.core.overlay == OverlayKind::None
             && matches!(self.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
         {
-            self.term_selection = None;
-            let _ = self.core.send_input_active(text.as_bytes());
+            if self.core.settings.terminal.confirm_multiline_paste && text.contains('\n') {
+                if let Some(session_id) = self.core.active_session_id() {
+                    let line_count = text.lines().count().max(2);
+                    self.request_confirm(PendingConfirmAction::MultilinePaste {
+                        session_id,
+                        text,
+                        line_count,
+                    });
+                } else {
+                    return;
+                }
+            } else {
+                self.term_selection = None;
+                let _ = self.core.send_input_active(text.as_bytes());
+            }
         } else {
             return;
         }
@@ -317,21 +347,11 @@ impl BsshWorkspace {
     }
 
     pub(super) fn handle_close_overlay_action(&mut self, cx: &mut Context<Self>) {
-        let dismissed_ui = self.add_host_open
-            || self.workspace_switcher_open
-            || self.onboarding_open
-            || self.core.overlay != OverlayKind::None
-            || self.sftp_mkdir_focused
-            || self.fleet_search_focused
-            || self.source_active_field.is_some()
-            || self.batch_cmd_focused
-            || self.ai_sandbox_focused
-            || self.ai_intent_focused
-            || self.llm_active_field.is_some()
-            || !self.toasts.is_empty()
-            || self.last_diagnosis.is_some();
+        let mut dismissed_ui = true;
 
-        if self.add_host_open {
+        if self.pending_confirm.is_some() {
+            self.pending_confirm = None;
+        } else if self.add_host_open {
             self.add_host_open = false;
             self.editing_host_id = None;
         } else if self.workspace_switcher_open {
@@ -341,26 +361,17 @@ impl BsshWorkspace {
         } else if self.core.overlay != OverlayKind::None {
             self.tunnel_active_field = None;
             self.snippet_active_field = None;
+            self.snippet_var_focused = false;
             self.pair_active_field = None;
             self.core.set_overlay(OverlayKind::None);
-        } else if self.sftp_mkdir_focused {
-            self.sftp_mkdir_focused = false;
-        } else if self.fleet_search_focused {
-            self.fleet_search_focused = false;
-        } else if self.source_active_field.is_some() {
-            self.source_active_field = None;
-        } else if self.batch_cmd_focused {
-            self.batch_cmd_focused = false;
-        } else if self.ai_intent_focused {
-            self.ai_intent_focused = false;
-        } else if self.ai_sandbox_focused {
-            self.ai_sandbox_focused = false;
-        } else if self.llm_active_field.is_some() {
-            self.llm_active_field = None;
-        } else {
+        } else if self.dismiss_focused_mode_field() {
+            // Dismissed focused inline field or find bar.
+        } else if !self.toasts.is_empty() || self.last_diagnosis.is_some() {
             self.toasts.clear();
             self.last_diagnosis = None;
             self.core.ai_control.clear_diagnosis();
+        } else {
+            dismissed_ui = false;
         }
 
         if !dismissed_ui && matches!(self.core.mode, WorkspaceMode::Canvas | WorkspaceMode::Focus) {

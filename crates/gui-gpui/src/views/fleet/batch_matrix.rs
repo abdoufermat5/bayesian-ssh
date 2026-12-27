@@ -1,10 +1,12 @@
-//! Contextual Parallel Batch Exec side panel shown when hosts are selected.
+//! Contextual Parallel Batch Exec side panel with scrollable per-host output results.
 
+use bssh_gui_core::app_core::BatchHostOutput;
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{
     ghost_button, icon_button, pill_chip, primary_cta_button, sculpted_card, section_eyebrow,
+    status_dot,
 };
 use crate::components::text_input::render_text_field;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
@@ -30,8 +32,8 @@ pub(super) fn render_batch_panel(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .p(px(14.0))
-        .gap(px(8.0))
+        .p(px(12.0))
+        .gap(px(6.0))
         .overflow_y_scroll();
 
     for item in &selected_items {
@@ -88,10 +90,12 @@ pub(super) fn render_batch_panel(
         );
     }
 
+    let results_section = render_batch_outputs(&ws.core.last_batch_results, tokens);
+
     let footer = div()
         .flex()
         .flex_col()
-        .p(px(14.0))
+        .p(px(12.0))
         .gap(px(8.0))
         .border_t_1()
         .border_color(tokens.border_subtle)
@@ -175,7 +179,7 @@ pub(super) fn render_batch_panel(
         .flex_col()
         .w(px(ws.clamp_panel_width(
             ws.splits.fleet_batch_width,
-            240.0,
+            260.0,
             440.0,
         )))
         .flex_shrink_0()
@@ -206,6 +210,108 @@ pub(super) fn render_batch_panel(
                 )),
         )
         .child(rows)
+        .when_some(results_section, |el, sec| el.child(sec))
         .child(footer)
         .into_any_element()
+}
+
+fn render_batch_outputs(results: &[BatchHostOutput], tokens: &PaletteTokens) -> Option<AnyElement> {
+    if results.is_empty() {
+        return None;
+    }
+
+    let ok_count = results.iter().filter(|r| r.success).count();
+    let mut output_list = div()
+        .id("fleet-batch-output-scroll")
+        .flex()
+        .flex_col()
+        .max_h(px(180.0))
+        .gap(px(6.0))
+        .overflow_y_scroll();
+
+    for res in results {
+        let dot_color = if res.success {
+            tokens.status_ok
+        } else {
+            tokens.status_err
+        };
+        let border_color = if res.success {
+            tokens.tint(tokens.status_ok, 0.28)
+        } else {
+            tokens.tint(tokens.status_err, 0.32)
+        };
+        output_list = output_list.child(
+            div()
+                .flex()
+                .flex_col()
+                .p(px(8.0))
+                .gap(px(4.0))
+                .rounded(px(7.0))
+                .bg(tokens.bg_base)
+                .border_1()
+                .border_color(border_color)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(status_dot(dot_color, 5.5))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text_primary)
+                                .truncate()
+                                .child(res.host_name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.0))
+                        .text_color(if res.success {
+                            tokens.text_secondary
+                        } else {
+                            tokens.status_err
+                        })
+                        .child(if res.output.trim().is_empty() {
+                            "(no output)".to_string()
+                        } else {
+                            res.output.clone()
+                        }),
+                ),
+        );
+    }
+
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .px(px(12.0))
+            .py(px(10.0))
+            .gap(px(6.0))
+            .border_t_1()
+            .border_color(tokens.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(section_eyebrow("LAST RESULTS", tokens))
+                    .child(pill_chip(
+                        format!("{ok_count}/{} ok", results.len()),
+                        if ok_count == results.len() {
+                            tokens.status_ok
+                        } else {
+                            tokens.ai_amber
+                        },
+                        tokens,
+                    )),
+            )
+            .child(output_list)
+            .into_any_element(),
+    )
 }

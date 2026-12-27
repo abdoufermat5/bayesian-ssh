@@ -47,6 +47,15 @@ pub(super) fn render_pair_ops_modal(
         .unwrap_or_else(|| "Not started".to_string());
     let copy_room = room_id.clone();
     let can_copy = room_id != "Not started";
+    let team_for_invite = ws.pair_fields[1].value.trim().to_string();
+    let room_for_invite = if can_copy {
+        room_id.clone()
+    } else {
+        ws.pair_fields[2].value.trim().to_string()
+    };
+    let can_copy_invite = !team_for_invite.is_empty() && !room_for_invite.is_empty();
+    let invite_code = format!("bssh-pair://{team_for_invite}/{room_for_invite}");
+
     let input_granted = pair
         .peers
         .iter()
@@ -59,7 +68,7 @@ pub(super) fn render_pair_ops_modal(
         .id("pair-peers-scroll")
         .flex()
         .flex_col()
-        .max_h(px(148.0))
+        .max_h(px(140.0))
         .gap(px(6.0))
         .overflow_y_scroll();
 
@@ -74,7 +83,7 @@ pub(super) fn render_pair_ops_modal(
                 .border_color(tokens.border_subtle)
                 .text_size(px(11.5))
                 .text_color(tokens.text_muted)
-                .child("No peers connected yet. Host a room and share the room code."),
+                .child("No peers connected yet. Host a room and share the invite link."),
         );
     } else {
         for (idx, peer) in pair.peers.iter().enumerate() {
@@ -145,52 +154,75 @@ pub(super) fn render_pair_ops_modal(
             div()
                 .flex()
                 .flex_row()
-                .gap(px(8.0))
-                .child(div().flex_1().min_w_0().child(pair_field(
-                    0,
-                    "RELAY URL",
-                    Some("globe"),
-                    false,
-                    ws,
-                    tokens,
-                    cx,
-                )))
-                .child(div().w(px(170.0)).flex_shrink_0().child(pair_field(
-                    1,
-                    "TEAM ID",
-                    Some("users"),
-                    false,
-                    ws,
-                    tokens,
-                    cx,
-                ))),
+                .items_center()
+                .justify_between()
+                .child(section_eyebrow("RELAY & ROOM CREDENTIALS", tokens))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            ghost_button(
+                                "pair-autofill-teams",
+                                "Auto-fill from Teams",
+                                tokens.accent_sage,
+                                tokens,
+                            )
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.pair_autofill_from_teams();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            ghost_button(
+                                "pair-paste-invite",
+                                "Paste Invite",
+                                tokens.text_secondary,
+                                tokens,
+                            )
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                let Some(raw) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+                                    this.push_toast("Clipboard is empty");
+                                    cx.notify();
+                                    return;
+                                };
+                                match parse_pair_invite(&raw) {
+                                    Some((team_id, room_id)) => {
+                                        this.pair_fields[1].set_value(team_id);
+                                        this.pair_fields[2].set_value(room_id);
+                                        this.push_toast("Filled Team ID & Room ID from invite");
+                                    }
+                                    None => {
+                                        this.push_toast(
+                                            "Expected invite format: bssh-pair://<team_id>/<room_id>",
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                        ),
+                ),
         )
         .child(
             div()
                 .flex()
                 .flex_row()
                 .gap(px(8.0))
-                .child(div().flex_1().min_w_0().child(pair_field(
-                    2,
-                    "ROOM ID",
-                    Some("radio"),
-                    false,
-                    ws,
-                    tokens,
-                    cx,
-                )))
-                .child(div().flex_1().min_w_0().child(pair_field(
-                    3,
-                    "BEARER TOKEN",
-                    Some("key"),
-                    true,
-                    ws,
-                    tokens,
-                    cx,
-                ))),
+                .child(div().flex_1().min_w_0().child(pair_field(0, "RELAY URL", Some("globe"), false, ws, tokens, cx)))
+                .child(div().w(px(170.0)).flex_shrink_0().child(pair_field(1, "TEAM ID", Some("users"), false, ws, tokens, cx))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .child(div().flex_1().min_w_0().child(pair_field(2, "ROOM ID", Some("radio"), false, ws, tokens, cx)))
+                .child(div().flex_1().min_w_0().child(pair_field(3, "BEARER TOKEN", Some("key"), true, ws, tokens, cx))),
         );
 
-    overlay_card(tokens, 560.0)
+    overlay_card(tokens, 580.0)
         .id("pair-ops-modal-card")
         .on_click(|_ev, _window, _cx| {})
         .child(
@@ -223,10 +255,14 @@ pub(super) fn render_pair_ops_modal(
         )
         .child(
             div()
+                .id("pair-modal-scroll")
                 .flex()
                 .flex_col()
+                .flex_1()
+                .min_h_0()
                 .p(px(16.0))
                 .gap(px(12.0))
+                .overflow_y_scroll()
                 .child(
                     div()
                         .flex()
@@ -275,7 +311,7 @@ pub(super) fn render_pair_ops_modal(
                                     el.child(
                                         ghost_button(
                                             "pair-copy-code",
-                                            "Copy Room Code",
+                                            "Copy Room",
                                             tokens.text_primary,
                                             tokens,
                                         )
@@ -286,6 +322,27 @@ pub(super) fn render_pair_ops_modal(
                                                 ));
                                                 this.push_toast(format!(
                                                     "Copied room code: {copy_room}"
+                                                ));
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when(can_copy_invite, |el| {
+                                    el.child(
+                                        tinted_button(
+                                            "pair-copy-invite",
+                                            "Copy Invite",
+                                            tokens.accent_sage,
+                                            tokens,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _ev, _window, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    invite_code.clone(),
+                                                ));
+                                                this.push_toast(format!(
+                                                    "Copied invite: {invite_code}"
                                                 ));
                                                 cx.notify();
                                             }),
@@ -425,4 +482,16 @@ fn pair_field(
             })),
         )
         .into_any_element()
+}
+
+fn parse_pair_invite(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("bssh-pair://")?;
+    let (team, room) = rest.split_once('/')?;
+    let team = team.trim();
+    let room = room.trim_end_matches('/').trim();
+    if team.is_empty() || room.is_empty() {
+        return None;
+    }
+    Some((team.to_string(), room.to_string()))
 }

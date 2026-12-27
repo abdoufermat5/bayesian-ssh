@@ -11,10 +11,7 @@ use gpui::{Bounds, Context, Window, prelude::*, px, size};
 use uuid::Uuid;
 
 use super::BsshWorkspace;
-use super::helpers::{
-    default_add_host_fields, llm_form_from_backend, parse_ssh_uri_parts, pqc_setting_from_policy,
-};
-use crate::components::text_input::TextFieldState;
+use super::helpers::{llm_form_from_backend, pqc_setting_from_policy};
 use crate::components::window_chrome::client_window_options;
 use crate::views::detached_terminal::DetachedTerminalWindow;
 
@@ -154,129 +151,6 @@ impl BsshWorkspace {
                 format!("Failed to save GUI settings: {err}"),
             );
         }
-    }
-
-    /// Resets the Add Connection form, opens the modal, and focuses field 0 (Name).
-    pub fn open_add_host_modal(&mut self) {
-        self.editing_host_id = None;
-        self.add_host_fields = default_add_host_fields();
-        self.add_host_active_field = 0;
-        self.add_host_open = true;
-        self.fleet_search_focused = false;
-        self.dock_hovered = false;
-        self.close_workspace_switcher();
-        self.core.set_overlay(OverlayKind::None);
-        self.motion
-            .trigger_overlay_enter(self.core.effects.reduced_motion);
-        self.wake_animations();
-    }
-
-    /// Pre-populates the Add/Edit Connection modal with an existing fleet host and opens it.
-    pub fn open_edit_host_modal(&mut self, host_id: Uuid) {
-        let Some(item) = self.core.fleet.iter().find(|h| h.id == host_id).cloned() else {
-            self.push_toast_with_level(ToastLevel::Warning, "Host not found for editing");
-            return;
-        };
-        let (host, user, port) = parse_ssh_uri_parts(&item.host_uri);
-        self.editing_host_id = Some(host_id);
-        self.add_host_fields = [
-            TextFieldState::with_value("prod-api-01", item.name),
-            TextFieldState::with_value("10.0.1.42 or host.example.com", host),
-            TextFieldState::with_value("ubuntu", user),
-            TextFieldState::with_value("22", port.to_string()),
-            TextFieldState::with_value("ops@bastion.example.com", item.bastion.unwrap_or_default()),
-            TextFieldState::with_value("prod, eu-west, postgres", item.tags.join(", ")),
-        ];
-        self.add_host_active_field = 0;
-        self.add_host_open = true;
-        self.fleet_search_focused = false;
-        self.dock_hovered = false;
-        self.close_workspace_switcher();
-        self.core.set_overlay(OverlayKind::None);
-        self.motion
-            .trigger_overlay_enter(self.core.effects.reduced_motion);
-        self.wake_animations();
-    }
-
-    /// Validates and saves (or updates when `editing_host_id` is set) the connection modal into SQLite.
-    pub fn submit_add_host_form(&mut self) -> bool {
-        let raw_name = self.add_host_fields[0].value.trim().to_string();
-        let host = self.add_host_fields[1].value.trim().to_string();
-        if host.is_empty() {
-            self.add_host_active_field = 1;
-            self.push_toast("Host / IP is required");
-            return false;
-        }
-        let name = if raw_name.is_empty() {
-            host.clone()
-        } else {
-            raw_name
-        };
-
-        let raw_user = self.add_host_fields[2].value.trim().to_string();
-        let user = if raw_user.is_empty() {
-            std::env::var("USER").unwrap_or_else(|_| "root".to_string())
-        } else {
-            raw_user
-        };
-
-        let raw_port = self.add_host_fields[3].value.trim();
-        let port = if raw_port.is_empty() {
-            22
-        } else {
-            match raw_port.parse::<u16>() {
-                Ok(p) if p > 0 => p,
-                _ => {
-                    self.add_host_active_field = 3;
-                    self.push_toast("Port must be a number between 1 and 65535");
-                    return false;
-                }
-            }
-        };
-
-        let raw_bastion = self.add_host_fields[4].value.trim();
-        let bastion = (!raw_bastion.is_empty()).then(|| raw_bastion.to_string());
-        let tags: Vec<String> = self.add_host_fields[5]
-            .value
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-
-        let editing = self.editing_host_id;
-        let result = match editing {
-            Some(edit_id) => self
-                .core
-                .update_connection(edit_id, name, host, user, port, bastion, tags),
-            None => self
-                .core
-                .create_connection(name, host, user, port, bastion, tags),
-        };
-
-        match result {
-            Ok(item) => {
-                self.add_host_open = false;
-                self.editing_host_id = None;
-                self.add_host_fields = default_add_host_fields();
-                let verb = if editing.is_some() {
-                    "Updated"
-                } else {
-                    "Saved"
-                };
-                self.push_toast(format!("{verb} SSH connection '{}'", item.name));
-                true
-            }
-            Err(err) => {
-                self.push_toast(format!("Failed to save connection: {err}"));
-                false
-            }
-        }
-    }
-
-    /// Backwards-compatible alias for [`Self::submit_add_host_form`].
-    pub fn submit_add_host(&mut self) -> bool {
-        self.submit_add_host_form()
     }
 
     /// Starts hosting a live E2E-encrypted Pair Ops relay room from `pair_fields`.

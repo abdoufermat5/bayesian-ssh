@@ -13,12 +13,14 @@ use gpui::{
 use super::helpers::extract_inline_command;
 use super::{
     BsshWorkspace, CloseActiveSession, CloseOverlay, CopyTerminalSelection, DetachActiveSession,
-    ModeAiJail, ModeCanvas, ModeFiles, ModeFleet, ModeFocus, ModeReplay, ModeSettings, ModeTrust,
-    NewLocalShell, PasteToTerminal, ToggleSidebar, ToggleSpotlight,
+    FindInTerminal, ModeAiJail, ModeCanvas, ModeFiles, ModeFleet, ModeFocus, ModeReplay,
+    ModeSettings, ModeTrust, NewLocalShell, PasteToTerminal, ToggleSidebar, ToggleSpotlight,
 };
 use crate::components::badges::{ghost_button, pill_chip, risk_badge, section_eyebrow};
 use crate::components::dock::{DOCK_COLLAPSED_RESERVE_PX, render_dock};
-use crate::components::overlays::{render_active_overlay, render_add_host_modal};
+use crate::components::overlays::{
+    render_active_overlay, render_add_host_modal, render_confirm_modal,
+};
 use crate::components::resize_handle::ResizeAxis;
 use crate::components::toast::render_toast_stack;
 use crate::components::top_bar::render_top_bar;
@@ -184,16 +186,7 @@ impl BsshWorkspace {
     }
 
     fn clear_transient_focus(&mut self) {
-        self.add_host_open = false;
-        self.editing_host_id = None;
-        self.fleet_search_focused = false;
-        self.source_active_field = None;
-        self.batch_cmd_focused = false;
-        self.sftp_mkdir_focused = false;
-        self.ai_sandbox_focused = false;
-        self.ai_intent_focused = false;
-        self.llm_active_field = None;
-        self.dock_hovered = false;
+        self.clear_all_field_focus();
     }
 }
 
@@ -205,7 +198,11 @@ impl Render for BsshWorkspace {
             self.last_viewport_width = viewport_w;
         }
 
-        let desired_dock = if self.dock_hovered { 1.0 } else { 0.0 };
+        let desired_dock = if self.dock_hovered || self.core.settings.dock_always_expanded {
+            1.0
+        } else {
+            0.0
+        };
         if (self.motion.dock_expand.target - desired_dock).abs() > f32::EPSILON {
             self.motion.dock_expand.set_target(desired_dock);
             self.wake_animations();
@@ -318,6 +315,17 @@ impl Render for BsshWorkspace {
                     this.handle_paste_action(text, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &FindInTerminal, window, cx| {
+                if matches!(this.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas) {
+                    if this.core.mode != WorkspaceMode::Focus {
+                        this.core.set_mode(WorkspaceMode::Focus);
+                    }
+                    this.term_find_open = !this.term_find_open;
+                    this.term_find_focused = this.term_find_open;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &CloseOverlay, _window, cx| {
                 this.handle_close_overlay_action(cx);
             }))
@@ -344,6 +352,14 @@ impl Render for BsshWorkspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ModeFiles, window, cx| {
+                if !this
+                    .core
+                    .settings
+                    .modules
+                    .is_mode_enabled(WorkspaceMode::Files)
+                {
+                    return;
+                }
                 this.core.set_mode(WorkspaceMode::Files);
                 this.core.set_overlay(OverlayKind::None);
                 this.clear_transient_focus();
@@ -351,6 +367,14 @@ impl Render for BsshWorkspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ModeTrust, window, cx| {
+                if !this
+                    .core
+                    .settings
+                    .modules
+                    .is_mode_enabled(WorkspaceMode::Trust)
+                {
+                    return;
+                }
                 this.core.refresh_local_ssh_keys();
                 this.core.set_mode(WorkspaceMode::Trust);
                 this.core.set_overlay(OverlayKind::None);
@@ -359,6 +383,14 @@ impl Render for BsshWorkspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ModeAiJail, window, cx| {
+                if !this
+                    .core
+                    .settings
+                    .modules
+                    .is_mode_enabled(WorkspaceMode::AiJail)
+                {
+                    return;
+                }
                 let ws_name = this.core.active_workspace.clone();
                 this.core.ai_control.refresh_for_workspace(&ws_name);
                 this.core.set_mode(WorkspaceMode::AiJail);
@@ -368,6 +400,14 @@ impl Render for BsshWorkspace {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ModeReplay, window, cx| {
+                if !this
+                    .core
+                    .settings
+                    .modules
+                    .is_mode_enabled(WorkspaceMode::Replay)
+                {
+                    return;
+                }
                 this.core.set_mode(WorkspaceMode::Replay);
                 this.core.set_overlay(OverlayKind::None);
                 this.clear_transient_focus();
@@ -456,6 +496,9 @@ impl Render for BsshWorkspace {
         }
         if self.add_host_open {
             root = root.child(render_add_host_modal(self, &tokens, cx));
+        }
+        if self.pending_confirm.is_some() {
+            root = root.child(render_confirm_modal(self, &tokens, cx));
         }
         if let Some(diag_card) = self.render_diagnosis_card(&tokens, cx) {
             root = root.child(diag_card);

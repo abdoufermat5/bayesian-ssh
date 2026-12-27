@@ -8,15 +8,47 @@ use super::BsshWorkspace;
 use crate::components::text_input::TextFieldState;
 use crate::theme_bridge::PqcPolicy;
 
-pub(super) fn default_add_host_fields() -> [TextFieldState; 6] {
+pub(super) fn default_add_host_fields() -> [TextFieldState; 8] {
     [
         TextFieldState::new("prod-api-01"),
         TextFieldState::new("10.0.1.42 or host.example.com"),
         TextFieldState::new("ubuntu"),
         TextFieldState::with_value("22", "22"),
+        TextFieldState::new("~/.ssh/id_ed25519"),
         TextFieldState::new("ops@bastion.example.com"),
+        TextFieldState::new("ops"),
         TextFieldState::new("prod, eu-west, postgres"),
     ]
+}
+
+/// Infers the Add/Edit Connection modal route mode index from a stored host and bastion.
+pub(super) fn detect_route_mode(host: &str, bastion: Option<&str>) -> usize {
+    let h = host.trim().to_ascii_lowercase();
+    if h.starts_with("ssm://") {
+        2
+    } else if h.starts_with("gcp://") || h.starts_with("iap://") {
+        3
+    } else if h.starts_with("azure://") || h.starts_with("az://") {
+        4
+    } else if bastion.is_some_and(|b| !b.trim().is_empty()) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Applies the selected cloud route prefix when the user enters a raw instance or VM name.
+pub(super) fn format_host_for_route_mode(raw_host: &str, route_mode: usize) -> String {
+    let trimmed = raw_host.trim();
+    if trimmed.contains("://") {
+        return trimmed.to_string();
+    }
+    match route_mode {
+        2 => format!("ssm://{trimmed}"),
+        3 => format!("gcp://{trimmed}"),
+        4 => format!("azure://{trimmed}"),
+        _ => trimmed.to_string(),
+    }
 }
 
 pub(super) fn default_tunnel_fields() -> [TextFieldState; 4] {

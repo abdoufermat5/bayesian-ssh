@@ -1,15 +1,15 @@
-//! Remote SFTP browser pane with host selector, CRUD actions, and OS file drag-and-drop.
+//! Remote SFTP browser pane with host selector, breadcrumbs, filter, CRUD actions,
+//! inline rename, confirmed delete, and OS file drag-and-drop.
 
 use bssh_gui_core::sftp::{RemoteSftpEntry, RemoteSftpSnapshot};
 use gpui::{AnyElement, ClickEvent, Context, ExternalPaths, FontWeight, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
-use crate::components::badges::{
-    ghost_button, pill_chip, sculpted_card, section_eyebrow, tinted_button,
-};
-use crate::components::text_input::render_text_field;
+use crate::components::badges::{ghost_button, pill_chip, sculpted_card, section_eyebrow};
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
+use super::remote_connect::{centered_notice, render_disconnected_remote_pane};
+use super::remote_toolbar::{clear_sftp_focus, render_remote_action_bar, render_remote_path_bar};
 use super::{error_banner, file_table_header, format_bytes, nav_chip};
 
 /// Renders the right-hand remote SFTP pane (host selector when disconnected, live browser when connected).
@@ -39,7 +39,14 @@ fn render_connected_remote_pane(
         .clone()
         .unwrap_or_else(|| "Remote Host".to_string());
     let cwd_display = snap.cwd.clone();
-    let entry_count = snap.entries.len();
+    let filter_q = ws.sftp_filter_field.value.trim().to_ascii_lowercase();
+
+    let visible_entries: Vec<&RemoteSftpEntry> = snap
+        .entries
+        .iter()
+        .filter(|e| filter_q.is_empty() || e.name.to_ascii_lowercase().contains(&filter_q))
+        .collect();
+    let entry_count = visible_entries.len();
 
     let selected_entry = ws
         .selected_remote_file
@@ -75,8 +82,15 @@ fn render_connected_remote_pane(
             tokens.text_muted,
             tokens,
         ));
+    } else if visible_entries.is_empty() {
+        body = body.child(centered_notice(
+            "search",
+            "No remote entries match the filter.",
+            tokens.text_muted,
+            tokens,
+        ));
     } else {
-        for (idx, entry) in snap.entries.iter().enumerate() {
+        for (idx, entry) in visible_entries.into_iter().enumerate() {
             let is_selected = ws
                 .selected_remote_file
                 .as_deref()
@@ -85,6 +99,7 @@ fn render_connected_remote_pane(
         }
     }
 
+    let path_bar = render_remote_path_bar(ws, &cwd_display, entry_count, tokens, cx);
     let action_bar = render_remote_action_bar(ws, selected_entry.as_ref(), tokens, cx);
 
     sculpted_card(tokens)
@@ -156,6 +171,8 @@ fn render_connected_remote_pane(
                                 cx.listener(|this, _ev, _window, cx| {
                                     this.core.remote_sftp.navigate_up();
                                     this.selected_remote_file = None;
+                                    this.sftp_rename_target = None;
+                                    clear_sftp_focus(this);
                                     cx.notify();
                                 }),
                             ),
@@ -179,44 +196,15 @@ fn render_connected_remote_pane(
                                 |this, _ev, _window, cx| {
                                     this.core.remote_sftp.disconnect();
                                     this.selected_remote_file = None;
-                                    this.sftp_mkdir_focused = false;
+                                    this.sftp_rename_target = None;
+                                    clear_sftp_focus(this);
                                     cx.notify();
                                 },
                             )),
                         ),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(14.0))
-                .py(px(7.0))
-                .gap(px(10.0))
-                .bg(tokens.tint(tokens.bg_base, 0.56))
-                .border_b_1()
-                .border_color(tokens.border_subtle)
-                .child(
-                    div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(11.0))
-                        .text_color(tokens.accent_steel)
-                        .truncate()
-                        .min_w_0()
-                        .flex_1()
-                        .child(cwd_display.clone()),
-                )
-                .child(
-                    div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.0))
-                        .text_color(tokens.text_muted)
-                        .whitespace_nowrap()
-                        .child(format!("{entry_count} items")),
-                ),
-        )
+        .child(path_bar)
         .child(action_bar)
         .child(body)
         .child(
@@ -280,11 +268,13 @@ fn render_remote_row(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_wash))
         .on_click(cx.listener(move |this, ev: &ClickEvent, _window, cx| {
-            this.sftp_mkdir_focused = false;
+            clear_sftp_focus(this);
             if ev.click_count() >= 2 {
                 if is_dir {
                     this.core.remote_sftp.navigate_to(entry_path.clone());
+                    this.sftp_path_field.set_value(entry_path.clone());
                     this.selected_remote_file = None;
+                    this.sftp_rename_target = None;
                 } else {
                     let local_dir = this.core.local_files.cwd.clone();
                     this.core
@@ -294,6 +284,9 @@ fn render_remote_row(
                 }
             } else {
                 this.selected_remote_file = Some(entry_path.clone());
+                if this.sftp_rename_target.as_deref() != Some(entry_path.as_str()) {
+                    this.sftp_rename_target = None;
+                }
             }
             cx.notify();
         }))
@@ -368,92 +361,3 @@ fn render_remote_row(
         )
         .into_any_element()
 }
-
-fn render_remote_action_bar(
-    ws: &BsshWorkspace,
-    selected_entry: Option<&RemoteSftpEntry>,
-    tokens: &PaletteTokens,
-    cx: &mut Context<BsshWorkspace>,
-) -> AnyElement {
-    let mut bar = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .px(px(14.0))
-        .py(px(7.0))
-        .border_b_1()
-        .border_color(tokens.border_subtle)
-        .child(
-            div().flex_1().min_w(px(120.0)).child(
-                render_text_field(
-                    "sftp-mkdir-input",
-                    &ws.sftp_mkdir_field,
-                    ws.sftp_mkdir_focused,
-                    Some("folder"),
-                    tokens,
-                )
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.sftp_mkdir_focused = true;
-                    cx.notify();
-                })),
-            ),
-        )
-        .child(
-            ghost_button(
-                "sftp-mkdir-create",
-                "New Folder",
-                tokens.text_primary,
-                tokens,
-            )
-            .on_click(cx.listener(|this, _ev, _window, cx| {
-                let name = this.sftp_mkdir_field.value.trim().to_string();
-                if !name.is_empty() {
-                    this.core.remote_sftp.mkdir(name.clone());
-                    this.sftp_mkdir_field.clear();
-                    this.sftp_mkdir_focused = false;
-                    this.push_toast(format!("Creating remote folder: {name}"));
-                    cx.notify();
-                }
-            })),
-        );
-
-    if let Some(sel) = selected_entry {
-        let sel_path = sel.path.clone();
-        let sel_name = sel.name.clone();
-        if !sel.is_dir {
-            let dl_path = sel_path.clone();
-            let dl_name = sel_name.clone();
-            bar = bar.child(
-                tinted_button(
-                    "sftp-download-selected",
-                    "Download",
-                    tokens.accent_steel,
-                    tokens,
-                )
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    let local_dir = this.core.local_files.cwd.clone();
-                    this.core
-                        .remote_sftp
-                        .download_file(dl_path.clone(), local_dir);
-                    this.push_toast(format!("Queued download: {dl_name}"));
-                    cx.notify();
-                })),
-            );
-        }
-        bar = bar.child(
-            tinted_button("sftp-delete-selected", "Delete", tokens.status_err, tokens).on_click(
-                cx.listener(move |this, _ev, _window, cx| {
-                    this.core.remote_sftp.delete(sel_path.clone());
-                    this.selected_remote_file = None;
-                    this.push_toast(format!("Deleting remote entry: {sel_name}"));
-                    cx.notify();
-                }),
-            ),
-        );
-    }
-
-    bar.into_any_element()
-}
-
-use super::remote_connect::{centered_notice, render_disconnected_remote_pane};

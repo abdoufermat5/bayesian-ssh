@@ -139,10 +139,21 @@ pub(super) fn spawn_event_loop(
                     let sftp_rev = ws.core.remote_sftp.revision();
                     if sftp_rev != ws.last_sftp_rev {
                         ws.last_sftp_rev = sftp_rev;
+                        if !ws.sftp_path_focused {
+                            let cwd = ws.core.remote_sftp.snapshot().cwd;
+                            if !cwd.is_empty() && ws.sftp_path_field.value != cwd {
+                                ws.sftp_path_field.set_value(cwd);
+                            }
+                        }
                         dirty = true;
                     }
 
-                    // Detect live Trust PQC scan progress changes.
+                    // Detect live Trust Workbench revision bumps and PQC scan progress changes.
+                    let trust_rev = ws.core.trust.revision();
+                    if trust_rev != ws.last_trust_rev {
+                        ws.last_trust_rev = trust_rev;
+                        dirty = true;
+                    }
                     let trust_snap = ws.core.trust.snapshot();
                     if trust_snap.scan.running != ws.last_trust_scan_running
                         || trust_snap.scan.completed != ws.last_trust_scan_completed
@@ -181,9 +192,13 @@ pub(super) fn spawn_event_loop(
                     if ws.toasts.tick() {
                         dirty = true;
                     }
-                    ws.motion
-                        .dock_expand
-                        .set_target(if ws.dock_hovered { 1.0 } else { 0.0 });
+                    ws.motion.dock_expand.set_target(
+                        if ws.dock_hovered || ws.core.settings.dock_always_expanded {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                    );
                     if ws.motion.tick(ws.core.effects.reduced_motion) {
                         dirty = true;
                     }

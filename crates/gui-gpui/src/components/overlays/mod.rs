@@ -1,8 +1,11 @@
 //! Floating workstation overlays: Command Palette (`^K`), Add/Edit Connection dialog,
-//! Live Tunnels drawer, Snippets CRUD drawer, and Pair Ops E2E room modal.
+//! Live Tunnels drawer, Snippets CRUD drawer, Pair Ops E2E room modal,
+//! Keyboard Shortcuts reference, and Destructive Action Confirmation modal.
 
+mod confirm_modal;
 mod host_modal;
 mod pair_modal;
+mod shortcuts_modal;
 mod snippets_drawer;
 mod spotlight;
 mod tunnels_drawer;
@@ -14,6 +17,7 @@ use crate::app::BsshWorkspace;
 use crate::components::motion::{ease_out_cubic, lerp};
 use crate::theme_bridge::{PaletteTokens, shadow_island};
 
+pub use confirm_modal::{PendingConfirmAction, render_confirm_modal};
 pub use host_modal::render_add_host_modal;
 
 /// Renders whichever floating overlay is currently active, or `None`.
@@ -28,6 +32,7 @@ pub fn render_active_overlay(
         OverlayKind::Tunnels => tunnels_drawer::render_tunnels_drawer(ws, tokens, cx),
         OverlayKind::Snippets => snippets_drawer::render_snippets_drawer(ws, tokens, cx),
         OverlayKind::PairOps => pair_modal::render_pair_ops_modal(ws, tokens, cx),
+        OverlayKind::Shortcuts => shortcuts_modal::render_shortcuts_modal(ws, tokens, cx),
     };
 
     let t = ease_out_cubic(ws.motion.overlay_reveal.value);

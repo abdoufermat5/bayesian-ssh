@@ -1,4 +1,4 @@
-//! Add / Edit SSH Connection modal with 6 interactive fields persisted to SQLite.
+//! Add / Edit SSH Connection modal with 8 fields, route mode pills, and auth toggles.
 
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
@@ -9,7 +9,15 @@ use crate::components::badges::{
 };
 use crate::components::motion::{ease_out_cubic, lerp};
 use crate::components::text_input::render_text_field;
-use crate::theme_bridge::{PaletteTokens, icon};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
+
+const ROUTE_MODES: [(&str, &str, &str); 5] = [
+    ("Direct", "server.example.com", "Hostname or IP"),
+    ("Bastion", "10.0.1.42", "Private host via jump"),
+    ("AWS SSM", "i-0abc123def456", "EC2 instance ID (ssm://)"),
+    ("GCP IAP", "vm-prod-01", "Compute Engine instance"),
+    ("Azure Bastion", "vm-eastus-01", "Azure VM resource name"),
+];
 
 /// Renders the Add or Edit SSH Connection modal depending on `ws.editing_host_id`.
 pub fn render_add_host_modal(
@@ -29,41 +37,102 @@ pub fn render_add_host_modal(
     } else {
         "Save Connection"
     };
-    let active_field = ws.add_host_active_field.min(5);
+    let active_field = ws.add_host_active_field.min(7);
+    let route_mode = ws.add_host_route_mode.min(ROUTE_MODES.len() - 1);
+    let (_route_label, _route_placeholder, host_hint) = ROUTE_MODES[route_mode];
+    let show_bastion_row = route_mode == 0 || route_mode == 1;
+    let show_kerberos = ws.core.settings.modules.kerberos;
+    let hover_wash = tokens.hover_wash();
 
-    let field_defs: [(&'static str, Option<&'static str>, &'static str); 6] = [
-        ("NAME", Some("server"), "Display alias"),
-        ("HOST / IP", Some("globe"), "Required"),
-        ("USER", Some("users"), "SSH username"),
-        ("PORT", None, "Default 22"),
-        ("BASTION / JUMP HOST", Some("network"), "Optional"),
-        ("TAGS", Some("sliders"), "Comma-separated"),
-    ];
+    let mut route_pills = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0));
+    for (idx, (label, placeholder, _hint)) in ROUTE_MODES.into_iter().enumerate() {
+        let active = idx == route_mode;
+        route_pills = route_pills.child(
+            div()
+                .id(("add-host-route", idx))
+                .px(px(8.5))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(if active {
+                    tokens.tint(tokens.accent_sage, 0.16)
+                } else {
+                    tokens.tint(tokens.text_primary, 0.04)
+                })
+                .border_1()
+                .border_color(if active {
+                    tokens.tint(tokens.accent_sage, 0.44)
+                } else {
+                    tokens.border_subtle
+                })
+                .font_family(FONT_MONO)
+                .text_size(px(10.5))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active {
+                    tokens.accent_sage
+                } else {
+                    tokens.text_secondary
+                })
+                .cursor_pointer()
+                .when(!active, |el| el.hover(move |s| s.bg(hover_wash)))
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.add_host_route_mode = idx;
+                    this.add_host_fields[1].placeholder = placeholder.to_string();
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }))
+                .child(label),
+        );
+    }
 
-    let mut form = div().flex().flex_col().p(px(16.0)).gap(px(10.0));
+    let mut form = div()
+        .id("host-modal-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .max_h(px(560.0))
+        .p(px(16.0))
+        .gap(px(10.0))
+        .overflow_y_scroll();
+
+    form = form.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(section_eyebrow("ROUTE MODE", tokens))
+            .child(route_pills),
+    );
 
     form = form.child(render_form_field_block(
         0,
-        field_defs[0].0,
-        field_defs[0].1,
-        field_defs[0].2,
+        "NAME",
+        Some("server"),
+        "Display alias",
         active_field == 0,
         ws,
         tokens,
         cx,
     ));
-
     form = form.child(render_form_field_block(
         1,
-        field_defs[1].0,
-        field_defs[1].1,
-        field_defs[1].2,
+        "HOST / INSTANCE / URI",
+        Some("globe"),
+        host_hint,
         active_field == 1,
         ws,
         tokens,
         cx,
     ));
-
     form = form.child(
         div()
             .flex()
@@ -72,9 +141,9 @@ pub fn render_add_host_modal(
             .gap(px(10.0))
             .child(div().flex_1().min_w_0().child(render_form_field_block(
                 2,
-                field_defs[2].0,
-                field_defs[2].1,
-                field_defs[2].2,
+                "USER",
+                Some("users"),
+                "SSH username",
                 active_field == 2,
                 ws,
                 tokens,
@@ -86,9 +155,9 @@ pub fn render_add_host_modal(
                     .flex_shrink_0()
                     .child(render_form_field_block(
                         3,
-                        field_defs[3].0,
-                        field_defs[3].1,
-                        field_defs[3].2,
+                        "PORT",
+                        None,
+                        "Default 22",
                         active_field == 3,
                         ws,
                         tokens,
@@ -96,35 +165,118 @@ pub fn render_add_host_modal(
                     )),
             ),
     );
-
     form = form.child(render_form_field_block(
         4,
-        field_defs[4].0,
-        field_defs[4].1,
-        field_defs[4].2,
+        "IDENTITY KEY",
+        Some("key"),
+        "e.g. ~/.ssh/id_ed25519",
         active_field == 4,
         ws,
         tokens,
         cx,
     ));
 
+    if show_bastion_row {
+        let bastion_hint = if route_mode == 1 {
+            "Required for Bastion"
+        } else {
+            "Optional"
+        };
+        form = form.child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .gap(px(10.0))
+                .child(div().flex_1().min_w_0().child(render_form_field_block(
+                    5,
+                    "BASTION / JUMP HOST",
+                    Some("network"),
+                    bastion_hint,
+                    active_field == 5,
+                    ws,
+                    tokens,
+                    cx,
+                )))
+                .child(
+                    div()
+                        .w(px(148.0))
+                        .flex_shrink_0()
+                        .child(render_form_field_block(
+                            6,
+                            "BASTION USER",
+                            Some("users"),
+                            "Optional",
+                            active_field == 6,
+                            ws,
+                            tokens,
+                            cx,
+                        )),
+                ),
+        );
+    }
+
     form = form.child(render_form_field_block(
-        5,
-        field_defs[5].0,
-        field_defs[5].1,
-        field_defs[5].2,
-        active_field == 5,
+        7,
+        "TAGS",
+        Some("sliders"),
+        "Comma-separated",
+        active_field == 7,
         ws,
         tokens,
         cx,
     ));
 
+    let mut toggles = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .pt(px(2.0))
+        .child(
+            render_auth_toggle(
+                "add-host-toggle-agent",
+                "Forward Agent (-A)",
+                ws.add_host_forward_agent,
+                tokens,
+            )
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                this.add_host_forward_agent = !this.add_host_forward_agent;
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            })),
+        );
+
+    if show_kerberos {
+        toggles = toggles.child(
+            render_auth_toggle(
+                "add-host-toggle-krb",
+                "Use Kerberos (-K)",
+                ws.add_host_use_kerberos,
+                tokens,
+            )
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                this.add_host_use_kerberos = !this.add_host_use_kerberos;
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            })),
+        );
+    }
+
+    form = form.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(section_eyebrow("SECURITY & AUTH", tokens))
+            .child(toggles),
+    );
+
     let card =
-        overlay_card(tokens, 460.0)
+        overlay_card(tokens, 500.0)
             .id("add-host-modal-card")
-            .on_click(|_ev, _window, _cx| {
-                // Swallow click so backdrop scrim does not close the dialog.
-            })
+            .on_click(|_ev, _window, _cx| {})
             .child(
                 div()
                     .flex()
@@ -250,9 +402,61 @@ pub fn render_add_host_modal(
         .into_any_element()
 }
 
+fn render_auth_toggle(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    tokens: &PaletteTokens,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_wash = tokens.hover_wash();
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(9.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .bg(if enabled {
+            tokens.tint(tokens.status_ok, 0.14)
+        } else {
+            tokens.tint(tokens.text_primary, 0.04)
+        })
+        .border_1()
+        .border_color(if enabled {
+            tokens.tint(tokens.status_ok, 0.42)
+        } else {
+            tokens.border_subtle
+        })
+        .text_size(px(11.0))
+        .font_weight(if enabled {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if enabled {
+            tokens.status_ok
+        } else {
+            tokens.text_secondary
+        })
+        .cursor_pointer()
+        .when(!enabled, |el| el.hover(move |s| s.bg(hover_wash)))
+        .child(icon(
+            if enabled { "check" } else { "lock" },
+            11.5,
+            if enabled {
+                tokens.status_ok
+            } else {
+                tokens.text_muted
+            },
+        ))
+        .child(label)
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "form field descriptor parameters keep the 6-field modal DRY"
+    reason = "form field descriptor parameters keep the 8-field modal DRY"
 )]
 fn render_form_field_block(
     idx: usize,

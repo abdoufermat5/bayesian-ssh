@@ -9,6 +9,7 @@
 mod local_pane;
 mod remote_connect;
 mod remote_pane;
+mod remote_toolbar;
 mod transfer_bar;
 
 use gpui::{

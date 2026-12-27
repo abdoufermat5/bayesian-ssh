@@ -6,7 +6,7 @@ use bssh_gui_core::app_core::TunnelEntry;
 use bssh_gui_core::events::OverlayKind;
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
-use super::overlay_card;
+use super::{PendingConfirmAction, overlay_card};
 use crate::app::BsshWorkspace;
 use crate::components::badges::{
     ghost_button, icon_button, pill_chip, primary_cta_button, section_eyebrow, status_dot,
@@ -77,6 +77,12 @@ pub(super) fn render_tunnels_drawer(
         }
     }
 
+    let toggle_label = if ws.tunnel_form_open {
+        "Hide Form"
+    } else {
+        "+ New Tunnel"
+    };
+
     overlay_card(tokens, 580.0)
         .id("tunnels-drawer-card")
         .on_click(|_ev, _window, _cx| {})
@@ -111,11 +117,7 @@ pub(super) fn render_tunnels_drawer(
                         .child(
                             ghost_button(
                                 "tunnels-new-toggle",
-                                if ws.tunnel_form_open {
-                                    "Hide Form"
-                                } else {
-                                    "+ New Tunnel"
-                                },
+                                toggle_label,
                                 tokens.accent_sage,
                                 tokens,
                             )
@@ -164,6 +166,18 @@ fn render_tunnel_row(
     } else {
         live.status_label.clone()
     };
+    let border_color = if has_error {
+        tokens.tint(tokens.status_err, 0.36)
+    } else if active {
+        tokens.tint(tokens.status_ok, 0.30)
+    } else {
+        tokens.border_subtle
+    };
+    let toggle_color = if active {
+        tokens.ai_amber
+    } else {
+        tokens.accent_sage
+    };
 
     div()
         .flex()
@@ -173,13 +187,7 @@ fn render_tunnel_row(
         .rounded(px(10.0))
         .bg(tokens.bg_surface)
         .border_1()
-        .border_color(if has_error {
-            tokens.tint(tokens.status_err, 0.36)
-        } else if active {
-            tokens.tint(tokens.status_ok, 0.30)
-        } else {
-            tokens.border_subtle
-        })
+        .border_color(border_color)
         .child(
             div()
                 .flex()
@@ -229,11 +237,7 @@ fn render_tunnel_row(
                             tinted_button(
                                 ("tunnel-toggle", idx),
                                 if active { "Stop" } else { "Start" },
-                                if active {
-                                    tokens.ai_amber
-                                } else {
-                                    tokens.accent_sage
-                                },
+                                toggle_color,
                                 tokens,
                             )
                             .on_click(cx.listener(
@@ -246,16 +250,10 @@ fn render_tunnel_row(
                         .child(
                             icon_button(("tunnel-delete", idx), "trash", tokens.status_err, tokens)
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    match this.core.delete_tunnel(tunnel_id) {
-                                        Ok(()) => {
-                                            this.push_toast(format!(
-                                                "Deleted tunnel '{tunnel_name}'"
-                                            ));
-                                        }
-                                        Err(err) => {
-                                            this.push_toast(format!("Delete tunnel failed: {err}"));
-                                        }
-                                    }
+                                    this.request_confirm(PendingConfirmAction::DeleteTunnel {
+                                        id: tunnel_id,
+                                        name: tunnel_name.clone(),
+                                    });
                                     cx.notify();
                                 })),
                         ),
@@ -283,14 +281,15 @@ fn render_new_tunnel_form(
     let (selected_kind, _) = TUNNEL_KINDS[kind_idx];
     let is_dynamic = matches!(selected_kind, TunnelKind::Dynamic);
     let fleet_len = ws.core.fleet.len();
+    let host_idx = if fleet_len == 0 {
+        0
+    } else {
+        ws.tunnel_host_index % fleet_len
+    };
     let host_label = ws
         .core
         .fleet
-        .get(if fleet_len == 0 {
-            0
-        } else {
-            ws.tunnel_host_index % fleet_len
-        })
+        .get(host_idx)
         .map(|h| format!("{} ({})", h.name, h.host_uri))
         .unwrap_or_else(|| "No saved hosts available".to_string());
     let hover_wash = tokens.hover_wash();

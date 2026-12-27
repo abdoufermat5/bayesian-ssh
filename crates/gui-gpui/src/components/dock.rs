@@ -1,58 +1,93 @@
-//! Penpot Floating 6-Mode Pill Dock with silky 60fps hover-to-expand morphing across all modes.
+//! Penpot Floating Adaptive Pill Dock with silky 60fps hover-to-expand morphing.
 //!
-//! Morphs smoothly from the compact bottom pill (`232×26px`) into the full 6-mode floating
-//! pill dock (`568×56px`) on hover using `MotionState::dock_expand` (`ease_out_cubic`),
-//! floating upward as an overlay without reflowing terminal grids.
+//! Renders the user's pinned dock items from `ws.core.settings.effective_dock_items()`,
+//! supporting both workspace mode switches and quick overlays (`Tunnels`, `Snippets`,
+//! `PairOps`), live status dots, and a pin/unpin button to keep the dock permanently open.
 
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use bssh_gui_core::pair_client::PairConnectionStatus;
+use bssh_gui_core::settings_store::DockItemId;
+use gpui::{AnyElement, Context, FontWeight, Rgba, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::status_dot;
 use crate::components::motion::{ease_out_cubic, lerp};
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, shadow_island};
 
-struct DockItem {
-    mode: WorkspaceMode,
+/// Vertical bottom clearance reserved on the workspace stage for the collapsed dock pill.
+pub const DOCK_COLLAPSED_RESERVE_PX: f32 = 34.0;
+
+#[derive(Clone, Copy)]
+enum DockTarget {
+    Mode(WorkspaceMode),
+    Overlay(OverlayKind),
+}
+
+struct DockMeta {
+    target: DockTarget,
     label: &'static str,
     icon_name: &'static str,
 }
 
-const DOCK_ITEMS: [DockItem; 6] = [
-    DockItem {
-        mode: WorkspaceMode::Canvas,
-        label: "Canvas",
-        icon_name: "terminal",
-    },
-    DockItem {
-        mode: WorkspaceMode::Fleet,
-        label: "Fleet",
-        icon_name: "globe",
-    },
-    DockItem {
-        mode: WorkspaceMode::Files,
-        label: "Files",
-        icon_name: "folder",
-    },
-    DockItem {
-        mode: WorkspaceMode::AiJail,
-        label: "AI Jail",
-        icon_name: "sparkles",
-    },
-    DockItem {
-        mode: WorkspaceMode::Trust,
-        label: "Trust",
-        icon_name: "shield",
-    },
-    DockItem {
-        mode: WorkspaceMode::Replay,
-        label: "Replay",
-        icon_name: "play",
-    },
-];
-
-/// Vertical bottom clearance reserved on the workspace stage for the collapsed dock pill.
-pub const DOCK_COLLAPSED_RESERVE_PX: f32 = 34.0;
+fn dock_item_meta(item: DockItemId) -> DockMeta {
+    match item {
+        DockItemId::Canvas => DockMeta {
+            target: DockTarget::Mode(WorkspaceMode::Canvas),
+            label: "Canvas",
+            icon_name: "terminal",
+        },
+        DockItemId::Focus => DockMeta {
+            target: DockTarget::Mode(WorkspaceMode::Focus),
+            label: "Focus",
+            icon_name: "columns",
+        },
+        DockItemId::Fleet => DockMeta {
+            target: DockTarget::Mode(WorkspaceMode::Fleet),
+            label: "Fleet",
+            icon_name: "globe",
+        },
+        DockItemId::Files => DockMeta {
+            target: DockTarget::Mode(WorkspaceMode::Files),
+            label: "Files",
+            icon_name: "folder",
+        },
+        DockItemId::Tunnels => DockMeta {
+            target: DockTarget::Overlay(OverlayKind::Tunnels),
+            label: "Tunnels",
+            icon_name: "network",
+        },
+        DockItemId::Snippets => DockMeta {
+            target: DockTarget::Overlay(OverlayKind::Snippets),
+            label: "Snippets",
+            icon_name: "zap",
+        },
+        DockItemId::PairOps => DockMeta {
+            target: DockTarget::Overlay(OverlayKind::PairOps),
+            label: "Pair Ops",
+            icon_name: "users",
+        },
+        DockItemId::AiJail => DockMeta {
+            target: DockTarget::Mode(WorkspaceMode::AiJail),
+            label: "AI Jail",
+            icon_name: "sparkles",
+        },
+        DockItemId::Trust => DockMeta {
+            target: DockTarget::Mode(WorkspaceMode::Trust),
+            label: "Trust",
+            icon_name: "shield",
+        },
+        DockItemId::Replay => DockMeta {
+            target: DockTarget::Mode(WorkspaceMode::Replay),
+            label: "Replay",
+            icon_name: "play",
+        },
+        DockItemId::Settings => DockMeta {
+            target: DockTarget::Mode(WorkspaceMode::Settings),
+            label: "Settings",
+            icon_name: "settings",
+        },
+    }
+}
 
 fn mode_pill_label(mode: WorkspaceMode) -> &'static str {
     match mode {
@@ -67,12 +102,16 @@ fn mode_pill_label(mode: WorkspaceMode) -> &'static str {
     }
 }
 
-/// Renders the floating bottom dock overlay with smooth eased morphing on hover.
+/// Renders the floating bottom dock overlay driven by user-configured `effective_dock_items()`.
 pub fn render_dock(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
+    let items = ws.core.settings.effective_dock_items();
+    let has_focus_item = items.contains(&DockItemId::Focus);
+    let pinned_open = ws.core.settings.dock_always_expanded;
+
     let ai_snap = ws.core.ai_control.snapshot();
     let pending_ai = ai_snap.approvals.len()
         + ai_snap.handoffs.len()
@@ -81,12 +120,27 @@ pub fn render_dock(
             .iter()
             .filter(|p| p.approved.is_none())
             .count();
+    let any_active_tunnel = ws
+        .core
+        .tunnels
+        .iter()
+        .any(|t| t.active || ws.core.live_tunnels.is_active(t.id));
+    let pair_active = ws.core.pair_ops.state().active
+        || matches!(
+            ws.core.pair_client.status(),
+            PairConnectionStatus::Connected { .. }
+        );
 
-    let raw_t = ws.motion.dock_expand.value.clamp(0.0, 1.0);
-    let t = ease_out_cubic(raw_t);
+    let t = if pinned_open {
+        1.0
+    } else {
+        ease_out_cubic(ws.motion.dock_expand.value.clamp(0.0, 1.0))
+    };
 
-    // Smoothly morph container geometry from compact pill -> full 6-mode dock.
-    let shell_w = lerp(234.0, 568.0, t);
+    let expanded_w =
+        (items.len() as f32 * 76.0 + items.len().saturating_sub(1) as f32 * 4.0 + 24.0)
+            .clamp(240.0, 920.0);
+    let shell_w = lerp(234.0, expanded_w, t);
     let shell_h = lerp(25.0, 56.0, t);
     let bottom_pad = lerp(10.0, 14.0, t);
     let border_accent = if t > 0.1 {
@@ -106,7 +160,9 @@ pub fn render_dock(
         .pb(px(bottom_pad))
         .px(px(14.0))
         .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-            // Suppress dock expansion while actively dragging a resize splitter or inside a modal.
+            if this.core.settings.dock_always_expanded {
+                return;
+            }
             let allow = this.active_resize.is_none()
                 && !this.onboarding_open
                 && !this.add_host_open
@@ -181,18 +237,24 @@ pub fn render_dock(
             .size_full()
             .px(px(10.0))
             .pt(px(settle_offset))
-            .gap(px(6.0))
+            .gap(px(4.0))
             .opacity(items_opacity);
 
-        for (idx, item) in DOCK_ITEMS.iter().enumerate() {
-            let mode = item.mode;
-            let is_active = match mode {
-                WorkspaceMode::Canvas => {
+        for (idx, item) in items.into_iter().enumerate() {
+            let meta = dock_item_meta(item);
+            let is_active = match meta.target {
+                DockTarget::Mode(WorkspaceMode::Canvas) if !has_focus_item => {
                     matches!(ws.core.mode, WorkspaceMode::Canvas | WorkspaceMode::Focus)
                 }
-                other => ws.core.mode == other,
+                DockTarget::Mode(mode) => ws.core.mode == mode,
+                DockTarget::Overlay(overlay) => ws.core.overlay == overlay,
             };
-            let is_ai = matches!(mode, WorkspaceMode::AiJail);
+            let badge_dot: Option<Rgba> = match item {
+                DockItemId::AiJail if pending_ai > 0 => Some(tokens.ai_amber),
+                DockItemId::Tunnels if any_active_tunnel => Some(tokens.status_ok),
+                DockItemId::PairOps if pair_active => Some(tokens.accent_sage),
+                _ => None,
+            };
             let icon_color = if is_active {
                 tokens.accent_sage
             } else {
@@ -209,15 +271,14 @@ pub fn render_dock(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(item.icon_name, 15.0, icon_color));
-
-            if is_ai && pending_ai > 0 {
+                .child(icon(meta.icon_name, 15.0, icon_color));
+            if let Some(dot_color) = badge_dot {
                 icon_slot = icon_slot.child(
                     div()
                         .absolute()
                         .top(px(-1.0))
                         .right(px(-5.0))
-                        .child(status_dot(tokens.ai_amber, 5.0)),
+                        .child(status_dot(dot_color, 5.0)),
                 );
             }
 
@@ -228,7 +289,9 @@ pub fn render_dock(
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .w(px(86.0))
+                    .flex_1()
+                    .min_w(px(52.0))
+                    .max_w(px(74.0))
                     .h(px(44.0))
                     .gap(px(3.0))
                     .rounded_full()
@@ -246,33 +309,93 @@ pub fn render_dock(
                     .cursor_pointer()
                     .hover(move |s| if is_active { s } else { s.bg(hover_wash) })
                     .on_click(cx.listener(move |this, _ev, window, cx| {
-                        if matches!(mode, WorkspaceMode::Trust) {
-                            this.core.refresh_local_ssh_keys();
-                        } else if matches!(mode, WorkspaceMode::AiJail) {
-                            let ws_name = this.core.active_workspace.clone();
-                            this.core.ai_control.refresh_for_workspace(&ws_name);
-                        }
-                        this.core.set_mode(mode);
-                        this.core.set_overlay(OverlayKind::None);
                         this.workspace_switcher_open = false;
                         this.motion.switcher_open.set_target(0.0);
                         this.add_host_open = false;
                         this.fleet_search_focused = false;
                         this.ai_sandbox_focused = false;
+                        match meta.target {
+                            DockTarget::Mode(mode) => {
+                                if matches!(mode, WorkspaceMode::Trust) {
+                                    this.core.refresh_local_ssh_keys();
+                                } else if matches!(mode, WorkspaceMode::AiJail) {
+                                    let ws_name = this.core.active_workspace.clone();
+                                    this.core.ai_control.refresh_for_workspace(&ws_name);
+                                }
+                                this.core.set_mode(mode);
+                                this.core.set_overlay(OverlayKind::None);
+                            }
+                            DockTarget::Overlay(overlay) => {
+                                this.toggle_overlay(overlay);
+                            }
+                        }
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }))
                     .child(icon_slot)
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(10.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(label_color)
                             .whitespace_nowrap()
-                            .child(item.label),
+                            .child(meta.label),
                     ),
             );
         }
+
+        row = row
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(22.0))
+                    .bg(tokens.dock_border())
+                    .flex_shrink_0(),
+            )
+            .child(
+                div()
+                    .id("dock-pin-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(if pinned_open {
+                        tokens.tint(tokens.accent_sage, 0.16)
+                    } else {
+                        tokens.tint(tokens.text_primary, 0.0)
+                    })
+                    .border_1()
+                    .border_color(if pinned_open {
+                        tokens.tint(tokens.accent_sage, 0.36)
+                    } else {
+                        tokens.tint(tokens.text_primary, 0.0)
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_wash))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        let next = !this.core.settings.dock_always_expanded;
+                        this.core.settings.dock_always_expanded = next;
+                        this.dock_hovered = next;
+                        this.motion
+                            .dock_expand
+                            .set_target(if next { 1.0 } else { 0.0 });
+                        this.persist_settings();
+                        this.wake_animations();
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        "dock-in",
+                        13.0,
+                        if pinned_open {
+                            tokens.accent_sage
+                        } else {
+                            tokens.text_muted
+                        },
+                    )),
+            );
 
         row.into_any_element()
     };

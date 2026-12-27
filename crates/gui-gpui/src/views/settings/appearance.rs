@@ -1,29 +1,10 @@
-//! Appearance settings: 5-Theme picker, typography, GPU effects, and default multiplexer mode.
+//! Appearance settings: 5-Theme picker, typography, and GPU visual effects.
 
-use bssh_gui_core::settings_store::DefaultMuxMode;
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, rgb};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{ghost_button, pill_chip, sculpted_card, section_eyebrow};
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, THEME_CHOICES, icon};
-
-const MUX_MODES: [(DefaultMuxMode, &str, &str); 3] = [
-    (
-        DefaultMuxMode::None,
-        "None (Plain PTY)",
-        "Direct SSH shell without wrapping in a multiplexer.",
-    ),
-    (
-        DefaultMuxMode::Tmux,
-        "tmux",
-        "Attach or create a remote tmux session automatically.",
-    ),
-    (
-        DefaultMuxMode::BsshMux,
-        "bssh-mux",
-        "Use Bayesian SSH's native persistent session multiplexer.",
-    ),
-];
 
 pub(super) fn render_theme_card(
     ws: &BsshWorkspace,
@@ -72,7 +53,7 @@ pub(super) fn render_theme_card(
                 .id(("settings-theme", idx))
                 .flex()
                 .flex_col()
-                .w(px(236.0))
+                .w(px(224.0))
                 .p(px(14.0))
                 .gap(px(9.0))
                 .rounded(px(12.0))
@@ -173,71 +154,6 @@ pub(super) fn render_typography_and_effects_card(
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
     let effects = &ws.core.effects;
-    let active_mux = ws.core.settings.mux_mode;
-
-    let mut mux_row = div().flex().flex_row().flex_wrap().gap(px(10.0)).w_full();
-    for (idx, (mode, label, summary)) in MUX_MODES.into_iter().enumerate() {
-        let is_active = active_mux == mode;
-        let hover_wash = tokens.hover_wash();
-        mux_row = mux_row.child(
-            div()
-                .id(("settings-mux-mode", idx))
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(210.0))
-                .p(px(13.0))
-                .gap(px(5.0))
-                .rounded(px(10.0))
-                .bg(if is_active {
-                    tokens.bg_elevated
-                } else {
-                    tokens.tint(tokens.bg_base, 0.50)
-                })
-                .border_1()
-                .border_color(if is_active {
-                    tokens.accent_sage
-                } else {
-                    tokens.border_subtle
-                })
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_wash))
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.core.settings.mux_mode = mode;
-                    this.persist_settings();
-                    this.push_toast(format!("Default multiplexer set to {label}"));
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if is_active {
-                                    tokens.accent_sage
-                                } else {
-                                    tokens.text_primary
-                                })
-                                .child(label),
-                        )
-                        .when(is_active, |el| {
-                            el.child(icon("check", 12.0, tokens.accent_sage))
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(tokens.text_muted)
-                        .child(summary),
-                ),
-        );
-    }
 
     sculpted_card(tokens)
         .flex()
@@ -256,7 +172,7 @@ pub(super) fn render_typography_and_effects_card(
                         .items_center()
                         .gap(px(8.0))
                         .child(icon("terminal", 14.0, tokens.accent_steel))
-                        .child(section_eyebrow("TYPOGRAPHY, GPU EFFECTS & MUX", tokens)),
+                        .child(section_eyebrow("TYPOGRAPHY & GPU EFFECTS", tokens)),
                 )
                 .child(pill_chip(FONT_MONO, tokens.text_secondary, tokens)),
         )
@@ -347,17 +263,6 @@ pub(super) fn render_typography_and_effects_card(
                     },
                 )),
         )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .pt(px(8.0))
-                .border_t_1()
-                .border_color(tokens.border_subtle)
-                .child(section_eyebrow("DEFAULT MULTIPLEXER MODE", tokens))
-                .child(mux_row),
-        )
         .into_any_element()
 }
 
@@ -383,7 +288,7 @@ fn render_effect_toggle(
         .flex_row()
         .items_center()
         .justify_between()
-        .w(px(300.0))
+        .w(px(292.0))
         .p(px(13.0))
         .gap(px(12.0))
         .rounded(px(10.0))
@@ -447,7 +352,7 @@ fn render_stepper_card(
         .flex_row()
         .items_center()
         .justify_between()
-        .w(px(300.0))
+        .w(px(292.0))
         .p(px(13.0))
         .gap(px(12.0))
         .rounded(px(10.0))

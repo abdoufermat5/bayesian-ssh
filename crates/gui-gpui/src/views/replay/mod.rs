@@ -1,10 +1,7 @@
-//! Signed Asciicast Replay Player & Runbook Exporter (`WorkspaceMode::Replay`).
-//!
-//! Plays real `.cast` recordings through `ws.core.replay_player` (`ReplayPlayer`) with live
-//! ANSI terminal grid snapshots, speed controls (`0.5x`–`4x`), clickable timeline scrubber,
-//! command marker jumps, and redacted Markdown runbook export.
+//! Signed Asciicast Replay Player, Connection History & Runbook Exporter (`WorkspaceMode::Replay`).
 
 mod controls;
+mod history_panel;
 
 use self::controls::render_replay_controls;
 use bssh_gui_core::terminal::TerminalGridSnapshot;
@@ -20,24 +17,132 @@ use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, to_gpui};
 const SCRUB_SEGMENTS: usize = 40;
 const SPEED_OPTIONS: [(&str, f32); 4] = [("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0), ("4x", 4.0)];
 
-/// Renders the signed asciicast replay player and runbook export stage.
+/// Renders the Replay & Connection History workspace.
 pub fn render_replay(
+    ws: &BsshWorkspace,
+    tokens: &PaletteTokens,
+    cx: &mut Context<BsshWorkspace>,
+) -> AnyElement {
+    let active_tab = ws.replay_tab.min(1);
+    let tab_bar = render_replay_tab_bar(
+        active_tab,
+        ws.core.replays.len(),
+        ws.core.session_history.len(),
+        tokens,
+        cx,
+    );
+    let body = if active_tab == 1 {
+        history_panel::render_history_panel(ws, tokens, cx)
+    } else {
+        render_recordings_tab(ws, tokens, cx)
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .px(px(16.0))
+        .py(px(8.0))
+        .gap(px(10.0))
+        .child(tab_bar)
+        .child(body)
+        .into_any_element()
+}
+
+fn render_replay_tab_bar(
+    active_tab: usize,
+    replay_count: usize,
+    history_count: usize,
+    tokens: &PaletteTokens,
+    cx: &mut Context<BsshWorkspace>,
+) -> AnyElement {
+    let hover_wash = tokens.hover_wash();
+    let tabs = [
+        (0usize, "play", "Asciicast Recordings", replay_count),
+        (1usize, "terminal", "Connection History", history_count),
+    ];
+
+    let mut bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .p(px(4.0))
+        .rounded(px(10.0))
+        .bg(tokens.bg_surface)
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .flex_shrink_0();
+
+    for (idx, icon_name, label, count) in tabs {
+        let is_active = active_tab == idx;
+        bar = bar.child(
+            div()
+                .id(("replay-tab", idx))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(30.0))
+                .px(px(12.0))
+                .rounded(px(7.0))
+                .bg(if is_active {
+                    tokens.bg_elevated
+                } else {
+                    tokens.tint(tokens.text_primary, 0.0)
+                })
+                .border_1()
+                .border_color(if is_active {
+                    tokens.border_strong
+                } else {
+                    tokens.tint(tokens.border_subtle, 0.0)
+                })
+                .text_size(px(12.0))
+                .font_weight(if is_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if is_active {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                })
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_wash))
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.replay_tab = idx;
+                    this.history_search_focused = false;
+                    cx.notify();
+                }))
+                .child(icon(
+                    icon_name,
+                    12.5,
+                    if is_active {
+                        tokens.accent_sage
+                    } else {
+                        tokens.text_muted
+                    },
+                ))
+                .child(label)
+                .child(pill_chip(format!("{count}"), tokens.text_muted, tokens)),
+        );
+    }
+
+    bar.into_any_element()
+}
+
+fn render_recordings_tab(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
     let replays = &ws.core.replays;
     if replays.is_empty() {
-        return div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .px(px(16.0))
-            .py(px(8.0))
-            .child(render_empty_replays(tokens))
-            .into_any_element();
+        return render_empty_replays(tokens);
     }
 
     let selected_idx = ws
@@ -68,8 +173,6 @@ pub fn render_replay(
         .flex_1()
         .min_h_0()
         .w_full()
-        .px(px(16.0))
-        .py(px(8.0))
         .child(
             sculpted_card(tokens)
                 .flex()
@@ -372,7 +475,6 @@ fn append_grid_lines(
         .map_or(0, |i| i + 1)
         .max(grid.cursor_row.saturating_add(1))
         .min(grid.lines.len());
-
     if last_non_empty == 0 {
         return viewport.child(
             div()
@@ -381,7 +483,6 @@ fn append_grid_lines(
                 .child("Playback at 00:00 — press Play or scrub the timeline."),
         );
     }
-
     for row in grid.lines.iter().take(last_non_empty) {
         let trimmed_len = row
             .iter()
@@ -391,12 +492,10 @@ fn append_grid_lines(
             viewport = viewport.child(div().h(px(14.0)).child(" "));
             continue;
         }
-
         let mut row_el = div().flex().flex_row().whitespace_nowrap();
         let mut run_text = String::new();
         let mut run_fg = row[0].fg;
         let mut run_bold = row[0].bold;
-
         for cell in &row[..trimmed_len] {
             let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
             if cell.fg == run_fg && cell.bold == run_bold {

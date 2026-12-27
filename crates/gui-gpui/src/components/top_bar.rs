@@ -2,8 +2,8 @@
 
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
 use gpui::{
-    AnyElement, Context, Div, FontWeight, MouseButton, MouseDownEvent, WindowControlArea, div, img,
-    prelude::*, px,
+    AnyElement, Context, Div, FontWeight, MouseButton, MouseDownEvent, Rgba, Stateful,
+    WindowControlArea, div, img, prelude::*, px,
 };
 
 use crate::app::BsshWorkspace;
@@ -34,7 +34,9 @@ pub fn render_top_bar(
     } else {
         tokens.status_err
     };
-
+    let show_pqc = ws.core.settings.modules.trust;
+    let show_vault_locked =
+        ws.core.settings.modules.credentials_vault && ws.core.vault_status.locked_with_creds;
     let spotlight_open = matches!(ws.core.overlay, OverlayKind::Spotlight);
     let settings_active = matches!(ws.core.mode, WorkspaceMode::Settings);
     let hover_wash = tokens.hover_wash();
@@ -52,11 +54,7 @@ pub fn render_top_bar(
                 .gap(px(8.0))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _ev, window, cx| {
-                    this.core.set_mode(WorkspaceMode::Canvas);
-                    this.core.set_overlay(OverlayKind::None);
-                    this.add_host_open = false;
-                    this.fleet_search_focused = false;
-                    this.dock_hovered = false;
+                    reset_to_mode(this, WorkspaceMode::Canvas);
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }))
@@ -71,63 +69,7 @@ pub fn render_top_bar(
                 ),
         )
         .child(island_divider(tokens))
-        .child(
-            div()
-                .id("topbar-env-switcher")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .h(px(26.0))
-                .px(px(8.0))
-                .rounded_full()
-                .bg(if ws.workspace_switcher_open {
-                    tokens.dock_active_bg()
-                } else {
-                    tokens.tint(tokens.text_primary, 0.0)
-                })
-                .border_1()
-                .border_color(if ws.workspace_switcher_open {
-                    tokens.tint(tokens.accent_sage, 0.36)
-                } else {
-                    tokens.tint(tokens.text_primary, 0.0)
-                })
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_wash))
-                .on_click(cx.listener(|this, _ev, window, cx| {
-                    this.toggle_workspace_switcher();
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }))
-                .child(status_dot(tokens.accent_sage, 6.0))
-                .child(
-                    div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if ws.workspace_switcher_open {
-                            tokens.text_primary
-                        } else {
-                            tokens.text_secondary
-                        })
-                        .max_w(px(124.0))
-                        .truncate()
-                        .child(ws.core.active_workspace.clone()),
-                )
-                .child(icon(
-                    if ws.workspace_switcher_open {
-                        "chevron-up"
-                    } else {
-                        "chevron-down"
-                    },
-                    12.0,
-                    if ws.workspace_switcher_open {
-                        tokens.accent_sage
-                    } else {
-                        tokens.text_muted
-                    },
-                )),
-        );
+        .child(render_env_switcher(ws, tokens, cx));
 
     // Center — Island-Sessions (inline active session tabs + recessed Spotlight trigger)
     let mut session_strip = div()
@@ -264,35 +206,9 @@ pub fn render_top_bar(
                         el.child(icon("external-link", 10.5, tokens.accent_steel))
                     })
                     .when_some(foreign_env, |el, env_name| {
-                        el.child(
-                            div()
-                                .px(px(4.5))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(tokens.tint(tokens.ai_amber, 0.16))
-                                .border_1()
-                                .border_color(tokens.tint(tokens.ai_amber, 0.36))
-                                .font_family(FONT_MONO)
-                                .text_size(px(8.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.ai_amber)
-                                .flex_shrink_0()
-                                .child(env_name),
-                        )
+                        el.child(mini_tag(env_name, tokens.ai_amber, true, tokens))
                     })
-                    .child(
-                        div()
-                            .px(px(4.5))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(tokens.tint(badge_fg, 0.14))
-                            .font_family(FONT_MONO)
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(badge_fg)
-                            .flex_shrink_0()
-                            .child(pqc_tag),
-                    ),
+                    .child(mini_tag(pqc_tag, badge_fg, false, tokens)),
             );
         }
 
@@ -339,7 +255,6 @@ pub fn render_top_bar(
         .child(
             div()
                 .flex()
-                .flex_row()
                 .items_center()
                 .gap(px(6.0))
                 .child(icon("search", 12.5, tokens.text_muted))
@@ -366,43 +281,43 @@ pub fn render_top_bar(
     let island_telemetry = island_shell(tokens)
         .gap(px(8.0))
         .flex_shrink_0()
-        .child(
-            div()
-                .id("topbar-pqc-badge")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .h(px(26.0))
-                .px(px(8.5))
-                .rounded_full()
-                .bg(tokens.tint(pqc_color, 0.12))
-                .border_1()
-                .border_color(tokens.tint(pqc_color, 0.28))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_wash))
+        .when(show_vault_locked, |el| {
+            el.child(
+                telemetry_pill(
+                    "topbar-vault-locked",
+                    "lock",
+                    "Vault".to_string(),
+                    tokens.ai_amber,
+                    tokens,
+                )
                 .on_click(cx.listener(|this, _ev, window, cx| {
-                    this.core.refresh_local_ssh_keys();
-                    this.core.set_mode(WorkspaceMode::Trust);
-                    this.core.set_overlay(OverlayKind::None);
-                    this.add_host_open = false;
-                    this.fleet_search_focused = false;
-                    this.dock_hovered = false;
+                    this.settings_tab = 3;
+                    reset_to_mode(this, WorkspaceMode::Settings);
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
-                }))
-                .child(icon("shield", 12.0, pqc_color))
-                .child(
-                    div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pqc_color)
-                        .whitespace_nowrap()
-                        .child(format!("PQC {pqc_pct:.0}%")),
-                ),
-        )
-        .child(island_divider(tokens))
+                })),
+            )
+        })
+        .when(show_pqc, |el| {
+            el.child(
+                telemetry_pill(
+                    "topbar-pqc-badge",
+                    "shield",
+                    format!("PQC {pqc_pct:.0}%"),
+                    pqc_color,
+                    tokens,
+                )
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.core.refresh_local_ssh_keys();
+                    reset_to_mode(this, WorkspaceMode::Trust);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                })),
+            )
+        })
+        .when(show_pqc || show_vault_locked, |el| {
+            el.child(island_divider(tokens))
+        })
         .child(
             div()
                 .font_family(FONT_MONO)
@@ -448,11 +363,7 @@ pub fn render_top_bar(
                     .border_color(tokens.island_border())
             })
             .on_click(cx.listener(|this, _ev, window, cx| {
-                this.core.set_mode(WorkspaceMode::Settings);
-                this.core.set_overlay(OverlayKind::None);
-                this.add_host_open = false;
-                this.fleet_search_focused = false;
-                this.dock_hovered = false;
+                reset_to_mode(this, WorkspaceMode::Settings);
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             })),
@@ -484,6 +395,125 @@ pub fn render_top_bar(
         .child(island_sessions)
         .child(island_telemetry)
         .into_any_element()
+}
+
+fn reset_to_mode(this: &mut BsshWorkspace, mode: WorkspaceMode) {
+    this.core.set_mode(mode);
+    this.core.set_overlay(OverlayKind::None);
+    this.add_host_open = false;
+    this.fleet_search_focused = false;
+    this.dock_hovered = false;
+}
+
+fn render_env_switcher(
+    ws: &BsshWorkspace,
+    tokens: &PaletteTokens,
+    cx: &mut Context<BsshWorkspace>,
+) -> Stateful<Div> {
+    let open = ws.workspace_switcher_open;
+    let hover_wash = tokens.hover_wash();
+    div()
+        .id("topbar-env-switcher")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(26.0))
+        .px(px(8.0))
+        .rounded_full()
+        .bg(if open {
+            tokens.dock_active_bg()
+        } else {
+            tokens.tint(tokens.text_primary, 0.0)
+        })
+        .border_1()
+        .border_color(if open {
+            tokens.tint(tokens.accent_sage, 0.36)
+        } else {
+            tokens.tint(tokens.text_primary, 0.0)
+        })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_wash))
+        .on_click(cx.listener(|this, _ev, window, cx| {
+            this.toggle_workspace_switcher();
+            window.focus(&this.focus_handle, cx);
+            cx.notify();
+        }))
+        .child(status_dot(tokens.accent_sage, 6.0))
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if open {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                })
+                .max_w(px(124.0))
+                .truncate()
+                .child(ws.core.active_workspace.clone()),
+        )
+        .child(icon(
+            if open { "chevron-up" } else { "chevron-down" },
+            12.0,
+            if open {
+                tokens.accent_sage
+            } else {
+                tokens.text_muted
+            },
+        ))
+}
+
+fn telemetry_pill(
+    id: &'static str,
+    icon_name: &'static str,
+    label: String,
+    accent: Rgba,
+    tokens: &PaletteTokens,
+) -> Stateful<Div> {
+    let hover_wash = tokens.hover_wash();
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(26.0))
+        .px(px(8.5))
+        .rounded_full()
+        .bg(tokens.tint(accent, 0.12))
+        .border_1()
+        .border_color(tokens.tint(accent, 0.28))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_wash))
+        .child(icon(icon_name, 12.0, accent))
+        .child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .whitespace_nowrap()
+                .child(label),
+        )
+}
+
+fn mini_tag(label: impl Into<String>, fg: Rgba, bordered: bool, tokens: &PaletteTokens) -> Div {
+    div()
+        .px(px(4.5))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(tokens.tint(fg, if bordered { 0.16 } else { 0.14 }))
+        .when(bordered, |el| {
+            el.border_1().border_color(tokens.tint(fg, 0.36))
+        })
+        .font_family(FONT_MONO)
+        .text_size(px(if bordered { 8.5 } else { 9.0 }))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .flex_shrink_0()
+        .child(label.into())
 }
 
 fn island_shell(tokens: &PaletteTokens) -> Div {

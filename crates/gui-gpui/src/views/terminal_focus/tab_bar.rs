@@ -1,9 +1,10 @@
 //! Inline 34px session tab strip, split-layout selector, and mode toggles for Focus view.
 
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, Rgba, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
+use crate::components::badges::status_dot;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
 pub(super) fn render_session_tab_bar(
@@ -16,6 +17,9 @@ pub(super) fn render_session_tab_bar(
     let pane_count = ws.focus_pane_count.clamp(1, 3);
     let broadcast_on = ws.core.is_broadcast_active();
     let pair_active = ws.core.pair_ops.state().active;
+    let recording = active_id.is_some_and(|sid| ws.core.is_session_recording(sid));
+    let find_open = ws.term_find_open;
+    let modules = &ws.core.settings.modules;
     let hover_wash = tokens.hover_wash();
     let border_strong = tokens.border_strong;
 
@@ -70,12 +74,6 @@ pub(super) fn render_session_tab_bar(
     for session in sessions {
         let sid = session.id;
         let is_active = active_id == Some(sid);
-        let tab_icon_color = if is_active {
-            tokens.accent_sage
-        } else {
-            tokens.text_muted
-        };
-
         left_strip = left_strip.child(
             div()
                 .flex()
@@ -113,7 +111,15 @@ pub(super) fn render_session_tab_bar(
                             window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }))
-                        .child(icon("terminal", 12.0, tab_icon_color))
+                        .child(icon(
+                            "terminal",
+                            12.0,
+                            if is_active {
+                                tokens.accent_sage
+                            } else {
+                                tokens.text_muted
+                            },
+                        ))
                         .child(
                             div()
                                 .font_family(FONT_MONO)
@@ -248,104 +254,147 @@ pub(super) fn render_session_tab_bar(
         );
     }
 
-    let broadcast_fg = if broadcast_on {
-        tokens.ai_amber
-    } else {
-        tokens.text_secondary
-    };
-    let pair_fg = if pair_active {
-        tokens.accent_sage
-    } else {
-        tokens.text_secondary
-    };
-
-    let controls = div()
+    let mut controls = div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .flex_shrink_0()
         .child(splits)
         .child(
-            div()
-                .id("broadcast-active-toggle")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded_full()
-                .bg(if broadcast_on {
-                    tokens.tint(tokens.ai_amber, 0.14)
-                } else {
-                    tokens.tint(tokens.bg_surface, 0.45)
-                })
-                .border_1()
-                .border_color(if broadcast_on {
-                    tokens.tint(tokens.ai_amber, 0.42)
-                } else {
-                    tokens.border_subtle
-                })
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_wash).border_color(border_strong))
-                .on_click(cx.listener(|this, _ev, window, cx| {
-                    let next = !this.core.is_broadcast_active();
-                    this.core.set_broadcast_active(next);
-                    window.focus(&this.focus_handle, cx);
+            toggle_pill("focus-find-toggle", find_open, tokens.accent_sage, tokens)
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.term_find_open = !this.term_find_open;
+                    this.term_find_focused = this.term_find_open;
                     cx.notify();
                 }))
-                .child(icon("radio", 12.0, broadcast_fg))
+                .child(icon(
+                    "search",
+                    12.0,
+                    if find_open {
+                        tokens.accent_sage
+                    } else {
+                        tokens.text_secondary
+                    },
+                ))
                 .child(
                     div()
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(broadcast_fg)
-                        .whitespace_nowrap()
-                        .child(if broadcast_on {
-                            "Broadcast ON"
+                        .text_color(if find_open {
+                            tokens.accent_sage
                         } else {
-                            "Broadcast"
-                        }),
+                            tokens.text_secondary
+                        })
+                        .whitespace_nowrap()
+                        .child("Find"),
                 ),
         )
         .child(
-            div()
-                .id("focus-pair-room")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded_full()
-                .bg(if pair_active {
-                    tokens.tint(tokens.accent_sage, 0.14)
-                } else {
-                    tokens.tint(tokens.bg_surface, 0.45)
-                })
-                .border_1()
-                .border_color(if pair_active {
-                    tokens.tint(tokens.accent_sage, 0.42)
-                } else {
-                    tokens.border_subtle
-                })
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_wash).border_color(border_strong))
+            toggle_pill("focus-rec-toggle", recording, tokens.status_err, tokens)
                 .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.toggle_overlay(OverlayKind::PairOps);
+                    this.toggle_active_session_recording();
                     cx.notify();
                 }))
-                .child(icon("users", 12.0, pair_fg))
+                .child(status_dot(
+                    if recording {
+                        tokens.status_err
+                    } else {
+                        tokens.text_muted
+                    },
+                    5.5,
+                ))
                 .child(
                     div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pair_fg)
+                        .font_family(FONT_MONO)
+                        .text_size(px(10.5))
+                        .font_weight(if recording {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if recording {
+                            tokens.status_err
+                        } else {
+                            tokens.text_secondary
+                        })
                         .whitespace_nowrap()
-                        .child(if pair_active { "Pair Live" } else { "Pair" }),
+                        .child(if recording { "REC" } else { "Record" }),
                 ),
+        )
+        .child(
+            toggle_pill(
+                "broadcast-active-toggle",
+                broadcast_on,
+                tokens.ai_amber,
+                tokens,
+            )
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                let next = !this.core.is_broadcast_active();
+                this.core.set_broadcast_active(next);
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            }))
+            .child(icon(
+                "radio",
+                12.0,
+                if broadcast_on {
+                    tokens.ai_amber
+                } else {
+                    tokens.text_secondary
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if broadcast_on {
+                        tokens.ai_amber
+                    } else {
+                        tokens.text_secondary
+                    })
+                    .whitespace_nowrap()
+                    .child(if broadcast_on {
+                        "Broadcast ON"
+                    } else {
+                        "Broadcast"
+                    }),
+            ),
         );
+
+    if modules.tunnels {
+        controls = controls.child(overlay_pill(
+            "focus-tunnels-btn",
+            "globe",
+            "Tunnels",
+            false,
+            OverlayKind::Tunnels,
+            tokens,
+            cx,
+        ));
+    }
+    if modules.snippets {
+        controls = controls.child(overlay_pill(
+            "focus-snippets-btn",
+            "zap",
+            "Snippets",
+            false,
+            OverlayKind::Snippets,
+            tokens,
+            cx,
+        ));
+    }
+    if modules.pair_ops {
+        controls = controls.child(overlay_pill(
+            "focus-pair-room",
+            "users",
+            if pair_active { "Pair Live" } else { "Pair" },
+            pair_active,
+            OverlayKind::PairOps,
+            tokens,
+            cx,
+        ));
+    }
 
     div()
         .flex()
@@ -357,5 +406,68 @@ pub(super) fn render_session_tab_bar(
         .flex_shrink_0()
         .child(left_strip)
         .child(controls)
+        .into_any_element()
+}
+
+fn toggle_pill(
+    id: &'static str,
+    active: bool,
+    accent: Rgba,
+    tokens: &PaletteTokens,
+) -> gpui::Stateful<gpui::Div> {
+    let hover_wash = tokens.hover_wash();
+    let border_strong = tokens.border_strong;
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(28.0))
+        .px(px(9.0))
+        .rounded_full()
+        .bg(if active {
+            tokens.tint(accent, 0.14)
+        } else {
+            tokens.tint(tokens.bg_surface, 0.45)
+        })
+        .border_1()
+        .border_color(if active {
+            tokens.tint(accent, 0.42)
+        } else {
+            tokens.border_subtle
+        })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_wash).border_color(border_strong))
+}
+
+fn overlay_pill(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    active: bool,
+    overlay: OverlayKind,
+    tokens: &PaletteTokens,
+    cx: &mut Context<BsshWorkspace>,
+) -> AnyElement {
+    let fg = if active {
+        tokens.accent_sage
+    } else {
+        tokens.text_secondary
+    };
+    toggle_pill(id, active, tokens.accent_sage, tokens)
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            this.toggle_overlay(overlay);
+            cx.notify();
+        }))
+        .child(icon(icon_name, 12.0, fg))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(label),
+        )
         .into_any_element()
 }

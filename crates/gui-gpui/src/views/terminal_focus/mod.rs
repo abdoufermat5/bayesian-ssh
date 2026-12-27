@@ -1,10 +1,7 @@
 //! Full-Bleed Multi-Split Terminal workspace (`WorkspaceMode::Focus` — Penpot `02.B`).
 //!
 //! Sleek 34px inline session strip (`Map ^B`, session tabs, `+` shell, `1P | 2P | 3P`,
-//! `Broadcast`, `Pair`) + asymmetric Penpot `02.B` GPU terminal split grid:
-//! - `1P`: single full-bleed rounded-20px GPU terminal pane
-//! - `2P`: 2 equal side-by-side panes (`gap 12px`)
-//! - `3P`: asymmetric left 56% full-height primary pane + right stacked secondary panes.
+//! utility overlays, `Find`, `REC`, `Broadcast`) + asymmetric Penpot `02.B` GPU terminal grid.
 
 mod grid;
 mod strips;
@@ -13,7 +10,10 @@ mod tab_bar;
 use gpui::{AnyElement, Context, div, prelude::*, px};
 
 use self::grid::render_pane_grid;
-use self::strips::{render_broadcast_strip, render_divergence_banner, render_pair_ops_strip};
+use self::strips::{
+    render_broadcast_strip, render_divergence_banner, render_find_strip, render_osc_command_strip,
+    render_pair_ops_strip,
+};
 use self::tab_bar::render_session_tab_bar;
 use crate::app::BsshWorkspace;
 use crate::theme_bridge::PaletteTokens;
@@ -24,6 +24,7 @@ pub fn render_terminal_focus(
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
+    let active_id = ws.core.active_session_id();
     let mut stage = div()
         .flex()
         .flex_col()
@@ -37,6 +38,11 @@ pub fn render_terminal_focus(
 
     // Top sleek 34px inline session & layout strip
     stage = stage.child(render_session_tab_bar(ws, tokens, cx));
+
+    // Inline terminal find bar — shown when Find is toggled ON
+    if ws.term_find_open {
+        stage = stage.child(render_find_strip(ws, active_id, tokens, cx));
+    }
 
     // Contextual Broadcast bar & Divergence banner — ONLY shown when Broadcast is toggled ON
     if ws.core.is_broadcast_active() {
@@ -60,6 +66,21 @@ pub fn render_terminal_focus(
 
     // Asymmetric Penpot 02.B GPU terminal pane grid
     stage = stage.child(render_pane_grid(ws, tokens, cx));
+
+    // Compact OSC 133 last command bar with Copy Cmd / Copy Out actions
+    let last_cmd = active_id.and_then(|sid| {
+        ws.core.last_command_block(sid).or_else(|| {
+            ws.core
+                .sessions
+                .list_sessions()
+                .into_iter()
+                .find(|s| s.id == sid)
+                .and_then(|s| s.last_error_block)
+        })
+    });
+    if let Some(cmd) = last_cmd {
+        stage = stage.child(render_osc_command_strip(&cmd, tokens, cx));
+    }
 
     stage.into_any_element()
 }
