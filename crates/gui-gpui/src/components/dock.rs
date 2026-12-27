@@ -69,7 +69,7 @@ fn dock_item_meta(item: DockItemId) -> DockMeta {
         DockItemId::AiJail => DockMeta {
             target: DockTarget::Mode(WorkspaceMode::AiJail),
             label: "AI Jail",
-            icon_name: "sparkles",
+            icon_name: "cpu",
         },
         DockItemId::Trust => DockMeta {
             target: DockTarget::Mode(WorkspaceMode::Trust),

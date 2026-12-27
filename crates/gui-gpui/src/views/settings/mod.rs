@@ -23,7 +23,7 @@ const SETTINGS_TABS: [(&str, &str); 6] = [
     ("Terminal & Logs", "terminal"),
     ("Credentials & Security", "shield"),
     ("Connections & Backup", "server"),
-    ("AI & LLM", "sparkles"),
+    ("AI & LLM", "cpu"),
 ];
 
 /// Renders the 2-column Settings workspace with left navigation rail and scrollable right pane.

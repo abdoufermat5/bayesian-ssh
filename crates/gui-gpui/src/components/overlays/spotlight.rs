@@ -309,7 +309,7 @@ pub(super) fn render_spotlight_modal(
         ("server", "Fleet Inventory", WorkspaceMode::Fleet, "^3"),
         ("folder", "Local & SFTP Files", WorkspaceMode::Files, "^4"),
         ("shield", "Trust & PQC Posture", WorkspaceMode::Trust, "^5"),
-        ("sparkles", "AI Jail Gate", WorkspaceMode::AiJail, "^6"),
+        ("cpu", "AI Jail Gate", WorkspaceMode::AiJail, "^6"),
         ("play", "Signed Session Replay", WorkspaceMode::Replay, "^7"),
         (
             "settings",

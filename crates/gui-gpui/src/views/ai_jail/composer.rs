@@ -132,7 +132,7 @@ pub(super) fn render_sandbox_tester_tab(
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .child(icon("sparkles", 13.0, tokens.ai_amber))
+                        .child(icon("cpu", 13.0, tokens.ai_amber))
                         .child(section_eyebrow(
                             "NATURAL-LANGUAGE COMMAND SYNTHESIZER",
                             tokens,
@@ -174,7 +174,7 @@ pub(super) fn render_sandbox_tester_tab(
                             "ai-intent-input",
                             &ws.ai_intent_field,
                             ws.ai_intent_focused,
-                            Some("sparkles"),
+                            Some("cpu"),
                             tokens,
                         )
                         .on_click(cx.listener(|this, _ev, window, cx| {

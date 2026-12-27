@@ -618,7 +618,7 @@ fn render_onboarding_banner(tokens: &PaletteTokens, cx: &mut Context<BsshWorkspa
                                 .bg(tokens.tint(tokens.accent_sage, 0.14))
                                 .border_1()
                                 .border_color(tokens.tint(tokens.accent_sage, 0.30))
-                                .child(icon("sparkles", 14.0, tokens.accent_sage)),
+                                .child(icon("server", 14.0, tokens.accent_sage)),
                         )
                         .child(
                             div()

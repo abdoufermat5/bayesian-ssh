@@ -499,7 +499,7 @@ fn render_discover_section(
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(icon("sparkles", 12.0, tokens.accent_sage))
+                        .child(icon("search", 12.0, tokens.accent_sage))
                         .child(section_eyebrow("LOCAL AUTO-DISCOVER", tokens))
                         .child(
                             div()

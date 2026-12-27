@@ -172,7 +172,7 @@ pub fn render_ai_jail(
                         .border_1()
                         .border_color(tokens.tint(tokens.ai_amber, 0.34))
                         .flex_shrink_0()
-                        .child(icon("sparkles", 15.0, tokens.ai_amber)),
+                        .child(icon("cpu", 15.0, tokens.ai_amber)),
                 )
                 .child(
                     div()

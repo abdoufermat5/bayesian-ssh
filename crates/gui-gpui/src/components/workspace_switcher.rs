@@ -230,7 +230,7 @@ pub fn render_workspace_switcher(
                     cx.stop_propagation();
                     cx.notify();
                 }))
-                .child(icon("sparkles", 12.0, tokens.accent_sage))
+                .child(icon("sliders", 12.0, tokens.accent_sage))
                 .child(
                     div()
                         .text_size(px(11.0))

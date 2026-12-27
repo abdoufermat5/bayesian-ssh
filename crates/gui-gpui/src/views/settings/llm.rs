@@ -94,7 +94,7 @@ pub(super) fn render_llm_provider_card(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(icon("sparkles", 14.0, tokens.ai_amber))
+                        .child(icon("cpu", 14.0, tokens.ai_amber))
                         .child(section_eyebrow(
                             "AI SYNTHESIS PROVIDER (LOCAL OLLAMA / BYOK)",
                             tokens,
@@ -165,7 +165,7 @@ pub(super) fn render_llm_provider_card(
                             "settings-llm-model",
                             &ws.llm_fields[1],
                             ws.llm_active_field == Some(1),
-                            Some("sparkles"),
+                            Some("cpu"),
                             tokens,
                         )
                         .on_click(cx.listener(|this, _ev, window, cx| {

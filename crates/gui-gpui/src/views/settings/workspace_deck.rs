@@ -35,7 +35,7 @@ fn dock_item_meta(item: DockItemId) -> (&'static str, &'static str) {
         DockItemId::Tunnels => ("Tunnels", "network"),
         DockItemId::Snippets => ("Snippets", "zap"),
         DockItemId::PairOps => ("Pair Ops", "users"),
-        DockItemId::AiJail => ("AI Jail", "sparkles"),
+        DockItemId::AiJail => ("AI Jail", "cpu"),
         DockItemId::Trust => ("Trust", "shield"),
         DockItemId::Replay => ("Replay", "play"),
         DockItemId::Settings => ("Settings", "settings"),

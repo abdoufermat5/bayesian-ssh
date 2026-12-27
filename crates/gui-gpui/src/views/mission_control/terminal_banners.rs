@@ -55,7 +55,7 @@ pub(super) fn render_live_approval_banner(
                         .border_1()
                         .border_color(tokens.tint(tokens.ai_amber, 0.36))
                         .flex_shrink_0()
-                        .child(icon("sparkles", 14.0, tokens.ai_amber)),
+                        .child(icon("cpu", 14.0, tokens.ai_amber)),
                 )
                 .child(
                     div()
@@ -211,7 +211,7 @@ pub(super) fn render_local_proposal_banner(
                         .border_1()
                         .border_color(tokens.tint(tokens.ai_amber, 0.36))
                         .flex_shrink_0()
-                        .child(icon("sparkles", 14.0, tokens.ai_amber)),
+                        .child(icon("cpu", 14.0, tokens.ai_amber)),
                 )
                 .child(
                     div()

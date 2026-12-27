@@ -61,7 +61,7 @@ impl DockItemId {
             Self::Tunnels => "network",
             Self::Snippets => "zap",
             Self::PairOps => "users",
-            Self::AiJail => "sparkles",
+            Self::AiJail => "cpu",
             Self::Trust => "shield",
             Self::Replay => "play",
             Self::Settings => "settings",
