@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0-rc.1] - 2026-12-27
+
+### Added
+- **Native GPU-accelerated desktop workstation (`bayesian-ssh-gpui`).** Replaced the legacy Tauri/Svelte WebView desktop app with a pure-Rust GPUI + `alacritty_terminal` Spatial Canvas workstation featuring 5 WCAG 2.2 AA themes (`Aether Night`, `Tactile Carbon`, `Atelier Porcelain`, `Obsidian Mono`, `Nordic Brass`), bundled `Noto Sans` and `JetBrains Mono` fonts, interactive topology mesh, multi-pane broadcast with prod lock, detachable terminal windows, and persisted `0600` GUI settings (`gui-settings.json`).
+- **Live dual-pane SFTP browser and transfer queue.** Native `russh-sftp` browsing with subprocess fallback, directory navigation, inline `mkdir`, upload/download with live progress bar, and OS drag-and-drop uploads.
+- **Universal infrastructure consoles and `bssh-mux`.** Interactive terminal sessions for `pve://` (Proxmox termproxy), `vsphere://` (VMware console), `k8s://` (Kubernetes exec), `docker://` (Docker/Podman exec), and `ssm://` (AWS SSM WebSocket), plus optional `bssh-mux` / `tmux` auto-reattach.
+- **Post-Quantum Cryptography (PQC) and Trust Workbench.** Hybrid `ML-KEM-768 + X25519` key wrapping, hybrid `Ed25519 + ML-DSA-65` audit signatures, live bounded-concurrency fleet PQC KEX scanner (`probe_host_kex`), SSH agent / Kerberos / OIDC ephemeral SSH CA status panel, and Teams E2E vault sync and audit chain verification.
+- **Blind E2E Pair Ops live rooms.** WebSocket Pair Ops client (`ML-KEM-768 + X25519` room key wrapping + `AES-256-GCM` terminal framing) with read-only peer defaults, time-bounded CoPilot input grants, and instant revoke-all.
+- **Live Tunnels, Fleet Sources, Snippets CRUD, and Asciicast v2 Replay.** Real `-L`/`-R`/`-D` supervised tunnel runtime in the desktop drawer, Edit Host modal, inventory source sync (`SshConfig`, `Proxmox`, `Vmware`, `Kubernetes`, `Docker`, `Aws`, `Gcp`, `Tailscale`, `Ansible`, `Terraform`), multi-host Batch Exec, and timed asciicast v2 playback with timeline scrubbing, speed controls, command markers, and redacted Markdown runbook export.
+
+### Changed
+- **Retired legacy Tauri/Svelte frontend (`crates/gui`, `desktop/`).** Migrated `Makefile`, `install.sh`, `packaging/` (`.deb`, `.rpm`, Snap, Flatpak), and GitHub Actions CI/Release workflows to build and package `bayesian-ssh`, `bayesian-ssh-gpui`, and `bssh-mux` without Node.js or WebKitGTK. `bssh desktop --legacy` now prints a deprecation notice and launches `bayesian-ssh-gpui`.
+- **Modularized v3 codebase.** Split oversized `cli`, `bssh-mux`, `gui-core`, and `gui-gpui` modules into focused submodules satisfying the ratcheting file-length CI gate.
+
+### Security
+- **Upgraded `zbus` 6.6.0 → 6.9.0** (`RUSTSEC-2026-0724`) and documented the remaining session-bus `zbus 5.19.0` transitive dependency under `gpui_platform_linux 0.3.0` in `deny.toml`.
+
 ## [2.19.1] - 2026-12-19
 
 ### Added

@@ -9,7 +9,8 @@
     <p>
       Bayesian SSH (bssh) is a high-performance SSH session manager featuring
       Bayesian-ranked search, bastion jump-host chaining, Kerberos integration,
-      CLI, and a desktop graphical user interface.
+      post-quantum cryptography, AI Jail guardrails, CLI, bssh-mux multiplexer,
+      and a native GPU-accelerated desktop workstation.
     </p>
   </description>
   <launchable type="desktop-id">com.bayesianssh.App.desktop</launchable>
@@ -21,6 +22,7 @@
     <category>System</category>
   </categories>
   <releases>
+    <release version="3.0.0-rc.1" date="2026-12-27" type="development" />
     <release version="2.4.0" date="2026-08-15" />
     <release version="2.3.0" date="2026-07-25" />
   </releases>
