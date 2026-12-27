@@ -1,0 +1,620 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use alacritty_terminal::Term;
+use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::Config;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+use anyhow::{Context, Result, anyhow};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::events::{CoreEvent, EventBus, PqcBadge};
+use crate::osc::{CommandBlock, OscEvent, OscProgress, OscTracker};
+use crate::theme::{RgbaColor, ThemePalette};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSessionSummary {
+    pub id: Uuid,
+    pub title: String,
+    pub host_uri: String,
+    pub pqc: PqcBadge,
+    pub cwd: Option<String>,
+    pub progress: OscProgress,
+    pub is_prod: bool,
+    pub popped_out: bool,
+    pub mux_attached: bool,
+    pub last_error_block: Option<CommandBlock>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalCellSnapshot {
+    pub ch: char,
+    pub fg: RgbaColor,
+    pub bg: RgbaColor,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalGridSnapshot {
+    pub cols: usize,
+    pub rows: usize,
+    pub cursor_col: usize,
+    pub cursor_row: usize,
+    pub lines: Vec<Vec<TerminalCellSnapshot>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TermSize {
+    columns: usize,
+    screen_lines: usize,
+}
+
+impl Dimensions for TermSize {
+    fn total_lines(&self) -> usize {
+        self.screen_lines
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.screen_lines
+    }
+
+    fn columns(&self) -> usize {
+        self.columns
+    }
+}
+
+struct PtyHandle {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+}
+
+struct SessionState {
+    id: Uuid,
+    title: String,
+    host_uri: String,
+    pqc: PqcBadge,
+    is_prod: bool,
+    popped_out: bool,
+    mux_attached: bool,
+    term: Term<VoidListener>,
+    parser: Processor,
+    osc: OscTracker,
+    pty: Option<PtyHandle>,
+}
+
+struct ManagerInner {
+    bus: EventBus,
+    order: Vec<Uuid>,
+    sessions: HashMap<Uuid, SessionState>,
+}
+
+#[derive(Clone)]
+pub struct SessionManager {
+    inner: Arc<Mutex<ManagerInner>>,
+}
+
+impl SessionManager {
+    pub fn new(bus: EventBus) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ManagerInner {
+                bus,
+                order: Vec::new(),
+                sessions: HashMap::new(),
+            })),
+        }
+    }
+
+    pub fn open_local_shell(&self, title: String, cols: u16, rows: u16) -> Result<Uuid> {
+        let safe_cols = cols.max(20);
+        let safe_rows = rows.max(5);
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: safe_rows,
+                cols: safe_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .context("failed to open local PTY")?;
+
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| {
+            if cfg!(windows) {
+                "powershell.exe".to_string()
+            } else {
+                "/bin/sh".to_string()
+            }
+        });
+        let mut cmd = CommandBuilder::new(shell);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .context("failed to spawn shell inside PTY")?;
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .context("failed to clone PTY reader")?;
+        let writer = pair
+            .master
+            .take_writer()
+            .context("failed to acquire PTY writer")?;
+
+        let id = Uuid::new_v4();
+        let size = TermSize {
+            columns: safe_cols as usize,
+            screen_lines: safe_rows as usize,
+        };
+        let state = SessionState {
+            id,
+            title,
+            host_uri: "local://shell".to_string(),
+            pqc: PqcBadge::PostQuantum {
+                algorithm: "local-pty".to_string(),
+            },
+            is_prod: false,
+            popped_out: false,
+            mux_attached: false,
+            term: Term::new(Config::default(), &size, VoidListener),
+            parser: Processor::new(),
+            osc: OscTracker::new(),
+            pty: Some(PtyHandle {
+                master: pair.master,
+                writer,
+                child,
+            }),
+        };
+
+        let bus = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.order.push(id);
+            guard.sessions.insert(id, state);
+            guard.bus.clone()
+        };
+
+        let manager = self.clone();
+        thread::Builder::new()
+            .name(format!("bssh-pty-{id}"))
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => manager.feed_output(id, &buf[..n]),
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let exit_code = {
+                    let mut guard = manager
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard
+                        .sessions
+                        .get_mut(&id)
+                        .and_then(|s| s.pty.as_mut())
+                        .and_then(|pty| pty.child.wait().ok())
+                        .map(|status| status.exit_code() as i32)
+                };
+                bus.emit(CoreEvent::SessionExited {
+                    session_id: id,
+                    exit_code,
+                });
+            })
+            .context("failed to spawn PTY reader thread")?;
+
+        Ok(id)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public contract signature shared with gui-gpui"
+    )]
+    pub fn open_virtual_session(
+        &self,
+        title: String,
+        host_uri: String,
+        pqc: PqcBadge,
+        is_prod: bool,
+        cols: u16,
+        rows: u16,
+        initial_banner: &str,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        let size = TermSize {
+            columns: cols.max(20) as usize,
+            screen_lines: rows.max(5) as usize,
+        };
+        let mut state = SessionState {
+            id,
+            title,
+            host_uri,
+            pqc,
+            is_prod,
+            popped_out: false,
+            mux_attached: true,
+            term: Term::new(Config::default(), &size, VoidListener),
+            parser: Processor::new(),
+            osc: OscTracker::new(),
+            pty: None,
+        };
+        if !initial_banner.is_empty() {
+            let bytes = initial_banner.as_bytes();
+            let _ = state.osc.feed_bytes(bytes);
+            state.parser.advance(&mut state.term, bytes);
+        }
+
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.order.push(id);
+        guard.sessions.insert(id, state);
+        id
+    }
+
+    pub fn feed_output(&self, id: Uuid, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let (bus, finished_blocks) = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let bus = guard.bus.clone();
+            let mut finished = Vec::new();
+            if let Some(session) = guard.sessions.get_mut(&id) {
+                for ev in session.osc.feed_bytes(bytes) {
+                    if let OscEvent::CommandFinished(block) = ev {
+                        finished.push(block);
+                    }
+                }
+                session.parser.advance(&mut session.term, bytes);
+            } else {
+                return;
+            }
+            (bus, finished)
+        };
+
+        bus.emit(CoreEvent::SessionOutput {
+            session_id: id,
+            bytes: bytes.to_vec(),
+        });
+        for block in finished_blocks {
+            bus.emit(CoreEvent::CommandFinished {
+                session_id: id,
+                block,
+            });
+        }
+    }
+
+    pub fn write_input(&self, id: Uuid, bytes: &[u8]) -> Result<()> {
+        let mut is_virtual = false;
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let session = guard
+                .sessions
+                .get_mut(&id)
+                .ok_or_else(|| anyhow!("session {id} not found"))?;
+            if let Some(pty) = session.pty.as_mut() {
+                pty.writer.write_all(bytes)?;
+                pty.writer.flush()?;
+            } else {
+                is_virtual = true;
+            }
+        }
+        if is_virtual {
+            self.feed_output(id, bytes);
+        }
+        Ok(())
+    }
+
+    pub fn resize(&self, id: Uuid, cols: u16, rows: u16) -> Result<()> {
+        let safe_cols = cols.max(10);
+        let safe_rows = rows.max(2);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = guard
+            .sessions
+            .get_mut(&id)
+            .ok_or_else(|| anyhow!("session {id} not found"))?;
+        session.term.resize(TermSize {
+            columns: safe_cols as usize,
+            screen_lines: safe_rows as usize,
+        });
+        if let Some(pty) = session.pty.as_ref() {
+            pty.master.resize(PtySize {
+                rows: safe_rows,
+                cols: safe_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn snapshot_grid(&self, id: Uuid, palette: &ThemePalette) -> Option<TerminalGridSnapshot> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = guard.sessions.get(&id)?;
+        let grid = session.term.grid();
+        let colors = session.term.colors();
+        let cols = grid.columns();
+        let rows = grid.screen_lines();
+        let display_offset = grid.display_offset() as i32;
+
+        let mut lines = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let line_idx = Line(row as i32 - display_offset);
+            let mut row_cells = Vec::with_capacity(cols);
+            for col in 0..cols {
+                let cell = &grid[line_idx][Column(col)];
+                let mut fg = resolve_color(cell.fg, colors, palette, true);
+                let mut bg = resolve_color(cell.bg, colors, palette, false);
+                if cell.flags.contains(Flags::INVERSE) {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                row_cells.push(TerminalCellSnapshot {
+                    ch: cell.c,
+                    fg,
+                    bg,
+                    bold: cell.flags.contains(Flags::BOLD),
+                    italic: cell.flags.contains(Flags::ITALIC),
+                    underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+                });
+            }
+            lines.push(row_cells);
+        }
+
+        let cursor = grid.cursor.point;
+        let max_col = cols.saturating_sub(1);
+        let max_row = rows.saturating_sub(1) as i32;
+        let cursor_col = cursor.column.0.min(max_col);
+        let cursor_row = (cursor.line.0 + display_offset).clamp(0, max_row) as usize;
+
+        Some(TerminalGridSnapshot {
+            cols,
+            rows,
+            cursor_col,
+            cursor_row,
+            lines,
+        })
+    }
+
+    pub fn list_sessions(&self) -> Vec<TerminalSessionSummary> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .order
+            .iter()
+            .filter_map(|id| guard.sessions.get(id))
+            .map(|s| TerminalSessionSummary {
+                id: s.id,
+                title: s.title.clone(),
+                host_uri: s.host_uri.clone(),
+                pqc: s.pqc.clone(),
+                cwd: s.osc.cwd().map(ToOwned::to_owned),
+                progress: *s.osc.progress(),
+                is_prod: s.is_prod,
+                popped_out: s.popped_out,
+                mux_attached: s.mux_attached,
+                last_error_block: s.osc.last_error_block().cloned(),
+            })
+            .collect()
+    }
+
+    pub fn set_popped_out(&self, id: Uuid, popped: bool) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(session) = guard.sessions.get_mut(&id) {
+            session.popped_out = popped;
+        }
+    }
+
+    pub fn close_session(&self, id: Uuid) {
+        let removed = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.order.retain(|sid| *sid != id);
+            guard.sessions.remove(&id)
+        };
+        if let Some(mut session) = removed
+            && let Some(mut pty) = session.pty.take()
+        {
+            let _ = pty.child.kill();
+        }
+    }
+}
+
+fn resolve_color(color: Color, colors: &Colors, palette: &ThemePalette, is_fg: bool) -> RgbaColor {
+    match color {
+        Color::Spec(rgb) => RgbaColor {
+            r: rgb.r,
+            g: rgb.g,
+            b: rgb.b,
+            a: 255,
+        },
+        Color::Indexed(idx) => {
+            if let Some(rgb) = colors[idx as usize] {
+                RgbaColor {
+                    r: rgb.r,
+                    g: rgb.g,
+                    b: rgb.b,
+                    a: 255,
+                }
+            } else {
+                xterm_256_color(idx, palette)
+            }
+        }
+        Color::Named(named) => {
+            if let Some(rgb) = colors[named] {
+                return RgbaColor {
+                    r: rgb.r,
+                    g: rgb.g,
+                    b: rgb.b,
+                    a: 255,
+                };
+            }
+            match named {
+                NamedColor::Foreground | NamedColor::BrightForeground => palette.text_primary,
+                NamedColor::Background => palette.bg_base,
+                NamedColor::Cursor => palette.cta_bg,
+                NamedColor::Black | NamedColor::DimBlack => palette.bg_elevated,
+                NamedColor::BrightBlack => palette.text_muted,
+                NamedColor::Red | NamedColor::BrightRed | NamedColor::DimRed => palette.status_err,
+                NamedColor::Green | NamedColor::BrightGreen | NamedColor::DimGreen => {
+                    palette.status_ok
+                }
+                NamedColor::Yellow | NamedColor::BrightYellow | NamedColor::DimYellow => {
+                    palette.status_warn
+                }
+                NamedColor::Blue | NamedColor::BrightBlue | NamedColor::DimBlue => {
+                    palette.accent_steel
+                }
+                NamedColor::Magenta | NamedColor::BrightMagenta | NamedColor::DimMagenta => {
+                    palette.accent_steel
+                }
+                NamedColor::Cyan | NamedColor::BrightCyan | NamedColor::DimCyan => {
+                    palette.accent_sage
+                }
+                NamedColor::White | NamedColor::BrightWhite | NamedColor::DimWhite => {
+                    if is_fg {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    }
+                }
+                _ => {
+                    if is_fg {
+                        palette.text_secondary
+                    } else {
+                        palette.bg_base
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn xterm_256_color(idx: u8, palette: &ThemePalette) -> RgbaColor {
+    match idx {
+        0 => palette.bg_elevated,
+        1 => palette.status_err,
+        2 => palette.status_ok,
+        3 => palette.status_warn,
+        4 => palette.accent_steel,
+        5 => palette.accent_steel,
+        6 => palette.accent_sage,
+        7 => palette.text_secondary,
+        8 => palette.text_muted,
+        9 => palette.status_err,
+        10 => palette.status_ok,
+        11 => palette.status_warn,
+        12 => palette.accent_steel,
+        13 => palette.accent_steel,
+        14 => palette.accent_sage,
+        15 => palette.text_primary,
+        16..=231 => {
+            let v = idx - 16;
+            let r = v / 36;
+            let g = (v % 36) / 6;
+            let b = v % 6;
+            let level = |n: u8| if n == 0 { 0 } else { 55 + n * 40 };
+            RgbaColor {
+                r: level(r),
+                g: level(g),
+                b: level(b),
+                a: 255,
+            }
+        }
+        232..=255 => {
+            let gray = 8 + (idx - 232) * 10;
+            RgbaColor {
+                r: gray,
+                g: gray,
+                b: gray,
+                a: 255,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeId;
+
+    #[test]
+    fn virtual_session_renders_ansi_resizes_and_tracks_osc133() {
+        let bus = EventBus::new();
+        let mgr = SessionManager::new(bus);
+        let id = mgr.open_virtual_session(
+            "prod-db-01".into(),
+            "ssh://pg@prod-db-01:22".into(),
+            PqcBadge::PostQuantum {
+                algorithm: "mlkem768x25519-sha256".into(),
+            },
+            true,
+            80,
+            24,
+            "\x1b[1mREADY\x1b[0m\r\n",
+        );
+
+        let palette = ThemeId::AetherNight.palette();
+        let snap = mgr.snapshot_grid(id, &palette).expect("snapshot exists");
+        assert_eq!(snap.cols, 80);
+        assert_eq!(snap.rows, 24);
+        assert_eq!(snap.lines[0][0].ch, 'R');
+        assert!(snap.lines[0][0].bold);
+        assert_eq!(snap.lines[0][4].ch, 'Y');
+
+        mgr.feed_output(
+            id,
+            b"\x1b]7;file://prod-db-01/var/lib/postgresql\x07\x1b]133;A\x07\x1b]133;B\x07pg_ctl status\x1b]133;C\x07no server running\n\x1b]133;D;3\x07",
+        );
+        mgr.resize(id, 100, 30).expect("resize ok");
+
+        let resized = mgr.snapshot_grid(id, &palette).expect("resized snapshot");
+        assert_eq!(resized.cols, 100);
+        assert_eq!(resized.rows, 30);
+
+        let sessions = mgr.list_sessions();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].cwd.as_deref(), Some("/var/lib/postgresql"));
+        let err = sessions[0].last_error_block.as_ref().expect("error block");
+        assert_eq!(err.command, "pg_ctl status");
+        assert_eq!(err.exit_code, Some(3));
+    }
+}

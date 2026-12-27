@@ -1,0 +1,46 @@
+[package]
+name = "bssh-gui-core"
+version = "3.0.0-alpha.1"
+edition = "2024"
+authors = ["Abdoufermat5"]
+description = "Framework-agnostic desktop core for Bayesian SSH v3 (terminal, themes, topology, broadcast, pair-ops, bayesian engine)"
+license = "MIT"
+repository = "https://github.com/abdoufermat5/bayesian-ssh"
+publish = false
+
+[dependencies]
+bayesian-ssh = { path = "../cli" }
+bssh-teams-proto = { version = "0.1.0", path = "../teams-proto" }
+
+alacritty_terminal = "0.26.0"
+portable-pty = "0.8"
+tokio = { version = "1.0", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+thiserror = "1.0"
+uuid = { version = "1.0", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+dirs = "5.0"
+
+# Cryptography for Pair Ops E2E framing (ML-KEM-768 + X25519 + AES-256-GCM + Ed25519 + ML-DSA-65)
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+ml-kem = { version = "0.3.8", features = ["getrandom", "zeroize"] }
+ml-dsa = { version = "0.1.3", features = ["alloc", "getrandom", "zeroize"] }
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+zeroize = { version = "1.7", features = ["zeroize_derive"] }
+
+# Broadcast stdout divergence diffing
+similar = "2.7"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
