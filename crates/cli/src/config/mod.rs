@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, PathBuf};
 
+pub use crate::services::update::UpdateConfig;
+
 /// Maximum length of an environment name (it becomes a directory name).
 const MAX_ENV_NAME_LEN: usize = 64;
 
@@ -213,6 +215,8 @@ pub struct AppConfig {
     pub prediction: PredictionConfig,
     #[serde(default)]
     pub ai: AiConfig,
+    #[serde(default)]
+    pub updates: UpdateConfig,
 }
 
 fn default_search_mode() -> String {
@@ -395,6 +399,7 @@ impl AppConfig {
             recording: RecordingConfig::default(),
             prediction: PredictionConfig::default(),
             ai: AiConfig::default(),
+            updates: UpdateConfig::default(),
         }
     }
 

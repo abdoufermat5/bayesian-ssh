@@ -20,6 +20,7 @@ pub mod teams;
 pub mod transfer;
 pub mod transport;
 pub mod tunnel;
+pub mod update;
 pub mod upload;
 pub mod user_cert;
 
