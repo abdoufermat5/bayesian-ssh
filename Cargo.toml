@@ -11,6 +11,10 @@ members = [
 default-members = ["crates/cli"]
 resolver = "2"
 
+[profile.dev.package."*"]
+opt-level = 2 # Keep GPUI, wgpu, naga, text shaping, SVG, terminal, and crypto fast in dev builds
+debug = false # Omit DWARF for third-party deps (preserves full debuginfo for workspace crates)
+
 [profile.release]
 opt-level = 3          # Maximum optimization
 lto = "thin"           # Link-time optimization
