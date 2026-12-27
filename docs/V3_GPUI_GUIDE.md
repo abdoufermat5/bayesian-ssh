@@ -1,0 +1,163 @@
+# Bayesian SSH v3 — Native GPU Workstation Guide (`bayesian-ssh-gpui`)
+
+Bayesian SSH v3 replaces the fixed-sidebar desktop shell with a native GPU-accelerated **Spatial Canvas** built on **`gpui 0.3.0`** and **`alacritty_terminal 0.26.0`**. UI rendering and state live in two focused workspace crates:
+
+| Crate | Path | Responsibility |
+| --- | --- | --- |
+| `bssh-gui-core` | `crates/gui-core` | Framework-agnostic core engine (`AppCore`, terminal session manager, themes, topology graph, broadcast controller, Pair Ops E2E framing, OSC parser, Extended Bayesian engine) |
+| `bayesian-ssh-gpui` | `crates/gui-gpui` | Native GPUI window shell, Spatial Canvas views, floating chrome, keybindings, and platform integration (`gpui_platform`) |
+
+Both crates are versioned at `3.0.0-alpha.1` under the MIT license.
+
+---
+
+## 1. Spatial Canvas Philosophy
+
+The workstation removes persistent sidebars so the terminal and topology stage occupy the full viewport (`1440×900` default, `1080×680` minimum, transparent titlebar with optional compositor blur and subtle sage-teal/steel ambient wash).
+
+### Top 3-Island Bar (`crates/gui-gpui/src/components/top_bar.rs`)
+
+1. **Left — `BrandIsland`**: Geometric Bayesian-Wave + SSH Chevron mark, `bssh` wordmark, and active environment pill (clicking returns to `Canvas` and closes active overlays).
+2. **Center — `SessionSpotlightIsland`**: Clickable `^K` Spotlight trigger plus active session tabs displaying cryptographic `PQ` / `CL` negotiation badges.
+3. **Right — `TelemetryPqcIsland`**: Active theme indicator, fleet PQC readiness percentage pill, Pair Ops status pill, Tunnels & Snippets drawer triggers, and Settings gear trigger.
+
+### Adaptive 6-Mode Floating Dock (`crates/gui-gpui/src/components/dock.rs`)
+
+- **Standard Modes**: A centered glass pill provides 1-click access to **Canvas**, **Fleet**, **Files**, **AI Jail** (with pending approval count badge), **Trust**, and **Replay**, separated by a divider from the quick **Focus** toggle.
+- **Focus Mode (`WorkspaceMode::Focus`)**: The dock collapses into a minimal **Focus Pill** showing the active session title, `PQ`/`CL` badge, and pane count. Clicking **Expand Dock** returns to the Spatial Canvas.
+
+---
+
+## 2. Themes & WCAG 2.2 AA Contrast
+
+Five desaturated themes are defined in `bssh_gui_core::theme::ThemeId` (zero neon violet/pink accents):
+
+| `ThemeId` | Display Label | Polarity | `bg_base` | `bg_surface` | `text_primary` | `cta_bg` / `cta_fg` | `accent_sage` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `AetherNight` *(default)* | **Aether Night** | Dark | `#090B0F` | `#11151C` | `#ECEFF4` | `#E8ECF1` / `#0B0D11` | `#67A89E` |
+| `TactileCarbon` | **Tactile Carbon** | Dark | `#0C0D10` | `#15171C` | `#ECEEF2` | `#E5E7EB` / `#0C0D10` | `#6BA396` |
+| `AtelierPorcelain` | **Atelier Porcelain** | Light | `#F4F5F7` | `#FFFFFF` | `#14181F` | `#14181F` / `#F8FAFC` | `#2B6E65` |
+| `ObsidianMono` | **Obsidian Mono** | Dark | `#000000` | `#0B0C0E` | `#F2F4F8` | `#F2F4F8` / `#050608` | `#7EA39D` |
+| `NordicBrass` | **Nordic Brass** | Dark | `#101215` | `#181B20` | `#EEEBE4` | `#BFA06A` / `#111316` | `#6D9C94` |
+
+`RgbaColor::contrast_ratio` implements exact WCAG 2.2 sRGB linearization and relative luminance. Unit tests (`all_themes_meet_wcag_aa_contrast`) enforce:
+
+- **≥ 4.5:1** contrast for `text_primary / bg_base`, `text_primary / bg_surface`, `text_secondary / bg_surface`, and `cta_fg / cta_bg`.
+- **≥ 3.0:1** contrast for `text_muted / bg_surface`.
+
+Visual effects (`window_blur`, `aurora_opacity`, `reduced_motion`, `font_size_px`, `line_height`) are configured via `GpuEffectsConfig`. When `reduced_motion` is enabled, ambient aurora opacity is halved.
+
+---
+
+## 3. Keyboard Shortcuts
+
+All global shortcuts are registered in `bind_workspace_keys` (`crates/gui-gpui/src/app.rs`) under the `BsshWorkspace` key context:
+
+| Shortcut | Action | Behavior |
+| --- | --- | --- |
+| `cmd-k` / `ctrl-k` | `ToggleSpotlight` | Toggle the floating Spotlight command/host overlay |
+| `escape` | `CloseOverlay` | Close active overlay and dismiss status toast |
+| `ctrl-1` | `ModeCanvas` | Switch to **Canvas** (Mission Control) |
+| `ctrl-2` | `ModeFleet` | Switch to **Fleet** (multi-source inventory) |
+| `ctrl-3` | `ModeFiles` | Switch to **Files** (SFTP / transfer stage) |
+| `ctrl-4` | `ModeAiJail` | Switch to **AI Jail** (policy-gated proposals & approvals) |
+| `ctrl-5` | `ModeTrust` | Switch to **Trust** (PQC posture, CA, audit verification) |
+| `ctrl-6` | `ModeReplay` | Switch to **Replay** (signed asciicast player & runbooks) |
+| `ctrl-7` | `ModeSettings` | Switch to **Settings** (themes, effects, PQC policy) |
+| `ctrl-shift-f` | `ModeFocus` | Enter **Focus** (multi-split terminal & collapsed dock) |
+
+---
+
+## 4. Core Workstation Features
+
+### Multi-Split Terminal Focus (`views/terminal_focus.rs`)
+Supports **1, 2, or 3** side-by-side GPU terminal panes backed by `alacritty_terminal`. Each pane exposes its `PQ`/`CL` badge, progress bar (from OSC 9;4), OSC 133 command status, 1-click error diagnosis, and popout detach action.
+
+### Smart Broadcast (`bssh_gui_core::broadcast`)
+Broadcast keystrokes to multiple panes with production safety rails:
+
+- **Production lock by default**: Targets marked `is_prod = true` start locked (`locked = true`) and are excluded from `dispatchable_targets()`.
+- **Explicit unlock guardrail**: `BroadcastController::unlock_prod` accepts only the exact confirmation phrase `"UNLOCK PROD"` (case-insensitive, trimmed). Locking again re-locks every `prod` target immediately.
+- **Divergence diffing**: Per-target stdout is buffered up to **32 KiB**. `compute_diff()` uses the **`similar`** crate (`TextDiff`) to compute line-level unified diffs against the first active (unlocked) baseline target and surfaces a live divergence alert banner in Terminal Focus.
+
+### Editable Topology Canvas (`bssh_gui_core::topology`, `views/mission_control.rs`)
+Mission Control renders an interactive graph linking your workstation to bastions, SSH hosts, hypervisors, containers, and cloud relays:
+
+- **Node badges (`NodeKind`)**: `LOCAL`, `JUMP`, `SSH`, `PVE`, `LXC`, `PVM`, `ESXI`, `VMW`, `K8S`, `POD`, `DOCK`, `SSM`.
+- **Edge kinds (`EdgeKind`)**: `Jump`, `-L Tunnel`, `-R Tunnel`, `SOCKS5`, `Console`, `Exec`, `Zero-IP`.
+- Supports node selection, click-to-connect launching, and wire-route mode (`wire_route_mode`) to draw or inspect routes across heterogeneous URI schemes (`ssh://`, `pve://`, `vsphere://`, `k8s://`, `docker://`, `ssm://`).
+
+### Extended Bayesian Radar (`bssh_gui_core::bayesian`)
+`ExtendedBayesianEngine` models session habits across **6 × 4-hour UTC time buckets** and ranks predictions with confidence scores. Each `PredictedAction` surfaces:
+
+- Target host name & URI
+- Predicted port forward / tunnel (e.g., `5432:127.0.0.1:5432`, `1080 (SOCKS5)`)
+- Predicted working directory (`cwd`)
+- Predicted first command snippet
+- Human-readable rationale + 1-click Alabaster Launch CTA
+
+### Pair Ops E2E (`bssh_gui_core::pair_ops`)
+Host-side collaborative terminal sharing encrypted with a **zeroized 256-bit `AES-256-GCM` session key** (domain tag `bssh-pqc/v2/pair-ops\0`):
+
+- **Read-only by default**: Every peer joins as `PeerRole::ReadOnly`.
+- **Time-bounded write grants**: `grant_input(device_id, duration)` elevates a peer to `PeerRole::CoPilot { expires_at }`.
+- **Instant revocation**: `revoke_all_input()` (wired to the red **Revoke Input** button) resets every `CoPilot` back to `ReadOnly` immediately.
+- **Session audit**: Room events are logged in a bounded 200-entry ring (`MAX_AUDIT_EVENTS`).
+
+### 1-Click OSC 133 Error Diagnosis (`bssh_gui_core::osc`)
+`OscTracker` parses terminal byte streams for:
+
+- **OSC 7**: Working directory changes (`CwdChanged`)
+- **OSC 9;4**: Native progress state (`Hidden`, `Normal`, `Error`, `Indeterminate`, `Paused`)
+- **OSC 133**: Semantic shell markers (`A` prompt, `B` command start, `C` executed, `D;<code>` finished) storing up to 256 `CommandBlock` entries with an 8 KiB `output_tail`
+- **Graphics protocols**: Kitty Graphics (`ESC _ G`) and Sixel (`ESC P q`) detection
+
+Failed command blocks expose a 1-click diagnosis trigger backed by the redacted AI synthesis engine (see [V3_PQC_AND_INFRA.md](./V3_PQC_AND_INFRA.md)).
+
+### Signed Replay → Markdown Runbook (`views/replay.rs`)
+Browse recorded sessions with a timeline scrubber, clickable command markers, and PQC signature verification status badge (`status_ok` for hybrid-signed recordings). The **Export Runbook (MD)** action converts the recording into a structured Markdown runbook.
+
+---
+
+## 5. Build & Runtime Prerequisites
+
+`bayesian-ssh-gpui` depends on `gpui_platform = "0.3.0"` with `wayland` and `x11` features enabled on Linux.
+
+### Linux (Wayland / X11 / Vulkan)
+
+Install the windowing, keyboard, and font development libraries:
+
+```bash
+# Debian / Ubuntu
+sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev
+```
+
+Ensure a working Vulkan driver is available (`mesa-vulkan-drivers` or vendor driver). When running on systems where fontconfig is loaded dynamically at runtime, set:
+
+```bash
+RUST_FONTCONFIG_DLOPEN=1 cargo run --release -p bayesian-ssh-gpui
+```
+
+### macOS (Metal)
+
+Requires Xcode Command Line Tools (`xcode-select --install`). GPUI renders natively via Metal with no extra system libraries.
+
+```bash
+cargo run --release -p bayesian-ssh-gpui
+```
+
+### Windows (DirectX 12)
+
+Requires the MSVC Build Tools (`x86_64-pc-windows-msvc` target) and a DX12-capable GPU/driver.
+
+```powershell
+cargo run --release -p bayesian-ssh-gpui
+```
+
+### Workspace Build Command
+
+```bash
+cargo build --release -p bayesian-ssh-gpui
+```
+
+Use `RUST_LOG=info,bayesian_ssh_gpui=debug` (the default filter in `main.rs`) to inspect startup, window creation, and GPUI diagnostics.
