@@ -464,13 +464,13 @@ pub enum Commands {
         out: Option<std::path::PathBuf>,
     },
 
-    /// Launch the desktop GUI (GPUI by default, or legacy Tauri; runs detached in the background)
+    /// Launch the native GPUI desktop workstation (runs detached in the background)
     #[command(display_order = 607, alias = "gui", long_about = help::DESKTOP_LONG_ABOUT)]
     Desktop {
-        /// Launch the legacy Tauri desktop GUI only
+        /// Deprecated no-op (legacy Tauri frontend was retired in v3; launches GPUI)
         #[arg(long, conflicts_with = "gpui")]
         legacy: bool,
-        /// Launch the native GPUI desktop GUI only
+        /// Launch the native GPUI desktop workstation (default)
         #[arg(long, conflicts_with = "legacy")]
         gpui: bool,
     },

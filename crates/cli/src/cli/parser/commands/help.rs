@@ -179,8 +179,8 @@ pub(super) const REPLAY_LONG_ABOUT: &str = "Play back a recorded asciicast v2 se
               bssh replay 3f2a91c0\n\
               bssh replay 3f2a91c0 --speed 2.0 --idle-cap 1.0";
 
-pub(super) const DESKTOP_LONG_ABOUT: &str = "Launch the bayesian-ssh desktop GUI application in the background (detached from terminal).\n\
-            Prefers the native GPUI desktop binary when available, falling back to the legacy Tauri GUI.";
+pub(super) const DESKTOP_LONG_ABOUT: &str = "Launch the native GPUI bayesian-ssh desktop workstation in the background (detached from terminal).\n\
+            Executes `bayesian-ssh-gpui` (the legacy Tauri frontend was retired in v3).";
 
 pub(super) const EXEC_LONG_ABOUT: &str = "Execute a one-off command over SSH without opening an interactive shell.\n\
             Supports single host, all hosts (--all), or filtering by tag (-t/--tag).\n\

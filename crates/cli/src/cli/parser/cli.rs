@@ -75,7 +75,7 @@ Security, Diagnostics & Setup:
   credentials  Manage stored SSH passwords (set, list, forget, unlock, lock)
   config       View or update global application settings
   env          Manage multi-environment profiles (separate connection databases)
-  desktop      Launch the desktop GUI (GPUI v3 by default, --legacy for Tauri) [alias: gui]
+  desktop      Launch the native GPUI desktop workstation [alias: gui]
   completions  Generate shell completion script for bash, zsh, fish, or powershell
   help         Print this message or the help of the given subcommand(s)";
 

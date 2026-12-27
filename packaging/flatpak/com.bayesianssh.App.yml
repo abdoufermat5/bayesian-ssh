@@ -4,8 +4,7 @@ runtime-version: '49'
 sdk: org.gnome.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
-  - org.freedesktop.Sdk.Extension.node20
-command: bayesian-ssh-gui
+command: bayesian-ssh-gpui
 
 finish-args:
   - --share=ipc
@@ -17,7 +16,7 @@ finish-args:
   - --device=all
 
 build-options:
-  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node20/bin
+  append-path: /usr/lib/sdk/rust-stable/bin
   build-args:
     - --share=network
 
@@ -25,12 +24,12 @@ modules:
   - name: bayesian-ssh
     buildsystem: simple
     build-commands:
-      - cargo build --release --package bayesian-ssh
-      - cd desktop && npm ci && npm run tauri build -- --config ../crates/gui/tauri.conf.json --no-bundle
+      - cargo build --release --locked --package bayesian-ssh --package bayesian-ssh-gpui --package bssh-mux
       - install -Dm755 target/release/bayesian-ssh /app/bin/bayesian-ssh
-      - install -Dm755 target/release/bayesian-ssh-gui /app/bin/bayesian-ssh-gui
+      - install -Dm755 target/release/bayesian-ssh-gpui /app/bin/bayesian-ssh-gpui
+      - install -Dm755 target/release/bssh-mux /app/bin/bssh-mux
       - ln -sf bayesian-ssh /app/bin/bssh
-      - install -Dm644 crates/gui/icons/128x128.png /app/share/icons/hicolor/128x128/apps/com.bayesianssh.App.png
+      - install -Dm644 packaging/icons/128x128.png /app/share/icons/hicolor/128x128/apps/com.bayesianssh.App.png
       - install -Dm644 packaging/flatpak/com.bayesianssh.App.desktop /app/share/applications/com.bayesianssh.App.desktop
       - install -Dm644 packaging/flatpak/com.bayesianssh.App.metainfo.xml /app/share/metainfo/com.bayesianssh.App.metainfo.xml
     sources:

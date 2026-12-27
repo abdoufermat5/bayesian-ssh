@@ -1,8 +1,9 @@
 #!/bin/bash
 
 # Bayesian SSH Installer
-# Downloads the latest release and installs the CLI (bayesian-ssh + bssh) and
-# the desktop app (bayesian-ssh-desktop, with menu entry and icon).
+# Downloads the latest release and installs the CLI (bayesian-ssh + bssh),
+# the remote session multiplexer (bssh-mux), and the native GPUI desktop
+# workstation (bayesian-ssh-gpui, with menu entry and icon).
 # Usage: curl -fsSL https://bssh.abdoufermat.dev/install.sh | bash
 # CLI only (servers): ... | bash -s -- --no-gui
 # Reinstall even when up to date: ... | bash -s -- --force
@@ -14,7 +15,8 @@ set -euo pipefail
 REPO="abdoufermat5/bayesian-ssh"
 DOCS_URL="https://bssh.abdoufermat.dev"
 CLI_NAME="bayesian-ssh"
-GUI_NAME="bayesian-ssh-desktop"
+GUI_NAME="bayesian-ssh-gpui"
+MUX_NAME="bssh-mux"
 INSTALL_DIR="/usr/local/bin"
 # Private, unpredictable work dir: a fixed /tmp path lets other local users
 # pre-create it and swap the binary before it is installed with sudo.
@@ -235,24 +237,30 @@ confirm_overwrite() {
     fi
 }
 
-# Install the CLI binary from $TEMP_DIR/$CLI_NAME, plus the bssh alias.
+# Install the CLI binary from $TEMP_DIR/$CLI_NAME, plus the bssh alias and bssh-mux.
 install_cli() {
     cd "$TEMP_DIR"
     ./"$CLI_NAME" --help &> /dev/null || die "the downloaded CLI does not run on this system (${OS}-${ARCH})"
     confirm_overwrite "${INSTALL_DIR}/${CLI_NAME}"
     $SUDO_CMD install -m 755 "$CLI_NAME" "${INSTALL_DIR}/${CLI_NAME}"
     $SUDO_CMD ln -sf "${INSTALL_DIR}/${CLI_NAME}" "${INSTALL_DIR}/bssh"
-    ok "${INSTALL_DIR}/${CLI_NAME}, and bssh"
+    if [ -f "$MUX_NAME" ]; then
+        $SUDO_CMD install -m 755 "$MUX_NAME" "${INSTALL_DIR}/${MUX_NAME}"
+        ok "${INSTALL_DIR}/${CLI_NAME}, bssh, and ${MUX_NAME}"
+    else
+        ok "${INSTALL_DIR}/${CLI_NAME}, and bssh"
+    fi
 }
 
-# Warn when the desktop app's runtime libraries are missing; the binary is
-# still installed so it works once they are added.
+# Warn when the native GPUI desktop app's runtime libraries are missing; the
+# binary is still installed so it works once they are added.
 check_gui_runtime() {
     command -v ldconfig &> /dev/null || return 0
-    if ! ldconfig -p 2>/dev/null | grep 'libwebkit2gtk-4.1\.so\.0' >/dev/null; then
-        warn "the desktop app needs WebKitGTK 4.1, which isn't installed:"
-        info "  Debian/Ubuntu: sudo apt install libwebkit2gtk-4.1-0 libayatana-appindicator3-1"
-        info "  Fedora:        sudo dnf install webkit2gtk4.1 libappindicator-gtk3"
+    if ! ldconfig -p 2>/dev/null | grep -E 'libxkbcommon\.so\.0' >/dev/null \
+        || ! ldconfig -p 2>/dev/null | grep -E 'libvulkan\.so\.1' >/dev/null; then
+        warn "the native GPUI desktop app needs libxkbcommon and Vulkan runtime libraries:"
+        info "  Debian/Ubuntu: sudo apt install libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libvulkan1"
+        info "  Fedora:        sudo dnf install libxkbcommon libxkbcommon-x11 fontconfig vulkan-loader"
         info "  On a server? Run the installer again with --no-gui."
     fi
 }
@@ -264,9 +272,8 @@ install_gui() {
     $SUDO_CMD install -m 755 "$GUI_NAME" "${INSTALL_DIR}/${GUI_NAME}"
 
     # Download the icon pinned to LATEST_TAG as the invoking user, then install it
-    # with sudo. (desktop/src-tauri is a symlink, which raw.githubusercontent.com
-    # does not follow. The icon is not in SHA256SUMS, so verify its PNG magic bytes.)
-    local icon_url="https://raw.githubusercontent.com/${REPO}/${LATEST_TAG}/crates/gui/icons/128x128.png"
+    # with sudo. (The icon is not in SHA256SUMS, so verify its PNG magic bytes.)
+    local icon_url="https://raw.githubusercontent.com/${REPO}/${LATEST_TAG}/packaging/icons/128x128.png"
     local icon_file="${TEMP_DIR}/${GUI_NAME}.png"
     if curl --proto '=https' --tlsv1.2 -fsSL -o "$icon_file" "$icon_url" \
         && [ "$(head -c 8 "$icon_file" | od -An -tx1 | tr -d ' \n')" = "89504e470d0a1a0a" ]; then
@@ -285,7 +292,7 @@ install_gui() {
         "Terminal=false" \
         "Type=Application" \
         "Categories=Development;Network;" \
-        "StartupWMClass=bayesian-ssh-gui" \
+        "StartupWMClass=${GUI_NAME}" \
         "StartupNotify=true" \
         | $SUDO_CMD tee "/usr/share/applications/${GUI_NAME}.desktop" >/dev/null
     $SUDO_CMD gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
@@ -340,6 +347,9 @@ install_prebuilt() {
     step "Downloading"
     fetch_checksums
     download_asset "${CLI_NAME}-${OS}-${ARCH}" "$CLI_NAME"
+    if awk -v f="${MUX_NAME}-${OS}-${ARCH}" '$2 == f || $2 == "*" f { found = 1 } END { exit !found }' SHA256SUMS; then
+        download_asset "${MUX_NAME}-${OS}-${ARCH}" "$MUX_NAME"
+    fi
     if [ "$INSTALL_GUI" = true ]; then
         download_asset "${GUI_NAME}-${OS}-${ARCH}" "$GUI_NAME"
     fi
@@ -361,8 +371,8 @@ build_from_source() {
             die "git is required to build from source"
         fi
     done
-    if [ "$INSTALL_GUI" = true ] && { ! command -v make &> /dev/null || ! command -v npm &> /dev/null; }; then
-        die "make and npm are required to build the desktop app" "Or build the CLI only with --no-gui."
+    if [ "$INSTALL_GUI" = true ] && ! command -v make &> /dev/null; then
+        die "make is required to build and install the desktop app" "Or build the CLI only with --no-gui."
     fi
 
     get_latest_release
@@ -372,19 +382,20 @@ build_from_source() {
     cd "$TEMP_DIR/src"
 
     if [ "$INSTALL_GUI" = true ]; then
-        # The Makefile builds the frontend and installs the CLI, the bssh alias
-        # and the desktop app (as bayesian-ssh-gui).
+        # The Makefile builds and installs the CLI, bssh alias, bssh-mux, and
+        # the native GPUI desktop app (bayesian-ssh-gpui).
         make install INSTALL_DIR="$INSTALL_DIR"
     else
-        cargo build --release --locked --package bayesian-ssh
+        cargo build --release --locked --package bayesian-ssh --package bssh-mux
         cp target/release/bayesian-ssh "$TEMP_DIR/$CLI_NAME"
+        cp target/release/bssh-mux "$TEMP_DIR/$MUX_NAME"
         step "Installing"
         install_cli
     fi
     VERSION="$(installed_version)"
     VERSION="${VERSION:-unknown}, built from source"
     SIGNATURE="not applicable (built from source)"
-    DESKTOP_HINT="run 'bssh desktop' (installed as ${INSTALL_DIR}/bayesian-ssh-gui)"
+    DESKTOP_HINT="run 'bssh desktop' (installed as ${INSTALL_DIR}/${GUI_NAME})"
 }
 
 show_success() {

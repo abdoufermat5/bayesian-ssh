@@ -85,11 +85,16 @@ install -m 755 "$OUT_DIR/download/bayesian-ssh-gpui-linux-${ASSET_ARCH}" "$OUT_D
 install -m 755 "$OUT_DIR/download/bssh-mux-linux-${ASSET_ARCH}" "$OUT_DIR/mux/bssh-mux"
 rm -rf "$OUT_DIR/download"
 
-# Store listing icon (512x512); snapcraft.yaml `icon:` must be inside the project.
+# Store listing icon (512x512) and desktop launcher icon (128x128).
 if [ -f "$ROOT_DIR/packaging/icons/icon.png" ]; then
     cp "$ROOT_DIR/packaging/icons/icon.png" "$OUT_DIR/bayesian-ssh.png"
 else
     echo "warning: packaging/icons/icon.png not found; skipping store icon copy" >&2
+fi
+if [ -f "$ROOT_DIR/packaging/icons/128x128.png" ]; then
+    cp "$ROOT_DIR/packaging/icons/128x128.png" "$OUT_DIR/gpui/bayesian-ssh-gpui.png"
+else
+    echo "warning: packaging/icons/128x128.png not found; skipping desktop icon copy" >&2
 fi
 
 sed "s|__VERSION__|${VERSION}|g" "$ROOT_DIR/packaging/snap/snapcraft.yaml" > "$OUT_DIR/snapcraft.yaml"

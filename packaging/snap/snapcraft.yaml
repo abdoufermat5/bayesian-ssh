@@ -1,20 +1,20 @@
 # Snap package for Bayesian SSH.
 #
 # This repackages the assets of a published GitHub release rather than
-# rebuilding: scripts/snap-stage.sh downloads the CLI binary and the desktop
-# .deb for one architecture, verifies them against SHA256SUMS, and writes this
-# file with __VERSION__ replaced next to them (target/snap by default). Build
-# from that directory, never from here:
+# rebuilding: scripts/snap-stage.sh downloads the CLI, native GPUI desktop, and
+# bssh-mux release tarballs for one architecture, verifies them against
+# SHA256SUMS, and writes this file with __VERSION__ replaced next to them
+# (target/snap by default). Build from that directory, never from here:
 #
-#   scripts/snap-stage.sh v2.6.0 amd64 && cd target/snap && snapcraft pack
+#   scripts/snap-stage.sh v3.0.0-rc.1 amd64 && cd target/snap && snapcraft pack
 #
-# core24 matches the release runners (ubuntu-24.04, glibc 2.39), so both
-# architectures run on this base.
+# core24 matches the release runners (glibc >= 2.35), so both architectures run
+# on this base.
 name: bayesian-ssh
 base: core24
 version: "__VERSION__"
 title: Bayesian SSH
-summary: Fast and lightweight SSH session manager with Bayesian-ranked search
+summary: Fast, post-quantum SSH session manager with native GPU workstation
 license: MIT
 contact: https://github.com/abdoufermat5/bayesian-ssh/issues
 issues: https://github.com/abdoufermat5/bayesian-ssh/issues
@@ -26,8 +26,9 @@ website: https://abdoufermat5.github.io/bayesian-ssh/
 icon: bayesian-ssh.png
 description: |
   Bayesian SSH is a smart, high-performance SSH session manager featuring
-  Bayesian-ranked search, bastion jump-host chaining, a CLI and a desktop
-  application.
+  Bayesian-ranked search, bastion jump-host chaining, post-quantum cryptography
+  (ML-KEM-768 + X25519), AI Jail MCP guardrails, a CLI, the bssh-mux
+  multiplexer, and a native GPU-accelerated GPUI desktop workstation.
 
   Kerberos is optional. Tickets obtained from inside the app work out of the
   box. To reuse tickets created on the host (KRB5CCNAME=FILE:/tmp/krb5cc_*),
@@ -49,12 +50,6 @@ platforms:
   amd64:
   arm64:
 
-# webkit2gtk resolves its helper binaries and libraries from a fixed system
-# path; bind the staged copy there (Tauri's Snapcraft guide).
-layout:
-  /usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/webkit2gtk-4.1:
-    bind: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/webkit2gtk-4.1
-
 # `ssh-keys` and `kerberos-tickets` are not auto-connected: users connect them
 # once (see the description). `ssh-keys` grants read-only access to ~/.ssh and
 # /etc/ssh, so the snap cannot write ~/.ssh/known_hosts or generate keys into
@@ -63,18 +58,22 @@ layout:
 apps:
   bayesian-ssh:
     command: usr/bin/bayesian-ssh
-    # `bayesian-ssh desktop` launches the GUI from this app's sandbox, so it
-    # needs the same desktop environment as the `gui` app.
+    # `bayesian-ssh desktop` launches the GPUI workstation from this app's
+    # sandbox, so it needs the same desktop environment as the `gui` app.
     extensions: [gnome]
     plugs: [home, network, network-bind, ssh-keys, kerberos-tickets]
 
   gui:
-    command: usr/bin/bayesian-ssh-gui
-    desktop: usr/share/applications/bayesian-ssh-desktop.desktop
-    # The gnome extension provides GTK and the desktop interfaces, including the
-    # tray (StatusNotifier) and org.freedesktop.Notifications.
+    command: usr/bin/bayesian-ssh-gpui
+    desktop: usr/share/applications/bayesian-ssh-gpui.desktop
+    # The gnome extension provides Wayland, X11, OpenGL/Vulkan, fontconfig, and
+    # desktop portals (clipboard, notifications, file picker).
     extensions: [gnome]
     plugs: [home, network, network-bind, ssh-keys, kerberos-tickets]
+
+  mux:
+    command: usr/bin/bssh-mux
+    plugs: [home, network, network-bind]
 
 parts:
   cli:
@@ -98,19 +97,39 @@ parts:
       ln -sf kinit.mit "$CRAFT_PRIME/usr/bin/kinit"
       ln -sf klist.mit "$CRAFT_PRIME/usr/bin/klist"
 
-  desktop:
+  gpui:
     plugin: dump
-    source: bayesian-ssh-desktop.deb
-    source-type: deb
-    # The .deb's Depends:, as in Tauri's Snapcraft guide.
+    source: gpui
+    organize:
+      bayesian-ssh-gpui: usr/bin/bayesian-ssh-gpui
+      bayesian-ssh-gpui.png: usr/share/icons/hicolor/128x128/apps/bayesian-ssh-gpui.png
     stage-packages:
-      - libwebkit2gtk-4.1-0
-      - libgtk-3-0
-      - libayatana-appindicator3-1
+      - libfontconfig1
+      - libvulkan1
+      - libx11-xcb1
+      - libxcb1
+      - libxcb-render0
+      - libxcb-shape0
+      - libxcb-xfixes0
+      - libxkbcommon0
+      - libxkbcommon-x11-0
     override-build: |
       craftctl default
-      # The .deb ships Icon=bayesian-ssh-gui, which is not on the snap's icon
-      # path; point the desktop entry at the staged icon.
-      sed -i \
-        -e "s|^Icon=bayesian-ssh-gui$|Icon=/usr/share/icons/hicolor/128x128/apps/bayesian-ssh-gui.png|" \
-        "$CRAFT_PART_INSTALL/usr/share/applications/bayesian-ssh-desktop.desktop"
+      install -d "$CRAFT_PART_INSTALL/usr/share/applications"
+      cat <<'EOF' > "$CRAFT_PART_INSTALL/usr/share/applications/bayesian-ssh-gpui.desktop"
+      [Desktop Entry]
+      Name=Bayesian SSH
+      Comment=Fast and lightweight SSH session manager with native GPU workstation
+      Exec=bayesian-ssh.gui
+      Icon=/usr/share/icons/hicolor/128x128/apps/bayesian-ssh-gpui.png
+      Terminal=false
+      Type=Application
+      Categories=Development;Network;System;
+      StartupNotify=true
+      EOF
+
+  mux:
+    plugin: dump
+    source: mux
+    organize:
+      bssh-mux: usr/bin/bssh-mux
