@@ -18,6 +18,8 @@ pub struct ConfigArgs {
     pub recording_tags: Option<String>,
     pub prediction: Option<String>,
     pub capture_cwd: Option<String>,
+    pub update_auto_check: Option<bool>,
+    pub update_channel: Option<String>,
 }
 
 pub async fn execute(args: ConfigArgs, mut config: AppConfig) -> Result<()> {
@@ -35,6 +37,8 @@ pub async fn execute(args: ConfigArgs, mut config: AppConfig) -> Result<()> {
         recording_tags,
         prediction,
         capture_cwd,
+        update_auto_check,
+        update_channel,
     } = args;
     info!("Updating application configuration");
 
@@ -73,6 +77,20 @@ pub async fn execute(args: ConfigArgs, mut config: AppConfig) -> Result<()> {
             .filter_map(crate::models::Connection::normalize_tag)
             .collect()
     });
+
+    if let Some(auto_check) = update_auto_check {
+        config.updates.auto_check = auto_check;
+    }
+    if let Some(channel) = update_channel {
+        let normalized = channel.trim().to_ascii_lowercase();
+        if normalized != "stable" && normalized != "prerelease" {
+            anyhow::bail!(
+                "invalid --update-channel '{}': use 'stable' or 'prerelease'",
+                channel.escape_debug()
+            );
+        }
+        config.updates.channel = normalized;
+    }
 
     let updates = AppConfigUpdates {
         default_user,
@@ -157,6 +175,68 @@ pub async fn execute(args: ConfigArgs, mut config: AppConfig) -> Result<()> {
             "off"
         }
     );
+    println!(
+        "  Update auto-check (updates.auto_check): {}",
+        config.updates.auto_check
+    );
+    println!(
+        "  Update channel (updates.channel): {}",
+        config.updates.channel
+    );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cli::parser::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn config_update_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "bssh",
+            "config",
+            "--update-auto-check",
+            "false",
+            "--update-channel",
+            "prerelease",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Config {
+                update_auto_check,
+                update_channel,
+                ..
+            }) => {
+                assert_eq!(update_auto_check, Some(false));
+                assert_eq!(update_channel.as_deref(), Some("prerelease"));
+            }
+            _ => panic!("expected Commands::Config"),
+        }
+
+        let stable = Cli::try_parse_from([
+            "bssh",
+            "config",
+            "--update-auto-check",
+            "true",
+            "--update-channel",
+            "stable",
+        ])
+        .unwrap();
+        match stable.command {
+            Some(Commands::Config {
+                update_auto_check,
+                update_channel,
+                ..
+            }) => {
+                assert_eq!(update_auto_check, Some(true));
+                assert_eq!(update_channel.as_deref(), Some("stable"));
+            }
+            _ => panic!("expected Commands::Config"),
+        }
+
+        assert!(Cli::try_parse_from(["bssh", "config", "--update-channel", "nightly"]).is_err());
+        assert!(Cli::try_parse_from(["bssh", "config", "--update-auto-check", "maybe"]).is_err());
+    }
 }

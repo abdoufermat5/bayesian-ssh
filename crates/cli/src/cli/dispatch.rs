@@ -31,6 +31,23 @@ impl Cli {
         )
     }
 
+    /// Whether this command allows a passive local-cache update notice after succeeding.
+    pub fn allows_passive_update_check(&self) -> bool {
+        !matches!(
+            &self.command,
+            Some(
+                Commands::Update(_)
+                    | Commands::About { .. }
+                    | Commands::Ai { .. }
+                    | Commands::Completions { .. }
+                    | Commands::Complete { .. }
+                    | Commands::Askpass { .. }
+                    | Commands::Exec { .. }
+                    | Commands::Export { .. }
+            )
+        )
+    }
+
     /// Whether this command needs [`AppConfig::load`] before running.
     pub fn needs_config(&self) -> bool {
         match &self.command {
@@ -248,6 +265,8 @@ impl Cli {
                 recording_tags,
                 prediction,
                 capture_cwd,
+                update_auto_check,
+                update_channel,
             } => {
                 let args = commands::config::ConfigArgs {
                     default_user,
@@ -263,6 +282,8 @@ impl Cli {
                     recording_tags,
                     prediction,
                     capture_cwd,
+                    update_auto_check,
+                    update_channel,
                 };
                 commands::config::execute(args, config).await
             }
@@ -439,6 +460,8 @@ impl Cli {
                 commands::diagnose::execute(args).await
             }
             Commands::Mux { command } => commands::mux::execute(command).await,
+            Commands::Update(args) => commands::update::execute_update(args, config).await,
+            Commands::About { json } => commands::update::execute_about(json, config).await,
         }
     }
 }
@@ -508,5 +531,42 @@ mod tests {
         let env_cmd = Cli::try_parse_from(["bssh", "env", "list"]).unwrap();
         assert!(!env_cmd.is_quiet());
         assert!(!env_cmd.needs_config());
+
+        let update_cmd = Cli::try_parse_from(["bssh", "update", "--check"]).unwrap();
+        assert!(!update_cmd.requires_tokio());
+        assert!(update_cmd.needs_config());
+        assert!(!update_cmd.allows_passive_update_check());
+
+        let about_cmd = Cli::try_parse_from(["bssh", "about"]).unwrap();
+        assert!(!about_cmd.requires_tokio());
+        assert!(about_cmd.needs_config());
+        assert!(!about_cmd.allows_passive_update_check());
+    }
+
+    #[test]
+    fn passive_update_check_exclusions() {
+        for args in [
+            vec!["bssh", "update"],
+            vec!["bssh", "about"],
+            vec!["bssh", "completions", "bash"],
+            vec!["bssh", "exec", "web", "--", "uptime"],
+            vec!["bssh", "export"],
+            vec!["bssh", "ai", "status"],
+            vec!["bssh", "_complete", "hosts", "w"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(
+                !cli.allows_passive_update_check(),
+                "expected {args:?} to suppress passive update check"
+            );
+        }
+
+        for args in [vec!["bssh", "list"], vec!["bssh", "stats"]] {
+            let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(
+                cli.allows_passive_update_check(),
+                "expected {args:?} to allow passive update check"
+            );
+        }
     }
 }

@@ -1,10 +1,12 @@
 use clap::Parser;
+use std::io::IsTerminal;
 use tracing::{debug, info};
 use tracing_subscriber::filter::LevelFilter;
 
 use bayesian_ssh::cli::Cli;
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::errors;
+use bayesian_ssh::services::update as update_service;
 
 /// Convert log level string to tracing LevelFilter
 fn parse_log_level(level: &str) -> LevelFilter {
@@ -71,6 +73,18 @@ fn main() -> anyhow::Result<()> {
     };
 
     let env_prefix = format!("[{}] ", config.environment);
+    let passive_check_channel = if !is_quiet
+        && cli.allows_passive_update_check()
+        && std::io::stderr().is_terminal()
+        && config.updates.auto_check
+        && !update_service::update_check_disabled_by_env()
+    {
+        Some(update_service::UpdateChannel::from_str_lossy(
+            &config.updates.channel,
+        ))
+    } else {
+        None
+    };
 
     if !is_quiet {
         // Initialize logging with the configured log level and environment prefix.
@@ -101,5 +115,27 @@ fn main() -> anyhow::Result<()> {
     if !is_quiet {
         info!("{}Bayesian SSH completed successfully", env_prefix);
     }
+
+    if let Some(channel) = passive_check_channel {
+        maybe_notify_update(channel);
+    }
     Ok(())
+}
+
+fn maybe_notify_update(channel: update_service::UpdateChannel) {
+    match update_service::cached_update_hint(channel) {
+        Some((current, latest, is_stale)) => {
+            if update_service::is_newer(&latest, &current) {
+                eprintln!(
+                    "\n\x1b[2mUpdate available: v{current} -> v{latest} (run 'bssh update')\x1b[0m"
+                );
+            }
+            if is_stale {
+                update_service::spawn_background_cache_refresh();
+            }
+        }
+        None => {
+            update_service::spawn_background_cache_refresh();
+        }
+    }
 }

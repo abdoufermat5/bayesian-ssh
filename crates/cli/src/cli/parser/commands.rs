@@ -16,6 +16,38 @@ use crate::cli::commands::mux::MuxCommands;
 use crate::cli::parser_ai::AiCommands;
 use clap::Subcommand;
 
+/// Flags for `bssh update`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct UpdateArgs {
+    /// Check for updates without installing
+    #[arg(long)]
+    pub check: bool,
+    /// Emit JSON output (for --check)
+    #[arg(long)]
+    pub json: bool,
+    /// Include pre-release/RC versions
+    #[arg(long)]
+    pub prerelease: bool,
+    /// Target a specific release tag (e.g. v3.0.0)
+    #[arg(long, value_name = "TAG")]
+    pub version: Option<String>,
+    /// Skip interactive confirmation
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Reinstall even if already on the target version
+    #[arg(long)]
+    pub force: bool,
+    /// Skip updating bayesian-ssh-gpui when replacing standalone binaries
+    #[arg(long)]
+    pub no_gui: bool,
+    /// Fail closed if cosign is missing or signature verification fails
+    #[arg(long)]
+    pub require_signature: bool,
+    /// Silent background cache refresh (always exits 0 on network errors)
+    #[arg(long, hide = true)]
+    pub check_background: bool,
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     /// Connect to a saved server (supports fuzzy name matching)
@@ -230,6 +262,12 @@ pub enum Commands {
         /// Enable or disable capturing working directory and git root ("on" or "off")
         #[arg(long, value_parser = ["on", "off"], value_name = "STATE")]
         capture_cwd: Option<String>,
+        /// Enable or disable passive 24h update checks (true/false)
+        #[arg(long, value_name = "BOOL")]
+        update_auto_check: Option<bool>,
+        /// Release channel for updates: "stable" or "prerelease"
+        #[arg(long, value_parser = ["stable", "prerelease"], value_name = "CHANNEL")]
+        update_channel: Option<String>,
     },
 
     /// Show usage statistics (total connections, sessions, top hosts)
@@ -659,6 +697,18 @@ pub enum Commands {
     Mux {
         #[command(subcommand)]
         command: MuxCommands,
+    },
+
+    /// Check for and install Bayesian SSH updates
+    #[command(display_order = 610)]
+    Update(UpdateArgs),
+
+    /// Show version, platform, install method, and project links
+    #[command(display_order = 611)]
+    About {
+        /// Emit application metadata as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 

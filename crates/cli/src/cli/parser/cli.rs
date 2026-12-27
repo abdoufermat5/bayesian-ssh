@@ -76,6 +76,8 @@ Security, Diagnostics & Setup:
   config       View or update global application settings
   env          Manage multi-environment profiles (separate connection databases)
   desktop      Launch the native GPUI desktop workstation [alias: gui]
+  update       Check for and install Bayesian SSH updates
+  about        Show version, platform, install method, and project links
   completions  Generate shell completion script for bash, zsh, fish, or powershell
   help         Print this message or the help of the given subcommand(s)";
 

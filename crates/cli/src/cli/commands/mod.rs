@@ -38,5 +38,6 @@ pub mod stats;
 pub mod teams;
 pub mod transfer;
 pub mod tunnel;
+pub mod update;
 pub mod why;
 pub mod workspace;
