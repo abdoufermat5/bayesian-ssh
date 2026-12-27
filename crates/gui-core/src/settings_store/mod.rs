@@ -77,6 +77,36 @@ impl DefaultMuxMode {
     }
 }
 
+/// User-selectable release channel for desktop application updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UpdateChannelSetting {
+    #[default]
+    Stable,
+    Prerelease,
+}
+
+impl UpdateChannelSetting {
+    pub const ALL: [Self; 2] = [Self::Stable, Self::Prerelease];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Prerelease => "Pre-release",
+        }
+    }
+
+    pub fn to_update_channel(self) -> bayesian_ssh::services::update::UpdateChannel {
+        match self {
+            Self::Stable => bayesian_ssh::services::update::UpdateChannel::Stable,
+            Self::Prerelease => bayesian_ssh::services::update::UpdateChannel::Prerelease,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Persisted GUI preferences stored in `gui-settings.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -90,6 +120,12 @@ pub struct PersistedGuiSettings {
     pub dock_items: Vec<DockItemId>,
     pub dock_always_expanded: bool,
     pub terminal: TerminalBehaviorConfig,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub update_channel: UpdateChannelSetting,
+    #[serde(default)]
+    pub dismissed_update_version: Option<String>,
 }
 
 impl Default for PersistedGuiSettings {
@@ -104,6 +140,9 @@ impl Default for PersistedGuiSettings {
             dock_items: modules::default_operator_dock_items(),
             dock_always_expanded: false,
             terminal: TerminalBehaviorConfig::default(),
+            auto_check_updates: true,
+            update_channel: UpdateChannelSetting::default(),
+            dismissed_update_version: None,
         }
     }
 }
@@ -345,6 +384,9 @@ mod tests {
                 auto_record_sessions: true,
                 confirm_destructive_actions: true,
             },
+            auto_check_updates: false,
+            update_channel: UpdateChannelSetting::Prerelease,
+            dismissed_update_version: Some("3.1.0-rc.1".into()),
             ..PersistedGuiSettings::default()
         };
         custom.apply_preset(WorkspacePreset::MinimalSsh);
@@ -395,6 +437,31 @@ mod tests {
         assert_eq!(parsed.dock_items, modules::default_operator_dock_items());
         assert!(!parsed.dock_always_expanded);
         assert_eq!(parsed.terminal, TerminalBehaviorConfig::default());
+        assert!(parsed.auto_check_updates);
+        assert_eq!(parsed.update_channel, UpdateChannelSetting::Stable);
+        assert_eq!(parsed.dismissed_update_version, None);
+    }
+
+    #[test]
+    fn update_channel_setting_metadata() {
+        use bayesian_ssh::services::update::UpdateChannel;
+        assert_eq!(
+            UpdateChannelSetting::ALL,
+            [
+                UpdateChannelSetting::Stable,
+                UpdateChannelSetting::Prerelease
+            ]
+        );
+        assert_eq!(UpdateChannelSetting::Stable.label(), "Stable");
+        assert_eq!(UpdateChannelSetting::Prerelease.label(), "Pre-release");
+        assert_eq!(
+            UpdateChannelSetting::Stable.to_update_channel(),
+            UpdateChannel::Stable
+        );
+        assert_eq!(
+            UpdateChannelSetting::Prerelease.to_update_channel(),
+            UpdateChannel::Prerelease
+        );
     }
 
     #[test]

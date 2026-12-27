@@ -1,7 +1,7 @@
 //! Settings view (`WorkspaceMode::Settings`).
 //!
 //! Two-column Linear/Zed-inspired settings workspace:
-//! - Left navigation rail (210px) with 6 modular sections
+//! - Left navigation rail (210px) with 7 modular sections
 //! - Right scrollable content pane (`id("settings-scroll")`)
 
 mod appearance;
@@ -9,6 +9,7 @@ mod backup_profiles;
 mod credentials_security;
 mod llm;
 mod terminal_prefs;
+mod updates;
 mod workspace_deck;
 
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
@@ -17,13 +18,14 @@ use crate::app::BsshWorkspace;
 use crate::components::badges::{pill_chip, section_eyebrow};
 use crate::theme_bridge::{PaletteTokens, icon};
 
-const SETTINGS_TABS: [(&str, &str); 6] = [
+const SETTINGS_TABS: [(&str, &str); 7] = [
     ("Workspace & Deck", "sliders"),
     ("Appearance", "columns"),
     ("Terminal & Logs", "terminal"),
     ("Credentials & Security", "shield"),
     ("Connections & Backup", "server"),
     ("AI & LLM", "cpu"),
+    ("About & Updates", "download"),
 ];
 
 /// Renders the 2-column Settings workspace with left navigation rail and scrollable right pane.
@@ -153,7 +155,8 @@ pub fn render_settings(
             .child(backup_profiles::render_backup_card(ws, tokens, cx))
             .child(backup_profiles::render_environments_card(ws, tokens, cx))
             .child(backup_profiles::render_shortcuts_card(ws, tokens, cx)),
-        _ => content.child(llm::render_llm_provider_card(ws, tokens, cx)),
+        5 => content.child(llm::render_llm_provider_card(ws, tokens, cx)),
+        _ => content.child(updates::render_updates_tab(ws, tokens, cx)),
     };
 
     div()

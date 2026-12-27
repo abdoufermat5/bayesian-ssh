@@ -20,6 +20,7 @@ pub mod topology;
 pub mod transports_live;
 pub mod trust_live;
 pub mod tunnels_live;
+pub mod update_live;
 
 pub use ai_control::{
     AiControlPlane, AiSynthesisState, AuditChainSummary, AuditLogLine, CommandSandboxPreview,
@@ -33,6 +34,7 @@ pub use app_core::{
 };
 pub use bayesian::{ExtendedBayesianEngine, PredictedAction};
 pub use bayesian_ssh::services::inventory::discover::{DetectedSource, SourceTestResult};
+pub use bayesian_ssh::services::update::{APP_INFO, AppInfo, InstallMethod, ReleaseInfo};
 pub use broadcast::{
     BroadcastController, BroadcastDiffEntry, BroadcastDiffSummary, BroadcastTarget,
 };
@@ -46,7 +48,7 @@ pub use recorder::LiveSessionRecorder;
 pub use replay_player::{ReplayMarker, ReplayPlayer};
 pub use settings_store::{
     DefaultMuxMode, DockItemId, EnabledModules, PersistedGuiSettings, PqcPolicySetting,
-    TerminalBehaviorConfig, WorkspacePreset,
+    TerminalBehaviorConfig, UpdateChannelSetting, WorkspacePreset,
 };
 pub use sftp::{
     RemoteSftpEntry, RemoteSftpSnapshot, RemoteSftpState, TransferDirection, TransferJob,
@@ -62,3 +64,6 @@ pub use trust_live::{
     AuthIdentitySnapshot, PqcScanProgress, TeamsVaultSnapshot, TrustSnapshot, TrustWorkbenchState,
 };
 pub use tunnels_live::{LiveTunnelManager, LiveTunnelStatus};
+pub use update_live::{
+    LiveUpdater, UpdateStateSnapshot, UpdateUiStatus, open_external_url, spawn_restarted_app,
+};

@@ -42,6 +42,7 @@ use crate::topology::TopologyGraph;
 use crate::transports_live::ExternalTransportRegistry;
 use crate::trust_live::TrustWorkbenchState;
 use crate::tunnels_live::LiveTunnelManager;
+use crate::update_live::{LiveUpdater, UpdateStateSnapshot};
 
 pub(super) type PendingPqcResult = Arc<Mutex<Option<(PqcReadinessSummary, Vec<(Uuid, PqcBadge)>)>>>;
 
@@ -258,6 +259,8 @@ pub struct AppCore {
     pub snippets: Vec<SnippetEntry>,
     pub local_ssh_keys: Vec<(String, String)>,
     pub vault_status: VaultStatusSnapshot,
+    pub updater: LiveUpdater,
+    pub update_state: UpdateStateSnapshot,
     pub recorder: LiveSessionRecorder,
     pub last_batch_results: Vec<BatchHostOutput>,
     pub session_history: Vec<SessionHistoryItem>,
@@ -288,6 +291,8 @@ impl AppCore {
         let transports = ExternalTransportRegistry::with_bus(bus.clone());
         let pair_client = PairClientHandle::new(bus.clone());
         let trust = TrustWorkbenchState::new(bus.clone());
+        let updater = LiveUpdater::new(bus.clone());
+        let update_state = LiveUpdater::hydrate_initial(settings.update_channel);
         let active_workspace = AppConfig::active_env();
         transports.set_workspace(active_workspace.clone());
         let (source_tx, source_rx) = mpsc::channel();
@@ -325,6 +330,8 @@ impl AppCore {
             snippets: Vec::new(),
             local_ssh_keys: Vec::new(),
             vault_status: VaultStatusSnapshot::default(),
+            updater,
+            update_state,
             recorder,
             last_batch_results: Vec::new(),
             session_history: Vec::new(),
@@ -349,6 +356,13 @@ impl AppCore {
         let t_keys = std::time::Instant::now();
         core.refresh_local_ssh_keys();
         let keys_ms = t_keys.elapsed().as_secs_f64() * 1000.0;
+        if LiveUpdater::should_auto_check(
+            core.settings.update_channel,
+            core.settings.auto_check_updates,
+        ) {
+            core.updater
+                .check_async(core.settings.update_channel, false, true);
+        }
         tracing::debug!(
             target: "bssh_perf",
             total_ms = format_args!("{:.2}", t_total.elapsed().as_secs_f64() * 1000.0),

@@ -4,11 +4,13 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::database::Database;
+use bayesian_ssh::services::update::{clear_cache, default_cache_path};
 use uuid::Uuid;
 
 use super::AppCore;
 use crate::events::{CoreEvent, PqcBadge, ToastLevel};
-use crate::settings_store;
+use crate::settings_store::{self, UpdateChannelSetting};
+use crate::update_live::UpdateUiStatus;
 
 impl AppCore {
     /// Opens an asynchronous SFTP session against a saved host in the active workspace DB.
@@ -91,7 +93,68 @@ impl AppCore {
             changed = true;
         }
 
+        if self.updater.poll(&mut self.update_state) {
+            changed = true;
+        }
+
         changed
+    }
+
+    /// Forces a background GitHub release check using the configured update channel.
+    pub fn check_for_updates_async(&mut self) {
+        if self.updater.is_busy() {
+            return;
+        }
+        self.update_state.status = UpdateUiStatus::Checking;
+        self.updater
+            .check_async(self.settings.update_channel, true, false);
+    }
+
+    /// Downloads, verifies, and installs the currently available release in the background.
+    pub fn install_available_update_async(&mut self) {
+        let UpdateUiStatus::Available(release) = self.update_state.status.clone() else {
+            return;
+        };
+        if self.updater.is_busy() {
+            return;
+        }
+        self.update_state.status = UpdateUiStatus::Verifying;
+        self.updater
+            .install_async(release, self.update_state.install_method.clone(), false);
+    }
+
+    /// Dismisses the top-level update pill for `version` and persists the preference.
+    pub fn dismiss_update_badge(&mut self, version: String) {
+        self.settings.dismissed_update_version = Some(version);
+        let _ = self.save_settings();
+    }
+
+    /// Switches update channel, clears the local update cache, persists settings, and resets status.
+    pub fn set_update_channel(&mut self, channel: UpdateChannelSetting) {
+        self.settings.update_channel = channel;
+        clear_cache(&default_cache_path());
+        let _ = self.save_settings();
+        self.update_state.status = UpdateUiStatus::Idle;
+        self.update_state.last_checked_at = None;
+    }
+
+    /// Enables or disables automatic background update checks and persists settings.
+    pub fn set_auto_check_updates(&mut self, enabled: bool) {
+        self.settings.auto_check_updates = enabled;
+        let _ = self.save_settings();
+    }
+
+    /// Returns `Some((version, is_ready_to_restart))` when the update badge should be displayed.
+    pub fn should_show_update_pill(&self) -> Option<(&str, bool)> {
+        match &self.update_state.status {
+            UpdateUiStatus::ReadyToRestart { version, .. } => Some((version.as_str(), true)),
+            UpdateUiStatus::Available(release) => {
+                let dismissed = self.settings.dismissed_update_version.as_deref()
+                    == Some(release.version.as_str());
+                (!dismissed).then_some((release.version.as_str(), false))
+            }
+            _ => None,
+        }
     }
 
     /// Synchronizes current theme & GPU effects into `self.settings` and writes `gui-settings.json` atomically.

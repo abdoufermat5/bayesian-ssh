@@ -29,7 +29,7 @@ use crate::trust_live::TrustWorkbenchState;
 use crate::tunnels_live::LiveTunnelManager;
 
 impl AppCore {
-    pub(super) fn with_test_fixtures() -> Self {
+    pub(crate) fn with_test_fixtures() -> Self {
         let bus = EventBus::new();
         let sessions = SessionManager::new(bus.clone());
         let recorder = LiveSessionRecorder::new();
@@ -239,7 +239,7 @@ impl AppCore {
         }];
 
         Self {
-            bus,
+            bus: bus.clone(),
             theme: ThemeId::default(),
             effects: GpuEffectsConfig::default(),
             settings: PersistedGuiSettings::default(),
@@ -272,6 +272,10 @@ impl AppCore {
             snippets: Vec::new(),
             local_ssh_keys: Vec::new(),
             vault_status: VaultStatusSnapshot::default(),
+            updater: crate::update_live::LiveUpdater::new(bus.clone()),
+            update_state: crate::update_live::UpdateStateSnapshot::idle_for_test(
+                bayesian_ssh::services::update::InstallMethod::DevBuild,
+            ),
             recorder,
             last_batch_results: Vec::new(),
             session_history: Vec::new(),

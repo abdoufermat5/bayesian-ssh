@@ -37,6 +37,10 @@ pub fn render_top_bar(
     let show_pqc = ws.core.settings.modules.trust;
     let show_vault_locked =
         ws.core.settings.modules.credentials_vault && ws.core.vault_status.locked_with_creds;
+    let update_pill = ws
+        .core
+        .should_show_update_pill()
+        .map(|(version, ready_to_restart)| (version.to_string(), ready_to_restart));
     let spotlight_open = matches!(ws.core.overlay, OverlayKind::Spotlight);
     let settings_active = matches!(ws.core.mode, WorkspaceMode::Settings);
     let hover_wash = tokens.hover_wash();
@@ -347,6 +351,35 @@ pub fn render_top_bar(
                 cx.notify();
             })),
         )
+        .when_some(update_pill, |el, (version, ready_to_restart)| {
+            el.child(
+                telemetry_pill(
+                    "topbar-update-pill",
+                    if ready_to_restart {
+                        "refresh"
+                    } else {
+                        "download"
+                    },
+                    if ready_to_restart {
+                        "Restart".to_string()
+                    } else {
+                        format!("v{version}")
+                    },
+                    if ready_to_restart {
+                        tokens.ai_amber
+                    } else {
+                        tokens.accent_sage
+                    },
+                    tokens,
+                )
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.settings_tab = 6;
+                    reset_to_mode(this, WorkspaceMode::Settings);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                })),
+            )
+        })
         .child(
             icon_button(
                 "topbar-settings",
