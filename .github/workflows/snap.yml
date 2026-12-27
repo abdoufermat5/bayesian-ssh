@@ -1,7 +1,7 @@
 name: Snap
 
-# Packages the assets published in an existing GitHub release (the CLI
-# tarball and the desktop .deb) as a snap and, when credentials are
+# Packages the assets published in an existing GitHub release (the CLI,
+# GPUI desktop, and bssh-mux tarballs) as a snap and, when credentials are
 # configured, uploads it to the Snap Store.
 #
 # release.yml calls this after publishing a release. It can also be dispatched

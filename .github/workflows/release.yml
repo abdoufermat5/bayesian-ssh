@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v2.6.0 to build, sign and publish a release. Every optional
+# Push a tag like v3.0.0 to build, sign and publish a release. Every optional
 # channel turns on with its own secret; see RELEASING.md.
 on:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to release (e.g. v2.6.0). Must already exist on the branch.'
+        description: 'Tag to release (e.g. v3.0.0). Must already exist on the branch.'
         required: true
         type: string
 
@@ -20,9 +20,11 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   BIN_NAME: bayesian-ssh
+  GPUI_BIN_NAME: bayesian-ssh-gpui
+  MUX_BIN_NAME: bssh-mux
 
 jobs:
-  # ── 0 ▸ Resolve the tag and the updater signing configuration ──────────────
+  # ── 0 ▸ Resolve and validate the release tag ───────────────────────────────
   gate:
     name: Release gate
     runs-on: ubuntu-24.04
@@ -30,7 +32,6 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
-      updater_enabled: ${{ steps.updater.outputs.enabled }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -49,12 +50,10 @@ jobs:
             ''|*[!0-9A-Za-z.+-]*) echo "::error::invalid release tag: $tag"; exit 1 ;;
           esac
           cli="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/cli/Cargo.toml | head -1)"
-          gui="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/gui/Cargo.toml | head -1)"
-          tauri="$(jq -r .version crates/gui/tauri.conf.json)"
-          npm="$(jq -r .version desktop/package.json)"
-          for v in "$cli" "$gui" "$tauri" "$npm"; do
+          gpui="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/gui-gpui/Cargo.toml | head -1)"
+          for v in "$cli" "$gpui"; do
             if [ "$v" != "$version" ]; then
-              echo "::error::Version mismatch: tag=$version cli=$cli gui=$gui tauri.conf.json=$tauri package.json=$npm"
+              echo "::error::Version mismatch: tag=$version cli=$cli gpui=$gpui"
               exit 1
             fi
           done
@@ -65,33 +64,7 @@ jobs:
             *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
           esac
 
-      # Updater signing is all-or-nothing: a signing key without the matching
-      # public key would publish artifacts that installed apps can never verify.
-      # Secrets are only compared, never printed.
-      - name: Resolve updater signing configuration
-        id: updater
-        shell: bash
-        env:
-          UPDATER_PUBLIC_KEY: ${{ vars.BAYESIAN_SSH_UPDATER_PUBLIC_KEY }}
-          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
-        run: |
-          if [ -n "$UPDATER_PUBLIC_KEY" ]; then has_public=true; else has_public=false; fi
-          if [ "$HAS_SIGNING_KEY" != "$has_public" ]; then
-            echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY and variable BAYESIAN_SSH_UPDATER_PUBLIC_KEY must be set together (or both left empty to publish without in-app updates)."
-            exit 1
-          fi
-          case "$UPDATER_PUBLIC_KEY" in
-            *$'\n'*|*$'\r'*)
-              echo "::error::BAYESIAN_SSH_UPDATER_PUBLIC_KEY must be a single line (the base64 public key content)."
-              exit 1
-              ;;
-          esac
-          echo "enabled=$has_public" >> "$GITHUB_OUTPUT"
-          if [ "$has_public" = "false" ]; then
-            echo "::notice::Updater keys not configured; publishing without signed updater artifacts or latest.json."
-          fi
-
-  # ── 1 ▸ Build one set of binaries and bundles per architecture ─────────────
+  # ── 1 ▸ Build CLI, GPUI desktop, and multiplexer binaries per architecture ─
   build:
     name: Build ${{ matrix.os_name }}-${{ matrix.arch }}
     needs: gate
@@ -136,119 +109,38 @@ jobs:
           restore-keys: |
             ${{ matrix.target }}-cargo-
 
-      # The restored cache may carry bundles from a previous version; staging
-      # picks bundles with `find | head`, so start clean.
-      - name: Remove stale bundles from restored cache
-        run: rm -rf "target/${{ matrix.target }}/release/bundle"
-
-      - name: Install system dependencies (Linux)
+      - name: Install system dependencies (Linux GPUI)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev build-essential curl wget file libssl-dev libayatana-appindicator3-dev librsvg2-dev xdg-utils
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
+            libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan-dev pkg-config build-essential curl wget file libssl-dev
 
-      - name: Build release binary
-        run: cargo build --release --locked --package bayesian-ssh --target ${{ matrix.target }}
-
-      - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 20
-
-      - name: Install frontend dependencies
-        run: cd desktop && npm ci --legacy-peer-deps
-
-      # Only when both updater keys are configured (validated by the gate):
-      # embed the public key at compile time and have the bundler sign the
-      # .AppImage/.deb/.rpm. The bundler refuses createUpdaterArtifacts without
-      # a `plugins.updater` section, so the same key and endpoint go there.
-      # Only the public variable is written here.
-      - name: Configure updater artifacts
-        shell: bash
-        env:
-          UPDATER_PUBLIC_KEY: ${{ vars.BAYESIAN_SSH_UPDATER_PUBLIC_KEY }}
-          UPDATER_ENABLED: ${{ needs.gate.outputs.updater_enabled }}
-          CONFIG: ${{ runner.temp }}/tauri.release.conf.json
+      - name: Build release binaries
         run: |
-          if [ "$UPDATER_ENABLED" = "true" ]; then
-            echo "BAYESIAN_SSH_UPDATER_PUBLIC_KEY=$UPDATER_PUBLIC_KEY" >> "$GITHUB_ENV"
-            jq -n --arg key "$UPDATER_PUBLIC_KEY" \
-              --arg endpoint "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/latest.json" \
-              '{bundle: {createUpdaterArtifacts: true}, plugins: {updater: {pubkey: $key, endpoints: [$endpoint]}}}' > "$CONFIG"
-          else
-            echo '{}' > "$CONFIG"
-          fi
-
-      - name: Build desktop release bundles
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          cd desktop
-          npm run tauri build -- --target ${{ matrix.target }} --config "${{ runner.temp }}/tauri.release.conf.json"
-
-      # linuxdeploy packs AppRun.wrapped as 0770, so the AppImage only starts
-      # for its owner (the AppImage catalog test fails with "Permission
-      # denied"). Repack it with sane modes; that invalidates the updater
-      # signature, so sign the repacked file again.
-      - name: Fix AppImage permissions
-        shell: bash
-        env:
-          UPDATER_ENABLED: ${{ needs.gate.outputs.updater_enabled }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          file="$(find "target/${{ matrix.target }}/release/bundle" -type f -name '*.AppImage' | head -n 1)"
-          if [ -z "$file" ]; then
-            echo "::error::no .AppImage bundle produced"
-            exit 1
-          fi
-          scripts/fix-appimage.sh "$file" "${{ matrix.arch }}"
-          rm -f "${file}.sig"
-          if [ "$UPDATER_ENABLED" = "true" ]; then
-            file="$(realpath "$file")"
-            (cd desktop && npm run tauri signer sign -- "$file")
-          fi
+          cargo build --release --locked \
+            --package bayesian-ssh \
+            --package bayesian-ssh-gpui \
+            --package bssh-mux \
+            --target ${{ matrix.target }}
 
       - name: Stage artifacts
         id: stage
         shell: bash
-        env:
-          UPDATER_ENABLED: ${{ needs.gate.outputs.updater_enabled }}
         run: |
           mkdir -p dist
-          ASSET="${BIN_NAME}-${{ matrix.os_name }}-${{ matrix.arch }}"
           RELEASE_DIR="target/${{ matrix.target }}/release"
 
-          # CLI binary
-          cp "${RELEASE_DIR}/${BIN_NAME}" "dist/${ASSET}"
-          chmod +x "dist/${ASSET}"
-          tar -C dist -czf "dist/${ASSET}.tar.gz" "${ASSET}"
-
-          # Desktop binary. Bundles carry their own stamped copy; this one has
-          # no bundle type, so it never offers in-app updates.
-          DESKTOP_ASSET="bayesian-ssh-desktop-${{ matrix.os_name }}-${{ matrix.arch }}"
-          cp "${RELEASE_DIR}/bayesian-ssh-gui" "dist/${DESKTOP_ASSET}"
-          chmod +x "dist/${DESKTOP_ASSET}"
-          tar -C dist -czf "dist/${DESKTOP_ASSET}.tar.gz" "${DESKTOP_ASSET}"
-
-          # Desktop bundles, plus their updater signatures when enabled.
-          for ext in deb rpm AppImage; do
-            file="$(find "${RELEASE_DIR}/bundle" -type f -name "*.${ext}" | head -n 1)"
-            if [ -z "$file" ]; then
-              echo "::error::no .${ext} bundle produced"
-              exit 1
-            fi
-            cp "$file" "dist/${DESKTOP_ASSET}.${ext}"
-            if [ "$UPDATER_ENABLED" = "true" ]; then
-              if [ ! -f "${file}.sig" ]; then
-                echo "::error::missing updater signature ${file}.sig"
-                exit 1
-              fi
-              cp "${file}.sig" "dist/${DESKTOP_ASSET}.${ext}.sig"
-            fi
+          for bin in "${BIN_NAME}" "${GPUI_BIN_NAME}" "${MUX_BIN_NAME}"; do
+            asset="${bin}-${{ matrix.os_name }}-${{ matrix.arch }}"
+            cp "${RELEASE_DIR}/${bin}" "dist/${asset}"
+            chmod +x "dist/${asset}"
+            tar -C dist -czf "dist/${asset}.tar.gz" "${asset}"
           done
 
-          echo "asset=${ASSET}" >> "$GITHUB_OUTPUT"
+          echo "asset=${BIN_NAME}-${{ matrix.os_name }}-${{ matrix.arch }}" >> "$GITHUB_OUTPUT"
           ls -lh dist
 
       - name: Upload build artifact
@@ -259,11 +151,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # ── 1b ▸ Unified CLI + desktop .deb/.rpm (amd64) ───────────────────────────
+  # ── 1b ▸ Unified CLI + GPUI desktop + mux .deb/.rpm (amd64) ───────────────
   packages:
     name: Build unified .deb & .rpm
     needs: gate
-    # Same glibc floor as the build matrix: this compiles the CLI and the desktop app.
+    # Same glibc floor as the build matrix: this compiles the CLI, GPUI app, and mux.
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -274,15 +166,14 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
 
-      - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 20
-
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y rpm dpkg-dev libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev build-essential curl wget file libayatana-appindicator3-dev librsvg2-dev xdg-utils
+          sudo apt-get install -y \
+            rpm dpkg-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
+            libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan-dev pkg-config build-essential curl wget file libssl-dev
 
       - name: Build unified .deb and .rpm packages
         run: ./scripts/package.sh
@@ -321,7 +212,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p release
-          find artifacts -type f \( -name "${BIN_NAME}-*" -o -name "${BIN_NAME}_*.deb" \) -exec cp {} release/ \;
+          find artifacts -type f \( -name "${BIN_NAME}-*" -o -name "${BIN_NAME}_*.deb" -o -name "${MUX_BIN_NAME}-*" \) -exec cp {} release/ \;
           ls -lh release
 
       - name: Extract release notes from CHANGELOG
@@ -368,35 +259,6 @@ jobs:
             echo '```'
           } > release_notes.md
 
-      # Tauri updater manifest. `{os}-{arch}-{installer}` entries let each
-      # installed bundle pick its own format; plain `{os}-{arch}` is the AppImage.
-      - name: Generate updater manifest (latest.json)
-        if: needs.gate.outputs.updater_enabled == 'true'
-        shell: bash
-        env:
-          VERSION: ${{ needs.gate.outputs.version }}
-          TAG: ${{ needs.gate.outputs.tag }}
-        run: |
-          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
-          platforms='{}'
-          for arch in x86_64 aarch64; do
-            for pair in appimage:AppImage deb:deb rpm:rpm; do
-              installer="${pair%%:*}"
-              file="bayesian-ssh-desktop-linux-${arch}.${pair#*:}"
-              [ -f "release/${file}.sig" ] || { echo "::error::missing release/${file}.sig"; exit 1; }
-              entry="$(jq -n --arg url "${base}/${file}" --rawfile sig "release/${file}.sig" \
-                '{url: $url, signature: ($sig | rtrimstr("\n"))}')"
-              platforms="$(jq --arg k "linux-${arch}-${installer}" --argjson e "$entry" '. + {($k): $e}' <<<"$platforms")"
-              if [ "$installer" = appimage ]; then
-                platforms="$(jq --arg k "linux-${arch}" --argjson e "$entry" '. + {($k): $e}' <<<"$platforms")"
-              fi
-            done
-          done
-          jq -n --arg version "$VERSION" --rawfile notes changelog_notes.md \
-            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson platforms "$platforms" \
-            '{version: $version, notes: $notes, pub_date: $pub_date, platforms: $platforms}' > release/latest.json
-          jq '.platforms | keys' release/latest.json
-
       # Command-line-only packages for servers and headless machines, from the
       # binaries built above, for both architectures (no second build).
       - name: CLI-only .deb and .rpm
@@ -426,8 +288,6 @@ jobs:
           printf '%s\n' "$REPO_GPG_KEY" | gpg --batch --import 2>/dev/null
           KEY="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')"
           mkdir repo-pkgs
-          # The packages a package manager may update: unified and CLI-only. The
-          # bayesian-ssh-desktop bundles update themselves and stay out.
           cp "release/${BIN_NAME}_${VERSION}_amd64.deb" "release/${BIN_NAME}-${VERSION}-1.x86_64.rpm" \
              release/${BIN_NAME}-cli_${VERSION}_*.deb release/${BIN_NAME}-cli-${VERSION}-1.*.rpm repo-pkgs/
           scripts/build-repo.sh repo-pkgs repo-out "$KEY"

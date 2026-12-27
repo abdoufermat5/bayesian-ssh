@@ -2,15 +2,17 @@
 # Stage a snap project from the assets of a published GitHub release.
 #
 # The snap repackages what the release already ships instead of rebuilding:
-# the CLI binary (bayesian-ssh-linux-<arch>.tar.gz) and the desktop .deb
-# (bayesian-ssh-desktop-linux-<arch>.deb). Both are checked against the
-# release's SHA256SUMS before use.
+# the CLI binary (bayesian-ssh-linux-<arch>.tar.gz), the native GPUI desktop
+# binary (bayesian-ssh-gpui-linux-<arch>.tar.gz), and the multiplexer binary
+# (bssh-mux-linux-<arch>.tar.gz). All are checked against the release's
+# SHA256SUMS before use.
 #
 #   scripts/snap-stage.sh <tag> <amd64|arm64> [out-dir]
 #
 # out-dir (default target/snap) receives snapcraft.yaml with __VERSION__
-# rendered, cli/bayesian-ssh, bayesian-ssh-desktop.deb and the store icon;
-# run `snapcraft pack` there. Needs an authenticated `gh` (GH_TOKEN in CI).
+# rendered, cli/bayesian-ssh, gpui/bayesian-ssh-gpui, mux/bssh-mux, and the
+# store icon (when present); run `snapcraft pack` there. Needs an
+# authenticated `gh` (GH_TOKEN in CI).
 set -euo pipefail
 
 TAG="${1:?usage: $0 <tag> <amd64|arm64> [out-dir]}"
@@ -38,13 +40,14 @@ case "$SNAP_ARCH" in
 esac
 
 CLI_ASSET="bayesian-ssh-linux-${ASSET_ARCH}.tar.gz"
-DEB_ASSET="bayesian-ssh-desktop-linux-${ASSET_ARCH}.deb"
+GPUI_ASSET="bayesian-ssh-gpui-linux-${ASSET_ARCH}.tar.gz"
+MUX_ASSET="bssh-mux-linux-${ASSET_ARCH}.tar.gz"
 
 rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR/download" "$OUT_DIR/cli"
+mkdir -p "$OUT_DIR/download" "$OUT_DIR/cli" "$OUT_DIR/gpui" "$OUT_DIR/mux"
 
 gh release download "$TAG" -R "$REPO" --dir "$OUT_DIR/download" \
-    --pattern "$CLI_ASSET" --pattern "$DEB_ASSET" \
+    --pattern "$CLI_ASSET" --pattern "$GPUI_ASSET" --pattern "$MUX_ASSET" \
     --pattern SHA256SUMS --pattern SHA256SUMS.sigstore.json
 
 # Verify SHA256SUMS provenance with cosign when available (required in CI).
@@ -65,7 +68,7 @@ fi
 # alone would pass if an asset were absent from the manifest.
 (
     cd "$OUT_DIR/download"
-    for asset in "$CLI_ASSET" "$DEB_ASSET"; do
+    for asset in "$CLI_ASSET" "$GPUI_ASSET" "$MUX_ASSET"; do
         if ! awk -v f="$asset" '$2 == f || $2 == "*" f { found = 1 } END { exit !found }' SHA256SUMS; then
             echo "no checksum for $asset in SHA256SUMS of $TAG" >&2
             exit 1
@@ -75,12 +78,19 @@ fi
 )
 
 tar -xzf "$OUT_DIR/download/$CLI_ASSET" -C "$OUT_DIR/download"
+tar -xzf "$OUT_DIR/download/$GPUI_ASSET" -C "$OUT_DIR/download"
+tar -xzf "$OUT_DIR/download/$MUX_ASSET" -C "$OUT_DIR/download"
 install -m 755 "$OUT_DIR/download/bayesian-ssh-linux-${ASSET_ARCH}" "$OUT_DIR/cli/bayesian-ssh"
-mv "$OUT_DIR/download/$DEB_ASSET" "$OUT_DIR/bayesian-ssh-desktop.deb"
+install -m 755 "$OUT_DIR/download/bayesian-ssh-gpui-linux-${ASSET_ARCH}" "$OUT_DIR/gpui/bayesian-ssh-gpui"
+install -m 755 "$OUT_DIR/download/bssh-mux-linux-${ASSET_ARCH}" "$OUT_DIR/mux/bssh-mux"
 rm -rf "$OUT_DIR/download"
 
 # Store listing icon (512x512); snapcraft.yaml `icon:` must be inside the project.
-cp "$ROOT_DIR/crates/gui/icons/icon.png" "$OUT_DIR/bayesian-ssh.png"
+if [ -f "$ROOT_DIR/packaging/icons/icon.png" ]; then
+    cp "$ROOT_DIR/packaging/icons/icon.png" "$OUT_DIR/bayesian-ssh.png"
+else
+    echo "warning: packaging/icons/icon.png not found; skipping store icon copy" >&2
+fi
 
 sed "s|__VERSION__|${VERSION}|g" "$ROOT_DIR/packaging/snap/snapcraft.yaml" > "$OUT_DIR/snapcraft.yaml"
 if grep -q '__VERSION__' "$OUT_DIR/snapcraft.yaml"; then

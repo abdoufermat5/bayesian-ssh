@@ -4,56 +4,33 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const GPUI_BINARIES: [&str; 2] = ["bayesian-ssh-gpui", "bssh-gpui"];
-const LEGACY_BINARIES: [&str; 3] = ["bayesian-ssh-gui", "bssh-gui", "bayesian-ssh-desktop"];
-const DEFAULT_BINARIES: [&str; 5] = [
-    "bayesian-ssh-gpui",
-    "bssh-gpui",
-    "bayesian-ssh-gui",
-    "bssh-gui",
-    "bayesian-ssh-desktop",
-];
 
-fn candidate_binaries(legacy: bool, gpui: bool) -> &'static [&'static str] {
-    if gpui {
-        &GPUI_BINARIES
-    } else if legacy {
-        &LEGACY_BINARIES
-    } else {
-        &DEFAULT_BINARIES
-    }
+fn candidate_binaries() -> &'static [&'static str] {
+    &GPUI_BINARIES
 }
 
-/// Launch the desktop app detached in the background
-pub async fn execute(legacy: bool, gpui: bool, _config: AppConfig) -> Result<()> {
-    let candidates = candidate_binaries(legacy, gpui);
+/// Launch the native GPUI desktop app detached in the background
+pub async fn execute(legacy: bool, _gpui: bool, _config: AppConfig) -> Result<()> {
+    if legacy {
+        eprintln!(
+            "The legacy Tauri/Svelte frontend has been retired in v3; launching native GPU workstation `bayesian-ssh-gpui` instead."
+        );
+    }
+
+    let candidates = candidate_binaries();
 
     // Prefer the GUI installed/built next to this executable (same install or
     // cargo target dir, so versions match), then fall back to PATH. The
     // current working directory is deliberately never searched: running
     // `bssh desktop` inside an untrusted checkout must not execute a
-    // `target/*/bayesian-ssh-gui` planted there.
+    // `target/*/bayesian-ssh-gpui` planted there.
     let bin_path = find_next_to_current_exe(candidates)
         .or_else(|| candidates.iter().find_map(|bin| find_in_path(bin)))
         .ok_or_else(|| {
-            if gpui {
-                anyhow!(
-                    "Could not find 'bayesian-ssh-gpui' (or 'bssh-gpui') next to this executable or in PATH.\n\
-                     Please build the GPUI desktop app ('cargo build --release -p bayesian-ssh-gpui') \
-                     or pass '--legacy' to launch the Tauri GUI."
-                )
-            } else if legacy {
-                anyhow!(
-                    "Could not find 'bayesian-ssh-gui' (or 'bssh-gui' / 'bayesian-ssh-desktop') next to this executable or in PATH.\n\
-                     Please build the legacy Tauri desktop app using 'make release' or 'make build', \
-                     or pass '--gpui' to launch the GPUI desktop app."
-                )
-            } else {
-                anyhow!(
-                    "Could not find a desktop GUI binary ('bayesian-ssh-gpui' or 'bayesian-ssh-gui') next to this executable or in PATH.\n\
-                     Please build the GPUI desktop app ('cargo build --release -p bayesian-ssh-gpui') \
-                     or the legacy Tauri desktop app ('make release' or 'make build')."
-                )
-            }
+            anyhow!(
+                "Could not find 'bayesian-ssh-gpui' (or 'bssh-gpui') next to this executable or in PATH.\n\
+                 Please build the native GPUI desktop app ('cargo build --release -p bayesian-ssh-gpui')."
+            )
         })?;
 
     println!("Launching {} in the background...", bin_path.display());
@@ -108,24 +85,7 @@ mod tests {
     use super::candidate_binaries;
 
     #[test]
-    fn binary_search_order_respects_flags() {
-        assert_eq!(
-            candidate_binaries(false, false),
-            &[
-                "bayesian-ssh-gpui",
-                "bssh-gpui",
-                "bayesian-ssh-gui",
-                "bssh-gui",
-                "bayesian-ssh-desktop",
-            ]
-        );
-        assert_eq!(
-            candidate_binaries(false, true),
-            &["bayesian-ssh-gpui", "bssh-gpui"]
-        );
-        assert_eq!(
-            candidate_binaries(true, false),
-            &["bayesian-ssh-gui", "bssh-gui", "bayesian-ssh-desktop"]
-        );
+    fn binary_search_order_prefers_gpui() {
+        assert_eq!(candidate_binaries(), &["bayesian-ssh-gpui", "bssh-gpui"]);
     }
 }
