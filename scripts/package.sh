@@ -107,6 +107,8 @@ Architecture: ${DEB_ARCH}
 Maintainer: Abdoufermat5 <abdoufermat5@users.noreply.github.com>
 Section: utils
 Priority: optional
+Depends: libxcb1, libxcb-xkb1, libxkbcommon0, libxkbcommon-x11-0, libvulkan1
+Recommends: mesa-vulkan-drivers, openssh-client, libsecret-tools
 Conflicts: bayesian-ssh-cli
 Replaces: bayesian-ssh-cli
 Homepage: https://github.com/abdoufermat5/bayesian-ssh
@@ -150,6 +152,8 @@ Summary:        Fast and lightweight SSH session manager with Kerberos support
 License:        MIT
 URL:            https://github.com/abdoufermat5/bayesian-ssh
 BuildArch:      ${RPM_ARCH}
+Requires:       libxcb, libxkbcommon, libxkbcommon-x11, vulkan-loader
+Recommends:     mesa-vulkan-drivers, openssh-clients, libsecret
 Conflicts:      bayesian-ssh-cli
 
 %description
@@ -186,6 +190,8 @@ elif command -v fpm >/dev/null 2>&1; then
     echo "📦 Building RPM package using FPM..."
     fpm -s dir -t rpm -n "${PKG_NAME}" -v "${PKG_VERSION}" \
         -a "${RPM_ARCH}" \
+        -d "libxcb" -d "libxkbcommon" -d "libxkbcommon-x11" -d "vulkan-loader" \
+        --rpm-tag "Recommends: mesa-vulkan-drivers, openssh-clients, libsecret" \
         --description "Fast and lightweight SSH session manager with Kerberos support" \
         --url "https://github.com/abdoufermat5/bayesian-ssh" \
         -C "${BUILD_DIR}" \
