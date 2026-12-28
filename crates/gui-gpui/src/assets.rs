@@ -220,6 +220,10 @@ const ICON_ASSETS: &[(&str, &str)] = &[
             r#"<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 15h18"/><path d="m15 8-3 3-3-3"/>"#
         ),
     ),
+    (
+        "icons/clock.svg",
+        lucide_svg!(r#"<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>"#),
+    ),
 ];
 
 /// Full-color Penpot brand and ambient Spatial Canvas SVGs served under `"brand/*"` and `"bg/*"`.
@@ -339,6 +343,7 @@ mod tests {
         "arrow-up",
         "external-link",
         "dock-in",
+        "clock",
     ];
 
     #[test]

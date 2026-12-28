@@ -1,4 +1,5 @@
 pub mod connection;
+pub mod scheduler;
 pub mod session;
 pub mod snippet;
 pub mod source;
@@ -9,6 +10,7 @@ pub mod workspace;
 pub use connection::{
     Connection, ConnectionStats, PendingChange, ProviderMeta, RouteValues, split_bastion,
 };
+pub use scheduler::*;
 pub use session::{
     Session, SessionContext, SessionHistoryEntry, SessionStatus, SessionStatusKind, SessionTextHit,
 };

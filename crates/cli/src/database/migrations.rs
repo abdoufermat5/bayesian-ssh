@@ -2,7 +2,7 @@ use super::Database;
 use crate::models::Connection;
 use anyhow::Result;
 
-pub(super) const SCHEMA_VERSION: i32 = 15;
+pub(super) const SCHEMA_VERSION: i32 = 16;
 
 impl Database {
     pub(super) fn current_schema_version(&self) -> Result<i32> {
@@ -89,6 +89,10 @@ impl Database {
         if current < 15 {
             self.migrate_v15_console_and_overrides()?;
             self.set_schema_version(15)?;
+        }
+        if current < 16 {
+            self.migrate_v16_scheduler()?;
+            self.set_schema_version(16)?;
         }
         Ok(())
     }
@@ -436,6 +440,86 @@ impl Database {
         Ok(())
     }
 
+    /// v16: scheduler jobs, runs, and per-target execution records.
+    pub(super) fn migrate_v16_scheduler(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL UNIQUE,
+                 description TEXT NOT NULL DEFAULT '',
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 schedule_kind TEXT NOT NULL CHECK(schedule_kind IN ('cron', 'preset', 'once')),
+                 schedule_expr TEXT NOT NULL,
+                 timezone TEXT NOT NULL DEFAULT 'local' CHECK(timezone IN ('local', 'utc')),
+                 next_run_at TEXT,
+                 last_run_at TEXT,
+                 action_kind TEXT NOT NULL CHECK(action_kind IN (
+                     'snippet', 'command', 'inventory_sync', 'pqc_audit',
+                     'vault_backup', 'tunnel_health', 'ai_summary'
+                 )),
+                 action_json TEXT NOT NULL,
+                 target_json TEXT NOT NULL,
+                 allow_prod INTEGER NOT NULL DEFAULT 0,
+                 allow_destructive INTEGER NOT NULL DEFAULT 0,
+                 concurrency_policy TEXT NOT NULL DEFAULT 'skip'
+                     CHECK(concurrency_policy IN ('skip', 'queue', 'cancel_previous')),
+                 missed_run_policy TEXT NOT NULL DEFAULT 'skip'
+                     CHECK(missed_run_policy IN ('skip', 'run_once_on_wake')),
+                 timeout_secs INTEGER NOT NULL DEFAULT 300,
+                 max_retries INTEGER NOT NULL DEFAULT 0,
+                 retry_backoff_secs INTEGER NOT NULL DEFAULT 30,
+                 ai_analysis_mode TEXT NOT NULL DEFAULT 'off'
+                     CHECK(ai_analysis_mode IN ('off', 'on_failure', 'always')),
+                 notify_json TEXT NOT NULL DEFAULT '{}',
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS schedule_runs (
+                 id TEXT PRIMARY KEY,
+                 job_id TEXT NOT NULL REFERENCES scheduled_jobs(id) ON DELETE CASCADE,
+                 trigger_kind TEXT NOT NULL
+                     CHECK(trigger_kind IN ('scheduled', 'manual', 'dry_run', 'wake_catchup', 'mcp')),
+                 status TEXT NOT NULL CHECK(status IN (
+                     'queued', 'running', 'succeeded', 'partial_failure', 'failed',
+                     'timed_out', 'cancelled', 'skipped_overlap', 'blocked_guardrail'
+                 )),
+                 attempt INTEGER NOT NULL DEFAULT 1,
+                 runner_id TEXT NOT NULL,
+                 lease_expires_at TEXT,
+                 started_at TEXT NOT NULL,
+                 finished_at TEXT,
+                 duration_ms INTEGER,
+                 summary TEXT NOT NULL DEFAULT '',
+                 ai_diagnosis_json TEXT,
+                 error_message TEXT
+             );
+             CREATE TABLE IF NOT EXISTS schedule_run_targets (
+                 id TEXT PRIMARY KEY,
+                 run_id TEXT NOT NULL REFERENCES schedule_runs(id) ON DELETE CASCADE,
+                 target_name TEXT NOT NULL,
+                 connection_id TEXT,
+                 status TEXT NOT NULL CHECK(status IN (
+                     'succeeded', 'failed', 'timed_out', 'auth_required',
+                     'pending_change_blocked', 'prod_blocked', 'dry_run'
+                 )),
+                 exit_code INTEGER,
+                 duration_ms INTEGER,
+                 stdout_text TEXT NOT NULL DEFAULT '',
+                 stderr_text TEXT NOT NULL DEFAULT '',
+                 truncated INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due
+                 ON scheduled_jobs(enabled, next_run_at);
+             CREATE INDEX IF NOT EXISTS idx_schedule_runs_job_started
+                 ON schedule_runs(job_id, started_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_schedule_runs_lease
+                 ON schedule_runs(status, lease_expires_at);
+             CREATE INDEX IF NOT EXISTS idx_schedule_run_targets_run
+                 ON schedule_run_targets(run_id);",
+        )?;
+        Ok(())
+    }
+
     pub(super) fn create_indexes(&self) -> Result<()> {
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_connections_host ON connections(host)",
@@ -505,6 +589,22 @@ impl Database {
         )?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_snippets_usage ON snippets(usage_count DESC, last_used DESC)",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due ON scheduled_jobs(enabled, next_run_at)",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_schedule_runs_job_started ON schedule_runs(job_id, started_at DESC)",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_schedule_runs_lease ON schedule_runs(status, lease_expires_at)",
+            [],
+        )?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_schedule_run_targets_run ON schedule_run_targets(run_id)",
             [],
         )?;
         Ok(())

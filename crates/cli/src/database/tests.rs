@@ -522,7 +522,7 @@ fn v15_console_meta_overrides_roundtrip_and_source_helpers() {
         db.set_schema_version(13).unwrap();
     }
     let db = Database::new(&config).unwrap();
-    assert_eq!(db.current_schema_version().unwrap(), 15);
+    assert_eq!(db.current_schema_version().unwrap(), SCHEMA_VERSION);
 
     let mut conn = sample("pve-vm-104");
     conn.console_uri = Some("pve://homelab/pve1/qemu/104".into());
@@ -634,4 +634,217 @@ fn v15_console_meta_overrides_roundtrip_and_source_helpers() {
 
     let counts = db.list_source_host_counts().unwrap();
     assert_eq!(counts.get(&src.id), Some(&(2, 1)));
+}
+
+#[test]
+fn v15_upgrades_cleanly_to_v16_with_scheduler_schema_and_cascades() {
+    assert_eq!(SCHEMA_VERSION, 16);
+    let dir = tempdir().unwrap();
+    let config = AppConfig {
+        database_path: dir.path().join("v15.db"),
+        ..Default::default()
+    };
+    {
+        let db = Database::open(&config).unwrap();
+        db.migrate_v1_create_core_tables().unwrap();
+        db.migrate_v2_add_sessions_transport().unwrap();
+        db.migrate_v3_create_tags_and_status().unwrap();
+        db.migrate_v4_purge_orphans().unwrap();
+        db.migrate_v5_session_recordings().unwrap();
+        db.migrate_v6_session_context().unwrap();
+        db.migrate_v7_inventory_sources().unwrap();
+        db.migrate_v8_teams_tables().unwrap();
+        db.migrate_v9_teams_trust().unwrap();
+        db.migrate_v10_sessions_target().unwrap();
+        db.migrate_v11_forward_agent().unwrap();
+        db.migrate_v12_perf_indexes().unwrap();
+        db.migrate_v13_richer_context().unwrap();
+        db.set_schema_version(13).unwrap();
+        // Run v14 + v15 via apply_migrations step-up from 13? No, call v15 directly after 14.
+        db.apply_migrations().unwrap();
+        db.set_schema_version(15).unwrap();
+        // Reset v16 artifacts if apply_migrations already ran them so we genuinely test v15 -> v16.
+        db.conn
+            .execute_batch(
+                "DROP TABLE IF EXISTS schedule_run_targets;
+                 DROP TABLE IF EXISTS schedule_runs;
+                 DROP TABLE IF EXISTS scheduled_jobs;",
+            )
+            .unwrap();
+        assert_eq!(db.current_schema_version().unwrap(), 15);
+    }
+
+    let db = Database::new(&config).unwrap();
+    assert_eq!(db.current_schema_version().unwrap(), SCHEMA_VERSION);
+    db.create_indexes().unwrap();
+
+    let table_cols = |table: &str| -> Vec<String> {
+        let mut stmt = db
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+
+    assert_eq!(
+        table_cols("scheduled_jobs"),
+        vec![
+            "id",
+            "name",
+            "description",
+            "enabled",
+            "schedule_kind",
+            "schedule_expr",
+            "timezone",
+            "next_run_at",
+            "last_run_at",
+            "action_kind",
+            "action_json",
+            "target_json",
+            "allow_prod",
+            "allow_destructive",
+            "concurrency_policy",
+            "missed_run_policy",
+            "timeout_secs",
+            "max_retries",
+            "retry_backoff_secs",
+            "ai_analysis_mode",
+            "notify_json",
+            "created_at",
+            "updated_at",
+        ]
+    );
+    assert_eq!(
+        table_cols("schedule_runs"),
+        vec![
+            "id",
+            "job_id",
+            "trigger_kind",
+            "status",
+            "attempt",
+            "runner_id",
+            "lease_expires_at",
+            "started_at",
+            "finished_at",
+            "duration_ms",
+            "summary",
+            "ai_diagnosis_json",
+            "error_message",
+        ]
+    );
+    assert_eq!(
+        table_cols("schedule_run_targets"),
+        vec![
+            "id",
+            "run_id",
+            "target_name",
+            "connection_id",
+            "status",
+            "exit_code",
+            "duration_ms",
+            "stdout_text",
+            "stderr_text",
+            "truncated",
+        ]
+    );
+
+    for idx in [
+        "idx_scheduled_jobs_due",
+        "idx_schedule_runs_job_started",
+        "idx_schedule_runs_lease",
+        "idx_schedule_run_targets_run",
+    ] {
+        let count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [idx],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "missing index {idx}");
+    }
+
+    // Invalid enum CHECK constraints are rejected.
+    assert!(
+        db.conn
+            .execute(
+                "INSERT INTO scheduled_jobs (id, name, schedule_kind, schedule_expr, action_kind, action_json, target_json, created_at, updated_at)
+                 VALUES ('j-bad', 'bad-kind', 'invalid', '* * * * *', 'command', '{}', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .is_err()
+    );
+    assert!(
+        db.conn
+            .execute(
+                "INSERT INTO scheduled_jobs (id, name, schedule_kind, schedule_expr, action_kind, action_json, target_json, created_at, updated_at)
+                 VALUES ('j-bad2', 'bad-action', 'cron', '* * * * *', 'nope', '{}', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .is_err()
+    );
+
+    // Valid insert + ON DELETE CASCADE verification.
+    db.conn
+        .execute(
+            "INSERT INTO scheduled_jobs (id, name, schedule_kind, schedule_expr, action_kind, action_json, target_json, created_at, updated_at)
+             VALUES ('job-1', 'nightly', 'preset', 'daily_0200', 'pqc_audit', '{\"kind\":\"pqc_audit\"}', '{\"kind\":\"all_hosts\"}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO schedule_runs (id, job_id, trigger_kind, status, runner_id, started_at)
+             VALUES ('run-1', 'job-1', 'scheduled', 'running', 'runner-a', '2026-01-01T02:00:00Z')",
+            [],
+        )
+        .unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO schedule_run_targets (id, run_id, target_name, status)
+             VALUES ('tgt-1', 'run-1', 'web-1', 'succeeded')",
+            [],
+        )
+        .unwrap();
+
+    // Invalid run/target status rejected.
+    assert!(
+        db.conn
+            .execute(
+                "INSERT INTO schedule_runs (id, job_id, trigger_kind, status, runner_id, started_at)
+                 VALUES ('run-bad', 'job-1', 'manual', 'bogus', 'runner-a', '2026-01-01T02:00:00Z')",
+                [],
+            )
+            .is_err()
+    );
+    assert!(
+        db.conn
+            .execute(
+                "INSERT INTO schedule_run_targets (id, run_id, target_name, status)
+                 VALUES ('tgt-bad', 'run-1', 'web-1', 'bogus')",
+                [],
+            )
+            .is_err()
+    );
+
+    // Deleting the job cascades to runs and run targets.
+    db.conn
+        .execute("DELETE FROM scheduled_jobs WHERE id = 'job-1'", [])
+        .unwrap();
+    let runs_left: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM schedule_runs", [], |r| r.get(0))
+        .unwrap();
+    let targets_left: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM schedule_run_targets", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(runs_left, 0);
+    assert_eq!(targets_left, 0);
 }

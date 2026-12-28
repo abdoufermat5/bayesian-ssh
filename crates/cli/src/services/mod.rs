@@ -4,6 +4,7 @@ pub mod auth;
 pub mod context;
 pub mod credentials;
 pub mod crypto;
+pub mod exec;
 pub mod inventory;
 pub mod kerberos;
 pub mod known_hosts;
