@@ -48,7 +48,9 @@ impl DefaultPolicyEngine {
                 });
             }
         }
-        if b.changes_per_run > 0 && call.tool.is_write() {
+        let dry_run_schedule_trigger = call.tool == ToolName::ScheduleTrigger
+            && call.args.get("dry_run").and_then(|v| v.as_bool()) == Some(true);
+        if b.changes_per_run > 0 && call.tool.is_write() && !dry_run_schedule_trigger {
             let n = self.store.changes_in_run(run).unwrap_or(0);
             if n >= b.changes_per_run {
                 return Some(Decision::Deny {
@@ -227,9 +229,19 @@ impl DefaultPolicyEngine {
             | ToolName::HostInfo
             | ToolName::Status
             | ToolName::ListSnippets
-            | ToolName::HandoffSession => {
+            | ToolName::HandoffSession
+            | ToolName::ScheduleList
+            | ToolName::ScheduleGet
+            | ToolName::ScheduleHistory => {
                 return Decision::Allow {
                     reason: "read: metadata tools are always allowed in scope".into(),
+                };
+            }
+            ToolName::ScheduleTrigger
+                if call.args.get("dry_run").and_then(|v| v.as_bool()) == Some(true) =>
+            {
+                return Decision::Allow {
+                    reason: "dry_run: schedule simulation makes no changes".into(),
                 };
             }
             ToolName::CloseTunnel => {
@@ -307,6 +319,15 @@ impl DefaultPolicyEngine {
 
         // 9. writes & tunnel opens
         if policy.profile == Profile::Yolo {
+            if call.tool == ToolName::ScheduleCreate
+                && (call.args.get("allow_prod").and_then(|v| v.as_bool()) == Some(true)
+                    || call.args.get("allow_destructive").and_then(|v| v.as_bool()) == Some(true))
+            {
+                return ask(
+                    "schedule: creating a job with allow_prod or allow_destructive always needs human approval"
+                        .into(),
+                );
+            }
             return Decision::Allow {
                 reason: format!(
                     "profile.yolo: {} allowed without approval in autonomous mode",

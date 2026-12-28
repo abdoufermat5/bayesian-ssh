@@ -175,13 +175,13 @@ mod tests {
         let cli = Cli::try_parse_from(["bssh", "connect", "vm1", "--console"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Commands::Connect { target, console: true, .. }) if target == "vm1"
+            Some(Commands::Connect(ref args)) if args.target == "vm1" && args.console
         ));
 
         let plain = Cli::try_parse_from(["bssh", "connect", "vm1"]).unwrap();
         assert!(matches!(
             plain.command,
-            Some(Commands::Connect { target, console: false, .. }) if target == "vm1"
+            Some(Commands::Connect(ref args)) if args.target == "vm1" && !args.console
         ));
     }
 }

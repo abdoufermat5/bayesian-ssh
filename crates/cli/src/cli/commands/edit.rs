@@ -338,12 +338,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Some(Commands::Edit {
-                target,
-                jump_via_hypervisor: Some(true),
-                reset_overrides: true,
-                ..
-            }) if target == "vm1"
+            Some(Commands::Edit(ref args))
+                if args.target == "vm1"
+                    && args.jump_via_hypervisor == Some(true)
+                    && args.reset_overrides
         ));
     }
 }

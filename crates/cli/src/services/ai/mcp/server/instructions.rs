@@ -24,9 +24,9 @@ pub(crate) fn instructions(ctx: &RunContext) -> String {
     if ctx.policy.profile == Profile::Observe {
         s.push_str(
             " It is read-only: propose_change, apply_change, edit_file, push_file, service, run, \
-             undo, open_tunnel and close_tunnel are disabled. Ask the user to reinstall the agent \
-             with a policy that uses the operate profile (`bssh ai policy list` shows the policies; \
-             `bssh ai install <client> --policy <name>` picks one).",
+             undo, open_tunnel, close_tunnel, schedule_create, schedule_toggle and schedule_trigger \
+             are disabled. Ask the user to reinstall the agent with a policy that uses the operate \
+             profile (`bssh ai policy list` shows the policies; `bssh ai install <client> --policy <name>` picks one).",
         );
     }
     s.push_str(
@@ -65,6 +65,9 @@ pub(crate) fn tools_for(profile: &Profile, all: &[rmcp::model::Tool]) -> Vec<rmc
                     | "undo"
                     | "open_tunnel"
                     | "close_tunnel"
+                    | "schedule_create"
+                    | "schedule_toggle"
+                    | "schedule_trigger"
             )
         })
         .cloned()

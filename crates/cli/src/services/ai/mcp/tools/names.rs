@@ -27,10 +27,16 @@ pub fn name_str(t: ToolName) -> &'static str {
         ToolName::OpenTunnel => "open_tunnel",
         ToolName::CloseTunnel => "close_tunnel",
         ToolName::ListSnippets => "list_snippets",
+        ToolName::ScheduleList => "schedule_list",
+        ToolName::ScheduleGet => "schedule_get",
+        ToolName::ScheduleHistory => "schedule_history",
+        ToolName::ScheduleCreate => "schedule_create",
+        ToolName::ScheduleToggle => "schedule_toggle",
+        ToolName::ScheduleTrigger => "schedule_trigger",
     }
 }
 
-pub const ALL_TOOLS: [ToolName; 22] = [
+pub const ALL_TOOLS: [ToolName; 28] = [
     ToolName::ListHosts,
     ToolName::HostInfo,
     ToolName::Observe,
@@ -53,6 +59,12 @@ pub const ALL_TOOLS: [ToolName; 22] = [
     ToolName::OpenTunnel,
     ToolName::CloseTunnel,
     ToolName::ListSnippets,
+    ToolName::ScheduleList,
+    ToolName::ScheduleGet,
+    ToolName::ScheduleHistory,
+    ToolName::ScheduleCreate,
+    ToolName::ScheduleToggle,
+    ToolName::ScheduleTrigger,
 ];
 
 pub fn parse_tool(name: &str) -> Option<ToolName> {

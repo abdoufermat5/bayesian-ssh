@@ -1,13 +1,31 @@
 //! Read tools: hosts, observe, files, logs, read-only commands.
 
 use super::support::{call, hosts, std_kit};
-use crate::services::ai::mcp::context::ToolError;
-use crate::services::ai::mcp::testkit::{FakeEngine, allow_all, kit, policy};
+use crate::config::AppConfig;
+use crate::database::Database;
+use crate::models::{
+    ActionKind, AiAnalysisMode, ConcurrencyPolicy, JobAction, MissedRunPolicy, NotifyPolicy,
+    RunStatus, ScheduleKind, ScheduleRun, ScheduleRunTarget, ScheduleTimezone, ScheduledJob,
+    TargetRunStatus, TargetSelector, TriggerKind,
+};
+use crate::services::ai::mcp::context::{RunContext, RunDeps, StaticHosts, ToolError};
+use crate::services::ai::mcp::server::McpElicitor;
+use crate::services::ai::mcp::testkit::{
+    FakeAudit, FakeBroker, FakeEngine, FakeExecutor, FakeFiles, FakeTunnelOpener, MaskRedactor,
+    SimpleAnalyzer, allow_all, kit, policy,
+};
+use crate::services::ai::mcp::tools;
+use crate::services::ai::policy::{DefaultPolicyEngine, builtin_profile};
+use crate::services::ai::store::AiStore;
+use crate::services::ai::synthesis::ErrorDiagnosisResult;
 use crate::services::ai::types::{
     AiEvent, ApprovalOutcome, ApprovalSubject, Decision, Enforcement, ExecMode, HostFacts,
-    JailKind, ToolCall, ToolName,
+    JailKind, Profile, ToolCall, ToolName,
 };
+use chrono::Utc;
 use serde_json::json;
+use std::sync::Arc;
+use uuid::Uuid;
 
 #[tokio::test]
 async fn list_hosts_shows_only_in_scope_hosts() {
@@ -376,229 +394,4 @@ async fn search_logs_runs_a_quoted_command() {
     assert!(matches!(e, Err(ToolError::Invalid(_))));
 }
 
-#[tokio::test]
-async fn run_readonly_refuses_writes_without_a_jail_and_redacts() {
-    let k = std_kit();
-    k.exec.on("cat /etc/motd", "welcome hunter2", 0);
-    let v = call(
-        &k,
-        "run_readonly",
-        json!({ "host": "web-1", "command": "cat /etc/motd" }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(v["exit_code"], 0);
-    assert_eq!(v["jailed"], false);
-    assert_eq!(v["untrusted_output"], "welcome «redacted:vault-secret»");
-    assert_eq!(v["redactions"][0]["count"], 1);
-
-    // Not provably read-only on a host with no jail: a human approves the exact call.
-    k.broker.push(ApprovalOutcome::Denied {
-        by: "alice".into(),
-        reason: Some("no".into()),
-    });
-    let e = call(
-        &k,
-        "run_readonly",
-        json!({ "host": "web-1", "command": "rm -rf /tmp/x" }),
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(e, ToolError::Denied(_)), "{e}");
-    assert!(!k.exec.commands().iter().any(|c| c.contains("rm -rf")));
-    assert_eq!(k.broker.count(), 1);
-    let asked = k.broker.requests.lock().unwrap()[0].clone();
-    assert!(matches!(
-        &asked.subject,
-        ApprovalSubject::Call { call, .. }
-            if call.host.as_deref() == Some("web-1")
-                && call.command.as_deref() == Some("rm -rf /tmp/x")
-    ));
-
-    // Approved, it runs.
-    call(
-        &k,
-        "run_readonly",
-        json!({ "host": "web-1", "command": "rm -rf /tmp/x" }),
-    )
-    .await
-    .unwrap();
-    assert!(k.exec.commands().iter().any(|c| c == "rm -rf /tmp/x"));
-}
-
-#[tokio::test]
-async fn huge_commands_are_rejected_before_analysis() {
-    let k = std_kit();
-    // 1 MiB of glob characters: an analyzer/glob matcher must never see this.
-    let giant = format!("cat {}", "*".repeat(1024 * 1024));
-    let start = std::time::Instant::now();
-    for tool in ["run_readonly", "run", "run_many"] {
-        let args = if tool == "run_many" {
-            json!({ "tag": "web", "command": giant.clone() })
-        } else {
-            json!({ "host": "web-1", "command": giant.clone() })
-        };
-        let e = call(&k, tool, args).await.unwrap_err();
-        assert!(
-            matches!(&e, ToolError::Invalid(m) if m.contains("longer than")),
-            "{tool}: {e}"
-        );
-    }
-    assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
-    assert!(k.exec.commands().is_empty(), "nothing may run");
-}
-
-#[tokio::test]
-async fn result_events_hash_the_redacted_output() {
-    let k = std_kit();
-    k.exec.on("cat /f", "x hunter2 y", 0);
-    call(
-        &k,
-        "run_readonly",
-        json!({ "host": "web-1", "command": "cat /f" }),
-    )
-    .await
-    .unwrap();
-    let ev = k.audit.events();
-    let kinds: Vec<&str> = ev
-        .iter()
-        .map(|e| match e {
-            AiEvent::RunStarted { .. } => "start",
-            AiEvent::Call { .. } => "call",
-            AiEvent::Result { .. } => "result",
-            _ => "other",
-        })
-        .collect();
-    // start, then list of probe-free events: call before result
-    let call_ix = kinds.iter().position(|k| *k == "call").unwrap();
-    let res_ix = kinds.iter().rposition(|k| *k == "result").unwrap();
-    assert!(call_ix < res_ix);
-    let AiEvent::Result {
-        output_sha256,
-        redactions,
-        exit_code,
-        ..
-    } = &ev[res_ix]
-    else {
-        panic!()
-    };
-    assert_eq!(*exit_code, Some(0));
-    assert_eq!(redactions[0].kind, "vault-secret");
-    let expect = crate::services::ai::mcp::util::sha256_hex(
-        "x «redacted:vault-secret» y\n--stderr--\n".as_bytes(),
-    );
-    assert_eq!(output_sha256, &expect);
-}
-
-#[tokio::test]
-async fn run_many_fans_out_by_tag() {
-    let k = std_kit();
-    k.exec.on("uptime", "up 1 day", 0);
-    let v = call(&k, "run_many", json!({ "tag": "web", "command": "uptime" }))
-        .await
-        .unwrap();
-    assert_eq!(v["count"], 2);
-    assert_eq!(v["results"][0]["host"], "web-1");
-    assert_eq!(v["results"][1]["result"]["untrusted_output"], "up 1 day");
-    assert!(
-        call(
-            &k,
-            "run_many",
-            json!({ "tag": "hidden", "command": "uptime" })
-        )
-        .await
-        .is_err()
-    );
-    // A non-read-only command asks once for every host; a denial runs nothing.
-    k.broker.push(ApprovalOutcome::Denied {
-        by: "alice".into(),
-        reason: Some("not now".into()),
-    });
-    let e = call(&k, "run_many", json!({ "tag": "web", "command": "reboot" }))
-        .await
-        .unwrap_err();
-    assert!(matches!(e, ToolError::Denied(_)), "{e}");
-    assert!(!k.exec.commands().iter().any(|c| c == "reboot"));
-    assert_eq!(k.broker.count(), 1, "one request for the whole call");
-    let asked = k.broker.requests.lock().unwrap()[0].clone();
-    let hosts: Vec<&str> = match &asked.subject {
-        ApprovalSubject::Call { call, .. } => call.args["hosts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect(),
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(hosts, ["web-1", "web-2"]);
-
-    // Approved once, it runs on both hosts.
-    let v = call(&k, "run_many", json!({ "tag": "web", "command": "reboot" }))
-        .await
-        .unwrap();
-    assert_eq!(v["results"][0]["ok"], true);
-    assert_eq!(
-        k.exec.commands().iter().filter(|c| *c == "reboot").count(),
-        2
-    );
-}
-
-#[tokio::test]
-async fn jailed_hosts_run_readonly_inside_the_jail_and_certified_hosts_write_with_certs() {
-    let k = std_kit();
-    k.ctx
-        .prime_enforcement(
-            "web-1",
-            Enforcement {
-                jail: JailKind::Landlock,
-                certificates: true,
-                agent_user: true,
-            },
-        )
-        .await;
-    // In a jail the command need not be provably read-only: the jail is the boundary.
-    let v = call(
-        &k,
-        "run_readonly",
-        json!({ "host": "web-1", "command": "make report" }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(v["jailed"], true);
-    let v = call(&k, "observe", json!({ "host": "web-1", "what": "memory" })).await;
-    assert!(v.is_err()); // unparsable fake output, but it must have run jailed
-    let raw = k.exec.raw();
-    assert!(
-        raw.iter()
-            .filter(|(c, _)| c == "make report" || c.contains("free -b"))
-            .all(|(_, m)| *m == ExecMode::JailedAsAgent(JailKind::Landlock))
-    );
-
-    call(
-        &k,
-        "run",
-        json!({ "host": "web-1", "command": "touch /tmp/x" }),
-    )
-    .await
-    .unwrap();
-    assert!(
-        k.exec
-            .raw()
-            .iter()
-            .any(|(c, m)| c == "touch /tmp/x" && *m == ExecMode::Certified)
-    );
-    // Another host stays plain.
-    call(
-        &k,
-        "run",
-        json!({ "host": "web-2", "command": "touch /tmp/y" }),
-    )
-    .await
-    .unwrap();
-    assert!(
-        k.exec
-            .raw()
-            .iter()
-            .any(|(c, m)| c == "touch /tmp/y" && *m == ExecMode::Plain)
-    );
-}
+mod cases;

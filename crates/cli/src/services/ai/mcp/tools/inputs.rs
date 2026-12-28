@@ -4,6 +4,7 @@ use crate::services::ai::observe::What;
 use crate::services::ai::plan::ServiceActionArg;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -202,4 +203,106 @@ pub struct ListSnippetsArgs {
     /// Substring match across snippet name, description, body, or tags.
     #[serde(default)]
     pub query: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleListArgs {
+    /// Filter by enabled state (`true` = enabled only, `false` = disabled only).
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Filter by action kind (`snippet`, `command`, `inventory_sync`, `pqc_audit`, `vault_backup`, `tunnel_health`, `ai_summary`).
+    #[serde(default)]
+    pub action_kind: Option<String>,
+    /// Substring match across job name or description.
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleGetArgs {
+    /// Job name or UUID.
+    pub job: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleHistoryArgs {
+    /// Optional job name or UUID to filter runs.
+    #[serde(default)]
+    pub job: Option<String>,
+    /// Optional run UUID (or unique prefix) to include per-target results.
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// Maximum runs to return (default 20, max 100).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleCreateArgs {
+    /// Unique job name.
+    pub name: String,
+    /// Optional description of the job.
+    #[serde(default)]
+    pub description: String,
+    /// `cron`, `preset`, or `once`.
+    pub schedule_kind: String,
+    /// 5-field POSIX cron, preset (`every_5m`, `hourly`, `daily_0200`, ...), or RFC3339 / `+30m`.
+    pub schedule_expr: String,
+    /// `local` (default) or `utc`.
+    #[serde(default)]
+    pub timezone: Option<String>,
+    /// Tagged action object (e.g. `{"kind":"command","command":"uptime"}` or `{"kind":"pqc_audit"}`).
+    pub action: Value,
+    /// Tagged target selector (e.g. `{"kind":"all_hosts"}`, `{"kind":"tag","value":"web"}`, `{"kind":"workspace_local"}`).
+    pub target: Value,
+    /// Whether the job starts enabled (defaults to `true`).
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Allow running on production hosts (requires human approval even in `yolo` profile).
+    #[serde(default)]
+    pub allow_prod: bool,
+    /// Allow destructive snippets (requires human approval even in `yolo` profile).
+    #[serde(default)]
+    pub allow_destructive: bool,
+    /// `skip` (default), `queue`, or `cancel_previous`.
+    #[serde(default)]
+    pub concurrency_policy: Option<String>,
+    /// `skip` (default) or `run_once_on_wake`.
+    #[serde(default)]
+    pub missed_run_policy: Option<String>,
+    /// Per-run timeout in seconds (default 300).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Retry attempts on failure (default 0).
+    #[serde(default)]
+    pub max_retries: Option<u32>,
+    /// Delay between retries in seconds (default 30).
+    #[serde(default)]
+    pub retry_backoff_secs: Option<u64>,
+    /// `off` (default), `on_failure`, or `always`.
+    #[serde(default)]
+    pub ai_analysis_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleToggleArgs {
+    /// Job name or UUID.
+    pub job: String,
+    /// Desired enabled state.
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleTriggerArgs {
+    /// Job name or UUID.
+    pub job: String,
+    /// When `true`, simulate execution without making remote changes or consuming change budget.
+    #[serde(default)]
+    pub dry_run: bool,
 }

@@ -34,6 +34,12 @@ pub fn kind_word(tool: ToolName) -> &'static str {
         ToolName::OpenTunnel => "tunnel open",
         ToolName::CloseTunnel => "tunnel close",
         ToolName::ListSnippets => "snippets",
+        ToolName::ScheduleList => "schedule list",
+        ToolName::ScheduleGet => "schedule get",
+        ToolName::ScheduleHistory => "schedule logs",
+        ToolName::ScheduleCreate => "schedule new",
+        ToolName::ScheduleToggle => "schedule flip",
+        ToolName::ScheduleTrigger => "schedule run",
     }
 }
 
@@ -48,6 +54,9 @@ pub(super) fn is_read(tool: ToolName) -> bool {
             | ToolName::RunMany
             | ToolName::FetchArtifact
             | ToolName::ListSnippets
+            | ToolName::ScheduleList
+            | ToolName::ScheduleGet
+            | ToolName::ScheduleHistory
     )
 }
 

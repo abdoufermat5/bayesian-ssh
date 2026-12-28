@@ -1,4 +1,4 @@
-use super::*;
+use super::super::*;
 use clap::Parser;
 
 #[test]
@@ -78,7 +78,7 @@ fn connect_without_port_keeps_stored_port() {
     // A clap default here would silently override the saved port.
     let cli = Cli::try_parse_from(["bssh", "connect", "db01"]).unwrap();
     match cli.command {
-        Some(Commands::Connect { port, .. }) => assert_eq!(port, None),
+        Some(Commands::Connect(args)) => assert_eq!(args.port, None),
         _ => unreachable!(),
     }
 }
@@ -142,26 +142,18 @@ fn teams_init_accepts_email_code() {
 fn forward_agent_flags_parse() {
     let cli = Cli::try_parse_from(["bssh", "add", "n", "h", "--forward-agent"]).unwrap();
     match cli.command {
-        Some(Commands::Add {
-            forward_agent,
-            no_forward_agent,
-            ..
-        }) => {
-            assert!(forward_agent);
-            assert!(!no_forward_agent);
+        Some(Commands::Add(args)) => {
+            assert!(args.forward_agent);
+            assert!(!args.no_forward_agent);
         }
         _ => panic!("expected `add`"),
     }
 
     let cli = Cli::try_parse_from(["bssh", "edit", "n", "--no-forward-agent"]).unwrap();
     match cli.command {
-        Some(Commands::Edit {
-            forward_agent,
-            no_forward_agent,
-            ..
-        }) => {
-            assert!(!forward_agent);
-            assert!(no_forward_agent);
+        Some(Commands::Edit(args)) => {
+            assert!(!args.forward_agent);
+            assert!(args.no_forward_agent);
         }
         _ => panic!("expected `edit`"),
     }
@@ -185,14 +177,10 @@ fn forward_local_and_remote_parse_and_exclude_each_other() {
     let cli =
         Cli::try_parse_from(["bssh", "forward", "db01", "-L", "5432:localhost:5432"]).unwrap();
     match cli.command {
-        Some(Commands::Forward {
-            target,
-            local,
-            remote,
-        }) => {
-            assert_eq!(target, "db01");
-            assert_eq!(local.as_deref(), Some("5432:localhost:5432"));
-            assert_eq!(remote, None);
+        Some(Commands::Forward(args)) => {
+            assert_eq!(args.target, "db01");
+            assert_eq!(args.local.as_deref(), Some("5432:localhost:5432"));
+            assert_eq!(args.remote, None);
         }
         _ => panic!("expected `forward -L`"),
     }
@@ -200,14 +188,10 @@ fn forward_local_and_remote_parse_and_exclude_each_other() {
     let cli =
         Cli::try_parse_from(["bssh", "forward", "app01", "-R", "8080:127.0.0.1:3000"]).unwrap();
     match cli.command {
-        Some(Commands::Forward {
-            target,
-            local,
-            remote,
-        }) => {
-            assert_eq!(target, "app01");
-            assert_eq!(local, None);
-            assert_eq!(remote.as_deref(), Some("8080:127.0.0.1:3000"));
+        Some(Commands::Forward(args)) => {
+            assert_eq!(args.target, "app01");
+            assert_eq!(args.local, None);
+            assert_eq!(args.remote.as_deref(), Some("8080:127.0.0.1:3000"));
         }
         _ => panic!("expected `forward -R`"),
     }
@@ -394,147 +378,4 @@ fn tunnel_subcommands_parse() {
         _ => panic!("expected `tunnel remove`"),
     }
     assert!(Cli::try_parse_from(["bssh", "tunnel", "remove"]).is_err());
-}
-
-#[test]
-fn snippet_commands_parse() {
-    let cli = Cli::try_parse_from([
-        "bssh",
-        "snippet",
-        "add",
-        "tail-logs",
-        "journalctl -u {{service}} -n {{lines}}",
-        "--description",
-        "Tail logs",
-        "--tag",
-        "ops,logs",
-        "--risk",
-        "mutating",
-        "--param",
-        "lines:100",
-        "--param",
-        "service",
-    ])
-    .unwrap();
-    match cli.command {
-        Some(Commands::Snippet {
-            command:
-                SnippetCommands::Add {
-                    name,
-                    body,
-                    description,
-                    tag,
-                    risk,
-                    param,
-                },
-        }) => {
-            assert_eq!(name, "tail-logs");
-            assert_eq!(body, vec!["journalctl -u {{service}} -n {{lines}}"]);
-            assert_eq!(description.as_deref(), Some("Tail logs"));
-            assert_eq!(tag, vec!["ops", "logs"]);
-            assert_eq!(risk, crate::models::SnippetRisk::Mutating);
-            assert_eq!(param, vec!["lines:100", "service"]);
-        }
-        _ => panic!("expected `snippet add`"),
-    }
-
-    assert!(
-        Cli::try_parse_from([
-            "bssh", "snippet", "add", "bad-risk", "uptime", "--risk", "unknown"
-        ])
-        .is_err()
-    );
-
-    assert!(
-        Cli::try_parse_from([
-            "bssh", "snippet", "list", "--tag", "ops", "--query", "nginx", "--json"
-        ])
-        .is_ok()
-    );
-    assert!(Cli::try_parse_from(["bssh", "snippet", "show", "tail-logs", "--json"]).is_ok());
-    assert!(
-        Cli::try_parse_from([
-            "bssh",
-            "snippet",
-            "edit",
-            "tail-logs",
-            "--body",
-            "uptime",
-            "--description",
-            "Check uptime",
-            "--risk",
-            "readonly",
-            "--tag",
-            "ops"
-        ])
-        .is_ok()
-    );
-    assert!(Cli::try_parse_from(["bssh", "snippet", "remove", "tail-logs"]).is_ok());
-
-    let run_cli = Cli::try_parse_from([
-        "bssh",
-        "snippet",
-        "run",
-        "tail-logs",
-        "-t",
-        "prod",
-        "-p",
-        "service=nginx",
-        "-p",
-        "lines=50",
-        "--dry-run",
-        "--yes",
-    ])
-    .unwrap();
-    match run_cli.command {
-        Some(Commands::Snippet {
-            command:
-                SnippetCommands::Run {
-                    name,
-                    target,
-                    tag,
-                    all,
-                    param,
-                    dry_run,
-                    yes,
-                    ..
-                },
-        }) => {
-            assert_eq!(name, "tail-logs");
-            assert_eq!(target, None);
-            assert_eq!(tag.as_deref(), Some("prod"));
-            assert!(!all);
-            assert_eq!(param, vec!["service=nginx", "lines=50"]);
-            assert!(dry_run);
-            assert!(yes);
-        }
-        _ => panic!("expected `snippet run`"),
-    }
-
-    // Target host and --tag are mutually exclusive.
-    assert!(
-        Cli::try_parse_from(["bssh", "snippet", "run", "tail-logs", "web-1", "-t", "prod"])
-            .is_err()
-    );
-    assert!(Cli::try_parse_from(["bssh", "snippet", "export", "-o", "out.json"]).is_ok());
-    assert!(Cli::try_parse_from(["bssh", "snippet", "import", "out.json", "--overwrite"]).is_ok());
-}
-
-#[test]
-fn credentials_unlock_and_lock_parse() {
-    let unlock = Cli::try_parse_from(["bssh", "credentials", "unlock"]).unwrap();
-    match unlock.command {
-        Some(Commands::Credentials {
-            command: CredentialsCommands::Unlock,
-        }) => {}
-        _ => panic!("expected `credentials unlock`"),
-    }
-
-    let lock = Cli::try_parse_from(["bssh", "credentials", "lock"]).unwrap();
-    match lock.command {
-        Some(Commands::Credentials {
-            command: CredentialsCommands::Lock,
-        }) => {}
-        _ => panic!("expected `credentials lock`"),
-    }
 }

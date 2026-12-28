@@ -44,6 +44,7 @@ Remote Execution, Transfers & Tunnels:
   tunnel       Manage saved SSH tunnels (add, list, up, remove)
   proxy        Start a SOCKS5 dynamic proxy through an SSH connection [alias: socks]
   snippet      Manage and run reusable parameterized snippets and runbooks
+  schedule     Schedule recurring or one-shot jobs (cron, presets, sync, backups, audits)
   close        Close active SSH sessions or clean up stale ones [alias: kill]
 
 Sessions & Insights:

@@ -3,14 +3,16 @@
 use super::inputs::{
     ChangeIdArgs, CloseTunnelArgs, EditFileArgs, FetchArtifactArgs, HandoffSessionArgs, HostArgs,
     ListHostsArgs, ListSnippetsArgs, NoArgs, ObserveArgs, OpenTunnelArgs, PushFileArgs,
-    ReadFileArgs, RequestAccessArgs, RunArgs, RunManyArgs, SearchLogsArgs, ServiceArgs,
-    WaitApprovalArgs,
+    ReadFileArgs, RequestAccessArgs, RunArgs, RunManyArgs, ScheduleCreateArgs, ScheduleGetArgs,
+    ScheduleHistoryArgs, ScheduleListArgs, ScheduleToggleArgs, ScheduleTriggerArgs, SearchLogsArgs,
+    ServiceArgs, WaitApprovalArgs,
 };
 use super::names::name_str;
 use super::outputs::{
     AccessOut, ApplyOut, CloseTunnelOut, EditOut, ExecOut, FetchArtifactOut, FileOut, HandoffOut,
     HostInfoOut, HostListOut, ObserveOut, OpenTunnelOut, ProposeOut, PushFileOut, RunManyOut,
-    ServiceOut, SnippetListOut, StatusOut, UndoOut, WaitApprovalOut,
+    ScheduleCreateOut, ScheduleGetOut, ScheduleHistoryOut, ScheduleListOut, ScheduleToggleOut,
+    ScheduleTriggerOut, ServiceOut, SnippetListOut, StatusOut, UndoOut, WaitApprovalOut,
 };
 use crate::services::ai::plan::ProposeInput;
 use crate::services::ai::types::ToolName;
@@ -255,6 +257,51 @@ pub fn definitions() -> Vec<Tool> {
             ToolName::ListSnippets,
             "List saved operator command snippets and runbooks read-only (optional tag/query filter). Secrets in snippet bodies are redacted. Use existing policy-gated tools to run commands.",
             read_ann("List saved snippets", Reach::Local),
+        ),
+        def::<ScheduleListArgs, ScheduleListOut>(
+            ToolName::ScheduleList,
+            "List scheduled jobs read-only (optional enabled, action_kind, or query filter). Text fields are redacted.",
+            read_ann("List scheduled jobs", Reach::Local),
+        ),
+        def::<ScheduleGetArgs, ScheduleGetOut>(
+            ToolName::ScheduleGet,
+            "Get full details and next 5 upcoming runs for one scheduled job by name or UUID. Text fields are redacted.",
+            read_ann("Get scheduled job", Reach::Local),
+        ),
+        def::<ScheduleHistoryArgs, ScheduleHistoryOut>(
+            ToolName::ScheduleHistory,
+            "List execution history and optional per-target logs for scheduled jobs. Outputs are redacted and remote output fields are marked untrusted_*.",
+            read_ann("List schedule history", Reach::Local),
+        ),
+        def::<ScheduleCreateArgs, ScheduleCreateOut>(
+            ToolName::ScheduleCreate,
+            "Create a new scheduled job. Hidden in observe mode; rejects raw webhook URLs and secrets; requires human approval in operate/oncall (and in yolo when allow_prod or allow_destructive is true).",
+            write_ann(
+                "Create scheduled job",
+                Harm::Additive,
+                Repeat::Once,
+                Reach::Local,
+            ),
+        ),
+        def::<ScheduleToggleArgs, ScheduleToggleOut>(
+            ToolName::ScheduleToggle,
+            "Enable or disable an existing scheduled job. Hidden in observe mode and policy-gated.",
+            write_ann(
+                "Toggle scheduled job",
+                Harm::Additive,
+                Repeat::Idempotent,
+                Reach::Local,
+            ),
+        ),
+        def::<ScheduleTriggerArgs, ScheduleTriggerOut>(
+            ToolName::ScheduleTrigger,
+            "Run a scheduled job immediately or simulate it with dry_run=true. Hidden in observe mode; live triggers consume change budget and require approval in operate/oncall.",
+            write_ann(
+                "Trigger scheduled job",
+                Harm::Destructive,
+                Repeat::Once,
+                Reach::Remote,
+            ),
         ),
     ]
 }

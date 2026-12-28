@@ -1,5 +1,13 @@
 //! Result structs of the tools: the JSON shape (and schema) the agent receives.
 
+mod schedule;
+
+pub use schedule::{
+    ScheduleCreateOut, ScheduleDiagnosisOut, ScheduleGetOut, ScheduleHistoryOut,
+    ScheduleJobSummaryOut, ScheduleListOut, ScheduleRunOut, ScheduleRunTargetOut,
+    ScheduleToggleOut, ScheduleTriggerOut,
+};
+
 use crate::models::ProviderMeta;
 use schemars::JsonSchema;
 use serde::Serialize;

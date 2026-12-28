@@ -9,6 +9,10 @@ use super::names::parse_tool;
 use super::read::{observe_tool, read_file, search_logs};
 use super::run_many::run_many;
 use super::run_state::{request_access, status, wait_approval};
+use super::schedule::{
+    schedule_create, schedule_get, schedule_history, schedule_list, schedule_toggle,
+    schedule_trigger,
+};
 use super::snippets::list_snippets;
 use super::transfer::{fetch_artifact, push_file};
 use super::tunnel::{close_tunnel, open_tunnel};
@@ -135,5 +139,11 @@ async fn dispatch(ctx: &Arc<RunContext>, tool: ToolName, arguments: Value) -> To
         ToolName::OpenTunnel => open_tunnel(ctx, args(arguments)?).await,
         ToolName::CloseTunnel => close_tunnel(ctx, args(arguments)?).await,
         ToolName::ListSnippets => list_snippets(ctx, args(arguments)?).await,
+        ToolName::ScheduleList => schedule_list(ctx, args(arguments)?).await,
+        ToolName::ScheduleGet => schedule_get(ctx, args(arguments)?).await,
+        ToolName::ScheduleHistory => schedule_history(ctx, args(arguments)?).await,
+        ToolName::ScheduleCreate => schedule_create(ctx, args(arguments)?).await,
+        ToolName::ScheduleToggle => schedule_toggle(ctx, args(arguments)?).await,
+        ToolName::ScheduleTrigger => schedule_trigger(ctx, args(arguments)?).await,
     }
 }

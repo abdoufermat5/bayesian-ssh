@@ -18,6 +18,12 @@ pub(super) fn needs_host(tool: ToolName) -> bool {
             | ToolName::WaitApproval
             | ToolName::CloseTunnel
             | ToolName::ListSnippets
+            | ToolName::ScheduleList
+            | ToolName::ScheduleGet
+            | ToolName::ScheduleHistory
+            | ToolName::ScheduleCreate
+            | ToolName::ScheduleToggle
+            | ToolName::ScheduleTrigger
     )
 }
 

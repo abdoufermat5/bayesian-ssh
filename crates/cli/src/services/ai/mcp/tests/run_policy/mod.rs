@@ -1,13 +1,22 @@
 //! Policy decisions, approvals, budgets, the circuit breaker and run state.
 
 use super::support::{call, hosts, std_kit};
-use crate::services::ai::mcp::context::ToolError;
-use crate::services::ai::mcp::testkit::{FakeEngine, allow_all, ask_writes, kit, policy};
+use crate::config::AppConfig;
+use crate::database::Database;
+use crate::services::ai::mcp::context::{RunContext, RunDeps, StaticHosts, ToolError};
+use crate::services::ai::mcp::server::McpElicitor;
+use crate::services::ai::mcp::testkit::{
+    FakeAudit, FakeBroker, FakeEngine, FakeExecutor, FakeFiles, FakeTunnelOpener, MaskRedactor,
+    SimpleAnalyzer, allow_all, ask_writes, kit, policy,
+};
 use crate::services::ai::mcp::tools;
+use crate::services::ai::policy::{DefaultPolicyEngine, builtin_profile};
+use crate::services::ai::store::AiStore;
 use crate::services::ai::types::{
     AiEvent, ApprovalOutcome, ApprovalSubject, Decision, Profile, Tier,
 };
 use serde_json::json;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn run_asks_and_honours_the_answer() {
@@ -337,6 +346,9 @@ fn observe_profile_advertises_no_change_tools() {
         "undo",
         "open_tunnel",
         "close_tunnel",
+        "schedule_create",
+        "schedule_toggle",
+        "schedule_trigger",
     ] {
         assert!(!names.iter().any(|n| n == hidden), "{hidden} advertised");
     }
@@ -348,6 +360,9 @@ fn observe_profile_advertises_no_change_tools() {
         "handoff_session",
         "fetch_artifact",
         "list_snippets",
+        "schedule_list",
+        "schedule_get",
+        "schedule_history",
     ] {
         assert!(names.iter().any(|n| n == kept), "{kept} missing");
     }
@@ -359,139 +374,4 @@ fn observe_profile_advertises_no_change_tools() {
     assert!(names.iter().any(|n| n == "run"));
 }
 
-#[tokio::test]
-async fn run_ttl_ends_the_run() {
-    let mut p = policy();
-    p.budgets.run_ttl = "1s".into();
-    let k = kit(p, allow_all(), hosts());
-    call(&k, "status", json!({})).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-    let e = call(&k, "list_hosts", json!({})).await.unwrap_err();
-    assert!(
-        matches!(&e, ToolError::Denied(m) if m.contains("expired")),
-        "{e}"
-    );
-    assert!(
-        k.audit
-            .events()
-            .iter()
-            .any(|e| matches!(e, AiEvent::RunEnded { .. }))
-    );
-}
-
-#[tokio::test]
-async fn stop_flag_blocks_everything() {
-    let k = std_kit();
-    k.ctx.stop("stopped by test");
-    assert!(matches!(
-        call(&k, "list_hosts", json!({})).await,
-        Err(ToolError::Denied(_))
-    ));
-    k.ctx.stopped().await; // resolves immediately
-}
-
-#[tokio::test]
-async fn request_access_widens_scope_after_approval() {
-    let k = kit(policy(), ask_writes(), hosts());
-    let args = json!({ "scope": { "hosts": ["vault-1"] }, "reason": "check the vault", "duration": "30m" });
-    k.broker.push(ApprovalOutcome::Denied {
-        by: "alice".into(),
-        reason: None,
-    });
-    assert!(call(&k, "request_access", args.clone()).await.is_err());
-    assert!(
-        call(&k, "host_info", json!({ "host": "vault-1" }))
-            .await
-            .is_err()
-    );
-
-    let v = call(&k, "request_access", args).await.unwrap();
-    assert_eq!(v["status"], "granted");
-    assert_eq!(v["expires_in_secs"], 1800);
-    let req = k.broker.requests.lock().unwrap().last().unwrap().clone();
-    assert!(matches!(req.subject, ApprovalSubject::Access { .. }));
-    let v = call(&k, "list_hosts", json!({})).await.unwrap();
-    assert_eq!(v["count"], 3);
-    let s = call(&k, "status", json!({})).await.unwrap();
-    assert_eq!(s["access_grants"].as_array().unwrap().len(), 1);
-    assert!(
-        call(
-            &k,
-            "request_access",
-            json!({ "scope": {}, "reason": "x", "duration": "1h" })
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        call(
-            &k,
-            "request_access",
-            json!({ "scope": { "tags": ["a"] }, "reason": "x", "duration": "99h" })
-        )
-        .await
-        .is_err()
-    );
-}
-
-#[tokio::test]
-async fn status_reports_budgets() {
-    let k = std_kit();
-    let s = call(&k, "status", json!({})).await.unwrap();
-    assert_eq!(s["client"], "test-client 1.0");
-    assert_eq!(s["budgets"]["changes_left"], 10);
-    assert_eq!(s["stopped"], false);
-    assert!(s["changes"].as_array().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn bad_arguments_are_invalid_requests() {
-    let k = std_kit();
-    for (tool, args) in [
-        ("observe", json!({ "host": "web-1" })),
-        (
-            "run",
-            json!({ "host": "web-1", "command": "ls", "extra": 1 }),
-        ),
-        ("nope", json!({})),
-    ] {
-        assert!(
-            matches!(call(&k, tool, args).await, Err(ToolError::Invalid(_))),
-            "{tool}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn yolo_runs_unjailed_unknown_reads_without_asking() {
-    let mut p = policy();
-    p.profile = Profile::Yolo;
-    let k = kit(p, allow_all(), hosts());
-    k.exec.on("pct exec", "ok", 0);
-
-    // Not provably read-only, no jail: other profiles ask, yolo does not.
-    call(
-        &k,
-        "run_readonly",
-        json!({ "host": "web-1", "command": "pct exec 190 -- uptime" }),
-    )
-    .await
-    .unwrap();
-    let v = call(
-        &k,
-        "run_many",
-        json!({ "tag": "web", "command": "pct exec 190 -- uptime" }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(v["count"], 2);
-    assert_eq!(k.broker.count(), 0, "yolo must not ask a human");
-    assert_eq!(
-        k.exec
-            .commands()
-            .iter()
-            .filter(|c| c.as_str() == "pct exec 190 -- uptime")
-            .count(),
-        3
-    );
-}
+mod cases;

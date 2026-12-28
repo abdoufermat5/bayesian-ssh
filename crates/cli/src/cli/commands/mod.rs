@@ -31,6 +31,7 @@ pub mod proxy;
 pub mod remove;
 pub mod replay;
 pub mod restore;
+pub mod schedule;
 pub mod show;
 pub mod snippet;
 pub mod source;

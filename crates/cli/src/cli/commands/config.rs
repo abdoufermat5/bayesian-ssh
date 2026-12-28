@@ -204,13 +204,9 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Some(Commands::Config {
-                update_auto_check,
-                update_channel,
-                ..
-            }) => {
-                assert_eq!(update_auto_check, Some(false));
-                assert_eq!(update_channel.as_deref(), Some("prerelease"));
+            Some(Commands::Config(args)) => {
+                assert_eq!(args.update_auto_check, Some(false));
+                assert_eq!(args.update_channel.as_deref(), Some("prerelease"));
             }
             _ => panic!("expected Commands::Config"),
         }
@@ -225,13 +221,9 @@ mod tests {
         ])
         .unwrap();
         match stable.command {
-            Some(Commands::Config {
-                update_auto_check,
-                update_channel,
-                ..
-            }) => {
-                assert_eq!(update_auto_check, Some(true));
-                assert_eq!(update_channel.as_deref(), Some("stable"));
+            Some(Commands::Config(args)) => {
+                assert_eq!(args.update_auto_check, Some(true));
+                assert_eq!(args.update_channel.as_deref(), Some("stable"));
             }
             _ => panic!("expected Commands::Config"),
         }
