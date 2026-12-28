@@ -2,23 +2,21 @@
 # Enforce source file length limits across the repository.
 #
 # Policy:
-#   - New / unlisted source files must be <= 600 lines.
-#   - No source file may exceed the hard ceiling of 1000 lines.
-#   - Legacy files between 601 and 1000 lines are tracked in
-#     scripts/file-length-baseline.txt and may only shrink (ratchet down).
+#   - Every source file must be <= 500 lines (hard ceiling, no grandfathered baseline).
+#   - scripts/file-length-baseline.txt is kept empty (0 grandfathered entries).
 #
 # Usage:
 #   ./scripts/check-file-length.sh           # Verify all source files
 #   ./scripts/check-file-length.sh --update  # Ratchet baseline down (never raises limits)
-#   ./scripts/check-file-length.sh --init    # Regenerate baseline from current 601-1000 line files
+#   ./scripts/check-file-length.sh --init    # Regenerate baseline from any files over MAX_LINES (must be empty at hard ceiling)
 #
 # Run by CI and by the pre-push hook in .githooks/.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-readonly MAX_LINES=600
-readonly HARD_MAX_LINES=1000
+readonly MAX_LINES=500
+readonly HARD_MAX_LINES=500
 readonly BASELINE_FILE="scripts/file-length-baseline.txt"
 
 mode="check"
@@ -88,7 +86,7 @@ if [ "$mode" = "init" ]; then
             printf '%s\n' "${entries[@]}" | sort -k2,2
         fi
     } > "$BASELINE_FILE"
-    echo "file-length: initialized ${BASELINE_FILE} with ${#entries[@]} entries (601-${HARD_MAX_LINES} lines)"
+    echo "file-length: initialized ${BASELINE_FILE} with ${#entries[@]} entries (hard ceiling ${HARD_MAX_LINES} lines)"
     exit 0
 fi
 
