@@ -1,19 +1,45 @@
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use alacritty_terminal::Term;
-use alacritty_terminal::event::VoidListener;
-use alacritty_terminal::term::Config;
+use alacritty_terminal::term::{Config, Osc52};
 use alacritty_terminal::vte::ansi::Processor;
 use anyhow::{Context, Result, anyhow};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use uuid::Uuid;
 
-use super::{PtyHandle, SessionManager, SessionState, TermSize};
+use super::listener::SessionEventListener;
+use super::{
+    MAX_SCROLLBACK_LINES, MIN_SCROLLBACK_LINES, PtyHandle, SessionManager, SessionState, TermSize,
+};
 use crate::events::{CoreEvent, PqcBadge};
 use crate::osc::OscTracker;
 
 impl SessionManager {
+    pub fn set_scrollback_lines(&self, lines: u32) {
+        let clamped = (lines as usize).clamp(MIN_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.default_scrollback = clamped;
+    }
+
+    fn current_scrollback_config(&self) -> Config {
+        let scrolling_history = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .default_scrollback;
+        Config {
+            scrolling_history,
+            // Forward OSC 52 reads as CoreEvent::TerminalClipboardReadRequest so the UI can gate them.
+            osc52: Osc52::CopyPaste,
+            ..Config::default()
+        }
+    }
+
     pub fn open_local_shell(&self, title: String, cols: u16, rows: u16) -> Result<Uuid> {
         let safe_cols = cols.max(20);
         let safe_rows = rows.max(5);
@@ -58,6 +84,8 @@ impl SessionManager {
             columns: safe_cols as usize,
             screen_lines: safe_rows as usize,
         };
+        let side_effects = Arc::new(Mutex::new(Vec::new()));
+        let config = self.current_scrollback_config();
         let state = SessionState {
             id,
             title,
@@ -69,7 +97,12 @@ impl SessionManager {
             is_prod: false,
             popped_out: false,
             mux_attached: false,
-            term: Term::new(Config::default(), &size, VoidListener),
+            term: Term::new(
+                config,
+                &size,
+                SessionEventListener::new(Arc::clone(&side_effects)),
+            ),
+            side_effects,
             parser: Processor::new(),
             osc: OscTracker::new(),
             pty: Some(PtyHandle {
@@ -129,7 +162,8 @@ impl SessionManager {
         Ok(id)
     }
 
-    /// Spawns a local PTY running `ssh` to a remote target (`user@host`, optional port).
+    /// Spawns a local PTY running `ssh` to a remote target (`user@host`, optional port,
+    /// jump host, and interactive remote command executed with `-t`).
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors open_virtual_session parameters for direct SSH launch"
@@ -141,6 +175,7 @@ impl SessionManager {
         ssh_destination: &str,
         port: Option<u16>,
         jump_host: Option<&str>,
+        remote_command: Option<&str>,
         pqc: PqcBadge,
         is_prod: bool,
         cols: u16,
@@ -161,6 +196,10 @@ impl SessionManager {
         let mut cmd = CommandBuilder::new("ssh");
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        let remote_cmd = remote_command.map(str::trim).filter(|c| !c.is_empty());
+        if remote_cmd.is_some() {
+            cmd.arg("-t");
+        }
         if let Some(p) = port {
             cmd.arg("-p");
             cmd.arg(p.to_string());
@@ -170,6 +209,9 @@ impl SessionManager {
             cmd.arg(jump);
         }
         cmd.arg(ssh_destination);
+        if let Some(rc) = remote_cmd {
+            cmd.arg(rc);
+        }
 
         let child = pair
             .slave
@@ -191,6 +233,8 @@ impl SessionManager {
             columns: safe_cols as usize,
             screen_lines: safe_rows as usize,
         };
+        let side_effects = Arc::new(Mutex::new(Vec::new()));
+        let config = self.current_scrollback_config();
         let state = SessionState {
             id,
             title,
@@ -200,7 +244,12 @@ impl SessionManager {
             is_prod,
             popped_out: false,
             mux_attached: false,
-            term: Term::new(Config::default(), &size, VoidListener),
+            term: Term::new(
+                config,
+                &size,
+                SessionEventListener::new(Arc::clone(&side_effects)),
+            ),
+            side_effects,
             parser: Processor::new(),
             osc: OscTracker::new(),
             pty: Some(PtyHandle {
@@ -279,6 +328,8 @@ impl SessionManager {
             columns: cols.max(20) as usize,
             screen_lines: rows.max(5) as usize,
         };
+        let side_effects = Arc::new(Mutex::new(Vec::new()));
+        let config = self.current_scrollback_config();
         let mut state = SessionState {
             id,
             title,
@@ -288,7 +339,12 @@ impl SessionManager {
             is_prod,
             popped_out: false,
             mux_attached: true,
-            term: Term::new(Config::default(), &size, VoidListener),
+            term: Term::new(
+                config,
+                &size,
+                SessionEventListener::new(Arc::clone(&side_effects)),
+            ),
+            side_effects,
             parser: Processor::new(),
             osc: OscTracker::new(),
             pty: None,

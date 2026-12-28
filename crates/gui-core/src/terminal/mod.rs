@@ -1,25 +1,69 @@
 mod grid;
+mod hyperlinks;
+mod listener;
 mod pty;
 #[cfg(test)]
 mod tests;
+
+pub use hyperlinks::detect_row_urls;
 
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::Term;
-use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::vte::ansi::Processor;
 use portable_pty::{Child, MasterPty};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use self::listener::{SessionEventListener, TermSideEffect};
 use crate::events::EventBus;
 use crate::events::PqcBadge;
 use crate::osc::{CommandBlock, OscProgress, OscTracker};
 use crate::recorder::LiveSessionRecorder;
 use crate::theme::{RgbaColor, ThemePalette};
+
+pub(super) const DEFAULT_SCROLLBACK_LINES: usize = 5_000;
+pub(super) const MIN_SCROLLBACK_LINES: usize = 100;
+pub(super) const MAX_SCROLLBACK_LINES: usize = 100_000;
+
+/// Grid-absolute coordinate (`line` may be negative inside scrollback history).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GridPoint {
+    pub line: i32,
+    pub col: usize,
+}
+
+/// A search match within the terminal grid or scrollback history (`start_col..end_col` half-open).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSearchMatch {
+    pub line: i32,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+/// Snapshot of active terminal emulation modes relevant to input and rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerminalModeFlags {
+    pub bracketed_paste: bool,
+    pub app_cursor: bool,
+    pub mouse_mode: bool,
+    pub sgr_mouse: bool,
+    pub alt_screen: bool,
+    pub show_cursor: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerminalCursorShape {
+    #[default]
+    Block,
+    Beam,
+    Underline,
+    HollowBlock,
+    Hidden,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalSessionSummary {
@@ -36,7 +80,7 @@ pub struct TerminalSessionSummary {
     pub last_error_block: Option<CommandBlock>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalCellSnapshot {
     pub ch: char,
     pub fg: RgbaColor,
@@ -44,6 +88,10 @@ pub struct TerminalCellSnapshot {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub dim: bool,
+    pub strikeout: bool,
+    pub wide_spacer: bool,
+    pub hyperlink: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +100,11 @@ pub struct TerminalGridSnapshot {
     pub rows: usize,
     pub cursor_col: usize,
     pub cursor_row: usize,
+    pub display_offset: usize,
+    pub history_size: usize,
+    pub show_cursor: bool,
+    pub cursor_shape: TerminalCursorShape,
+    pub modes: TerminalModeFlags,
     pub lines: Vec<Vec<TerminalCellSnapshot>>,
 }
 
@@ -98,7 +151,8 @@ pub(super) struct SessionState {
     pub(super) is_prod: bool,
     pub(super) popped_out: bool,
     pub(super) mux_attached: bool,
-    pub(super) term: Term<VoidListener>,
+    pub(super) term: Term<SessionEventListener>,
+    pub(super) side_effects: Arc<Mutex<Vec<TermSideEffect>>>,
     pub(super) parser: Processor,
     pub(super) osc: OscTracker,
     pub(super) pty: Option<PtyHandle>,
@@ -111,6 +165,7 @@ pub(super) struct ManagerInner {
     pub(super) order: Vec<Uuid>,
     pub(super) sessions: HashMap<Uuid, SessionState>,
     pub(super) recorder: LiveSessionRecorder,
+    pub(super) default_scrollback: usize,
 }
 
 #[derive(Clone)]
@@ -126,6 +181,7 @@ impl SessionManager {
                 order: Vec::new(),
                 sessions: HashMap::new(),
                 recorder: LiveSessionRecorder::new(),
+                default_scrollback: DEFAULT_SCROLLBACK_LINES,
             })),
         }
     }

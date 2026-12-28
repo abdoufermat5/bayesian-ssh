@@ -116,6 +116,24 @@ pub enum CoreEvent {
         level: ToastLevel,
         message: String,
     },
+    /// Terminal emitted an OSC 52 clipboard write request.
+    TerminalClipboardWrite {
+        session_id: Uuid,
+        text: String,
+    },
+    /// Terminal emitted an OSC 52 clipboard read request.
+    TerminalClipboardReadRequest {
+        session_id: Uuid,
+    },
+    /// Terminal updated its dynamic window/pane title via OSC 0/2.
+    TerminalTitleChanged {
+        session_id: Uuid,
+        title: String,
+    },
+    /// Terminal received a BEL (`0x07`) control character.
+    TerminalBell {
+        session_id: Uuid,
+    },
 }
 
 #[derive(Clone)]

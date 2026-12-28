@@ -47,15 +47,17 @@ pub use pair_ops::{PairOpsSession, PairOpsState, PairPeer, PeerRole};
 pub use recorder::LiveSessionRecorder;
 pub use replay_player::{ReplayMarker, ReplayPlayer};
 pub use settings_store::{
-    DefaultMuxMode, DockItemId, EnabledModules, PersistedGuiSettings, PqcPolicySetting,
-    TerminalBehaviorConfig, UpdateChannelSetting, WorkspacePreset,
+    CursorStyleSetting, DefaultMuxMode, DockItemId, EnabledModules, Osc52Policy,
+    PersistedGuiSettings, PqcPolicySetting, RightClickAction, TerminalBehaviorConfig,
+    UpdateChannelSetting, WorkspacePreset,
 };
 pub use sftp::{
     RemoteSftpEntry, RemoteSftpSnapshot, RemoteSftpState, TransferDirection, TransferJob,
     TransferStatus,
 };
 pub use terminal::{
-    SessionManager, TerminalCellSnapshot, TerminalGridSnapshot, TerminalSessionSummary,
+    GridPoint, SessionManager, TerminalCellSnapshot, TerminalCursorShape, TerminalGridSnapshot,
+    TerminalModeFlags, TerminalSearchMatch, TerminalSessionSummary,
 };
 pub use theme::{GpuEffectsConfig, RgbaColor, ThemeId, ThemePalette};
 pub use topology::{EdgeKind, NodeKind, TopologyEdge, TopologyGraph, TopologyNode};

@@ -172,7 +172,100 @@ impl EnabledModules {
     }
 }
 
-/// Persisted terminal interaction and safety preferences.
+/// Action performed when right-clicking inside a terminal pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RightClickAction {
+    #[default]
+    ContextMenu,
+    Paste,
+    SmartCopyOrPaste,
+}
+
+impl RightClickAction {
+    /// All selectable right-click actions in display order.
+    pub const ALL: [Self; 3] = [Self::ContextMenu, Self::Paste, Self::SmartCopyOrPaste];
+
+    /// Short display label for settings controls.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ContextMenu => "Context Menu",
+            Self::Paste => "Paste",
+            Self::SmartCopyOrPaste => "Smart Copy / Paste",
+        }
+    }
+
+    /// Brief explanatory summary describing this right-click behavior.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::ContextMenu => "Open the terminal context menu on right-click.",
+            Self::Paste => "Paste clipboard contents directly on right-click.",
+            Self::SmartCopyOrPaste => {
+                "Copy active selection on right-click, or paste when nothing is selected."
+            }
+        }
+    }
+}
+
+/// Security policy governing OSC 52 clipboard escape sequences from terminal sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Osc52Policy {
+    Off,
+    #[default]
+    CopyOnly,
+    Prompt,
+}
+
+impl Osc52Policy {
+    /// All selectable OSC 52 clipboard policies in display order.
+    pub const ALL: [Self; 3] = [Self::Off, Self::CopyOnly, Self::Prompt];
+
+    /// Short display label for settings controls.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::CopyOnly => "Copy Only",
+            Self::Prompt => "Prompt",
+        }
+    }
+
+    /// Brief explanatory summary describing this OSC 52 policy.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Off => "Ignore all OSC 52 clipboard write and read requests.",
+            Self::CopyOnly => {
+                "Allow remote programs to write to the clipboard; block clipboard reads."
+            }
+            Self::Prompt => {
+                "Allow clipboard writes and prompt before granting clipboard read requests."
+            }
+        }
+    }
+}
+
+/// Visual cursor shape rendered inside terminal panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CursorStyleSetting {
+    #[default]
+    Block,
+    Beam,
+    Underline,
+}
+
+impl CursorStyleSetting {
+    /// All selectable terminal cursor shapes in display order.
+    pub const ALL: [Self; 3] = [Self::Block, Self::Beam, Self::Underline];
+
+    /// Short display label for settings controls.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Block => "Block",
+            Self::Beam => "Beam",
+            Self::Underline => "Underline",
+        }
+    }
+}
+
+/// Persisted terminal interaction, appearance, and safety preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalBehaviorConfig {
@@ -181,6 +274,17 @@ pub struct TerminalBehaviorConfig {
     pub confirm_multiline_paste: bool,
     pub auto_record_sessions: bool,
     pub confirm_destructive_actions: bool,
+    pub right_click_action: RightClickAction,
+    pub middle_click_paste: bool,
+    pub smart_ctrl_c_v: bool,
+    pub clear_selection_on_copy: bool,
+    pub trim_trailing_newline_on_paste: bool,
+    pub osc52_policy: Osc52Policy,
+    pub scroll_to_bottom_on_input: bool,
+    pub visual_bell: bool,
+    pub font_family: String,
+    pub cursor_style: CursorStyleSetting,
+    pub cursor_blink: bool,
 }
 
 impl Default for TerminalBehaviorConfig {
@@ -191,6 +295,17 @@ impl Default for TerminalBehaviorConfig {
             confirm_multiline_paste: true,
             auto_record_sessions: false,
             confirm_destructive_actions: true,
+            right_click_action: RightClickAction::ContextMenu,
+            middle_click_paste: true,
+            smart_ctrl_c_v: false,
+            clear_selection_on_copy: false,
+            trim_trailing_newline_on_paste: false,
+            osc52_policy: Osc52Policy::CopyOnly,
+            scroll_to_bottom_on_input: true,
+            visual_bell: true,
+            font_family: "JetBrains Mono".to_string(),
+            cursor_style: CursorStyleSetting::Block,
+            cursor_blink: true,
         }
     }
 }
@@ -277,11 +392,93 @@ mod tests {
         assert!(term.confirm_multiline_paste);
         assert!(!term.auto_record_sessions);
         assert!(term.confirm_destructive_actions);
+        assert_eq!(term.right_click_action, RightClickAction::ContextMenu);
+        assert!(term.middle_click_paste);
+        assert!(!term.smart_ctrl_c_v);
+        assert!(!term.clear_selection_on_copy);
+        assert!(!term.trim_trailing_newline_on_paste);
+        assert_eq!(term.osc52_policy, Osc52Policy::CopyOnly);
+        assert!(term.scroll_to_bottom_on_input);
+        assert!(term.visual_bell);
+        assert_eq!(term.font_family, "JetBrains Mono");
+        assert_eq!(term.cursor_style, CursorStyleSetting::Block);
+        assert!(term.cursor_blink);
 
         assert_eq!(WorkspacePreset::ALL.len(), 3);
         for preset in WorkspacePreset::ALL {
             assert!(!preset.label().is_empty());
             assert!(!preset.description().is_empty());
         }
+    }
+
+    #[test]
+    fn terminal_behavior_enum_metadata_and_defaults() {
+        assert_eq!(RightClickAction::default(), RightClickAction::ContextMenu);
+        assert_eq!(
+            RightClickAction::ALL,
+            [
+                RightClickAction::ContextMenu,
+                RightClickAction::Paste,
+                RightClickAction::SmartCopyOrPaste,
+            ]
+        );
+        for action in RightClickAction::ALL {
+            assert!(!action.label().is_empty());
+            assert!(!action.summary().is_empty());
+        }
+
+        assert_eq!(Osc52Policy::default(), Osc52Policy::CopyOnly);
+        assert_eq!(
+            Osc52Policy::ALL,
+            [Osc52Policy::Off, Osc52Policy::CopyOnly, Osc52Policy::Prompt]
+        );
+        for policy in Osc52Policy::ALL {
+            assert!(!policy.label().is_empty());
+            assert!(!policy.summary().is_empty());
+        }
+
+        assert_eq!(CursorStyleSetting::default(), CursorStyleSetting::Block);
+        assert_eq!(
+            CursorStyleSetting::ALL,
+            [
+                CursorStyleSetting::Block,
+                CursorStyleSetting::Beam,
+                CursorStyleSetting::Underline,
+            ]
+        );
+        for style in CursorStyleSetting::ALL {
+            assert!(!style.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn legacy_terminal_behavior_json_deserializes_with_new_defaults() {
+        let legacy_json = r#"{
+            "scrollback_lines": 12000,
+            "copy_on_select": true,
+            "confirm_multiline_paste": false,
+            "auto_record_sessions": true,
+            "confirm_destructive_actions": false
+        }"#;
+        let parsed: TerminalBehaviorConfig =
+            serde_json::from_str(legacy_json).expect("legacy TerminalBehaviorConfig JSON");
+
+        assert_eq!(parsed.scrollback_lines, 12_000);
+        assert!(parsed.copy_on_select);
+        assert!(!parsed.confirm_multiline_paste);
+        assert!(parsed.auto_record_sessions);
+        assert!(!parsed.confirm_destructive_actions);
+
+        assert_eq!(parsed.right_click_action, RightClickAction::ContextMenu);
+        assert!(parsed.middle_click_paste);
+        assert!(!parsed.smart_ctrl_c_v);
+        assert!(!parsed.clear_selection_on_copy);
+        assert!(!parsed.trim_trailing_newline_on_paste);
+        assert_eq!(parsed.osc52_policy, Osc52Policy::CopyOnly);
+        assert!(parsed.scroll_to_bottom_on_input);
+        assert!(parsed.visual_bell);
+        assert_eq!(parsed.font_family, "JetBrains Mono");
+        assert_eq!(parsed.cursor_style, CursorStyleSetting::Block);
+        assert!(parsed.cursor_blink);
     }
 }

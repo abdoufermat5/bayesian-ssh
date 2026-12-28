@@ -284,6 +284,7 @@ impl AppCore {
         let theme = settings.theme;
         let effects = settings.effects.clone();
         let sessions = SessionManager::new(bus.clone());
+        sessions.set_scrollback_lines(settings.terminal.scrollback_lines);
         let recorder = LiveSessionRecorder::new();
         sessions.set_recorder(recorder.clone());
         let remote_sftp = RemoteSftpState::new(bus.clone());

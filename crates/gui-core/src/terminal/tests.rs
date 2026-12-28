@@ -24,6 +24,8 @@ fn virtual_session_renders_ansi_resizes_and_tracks_osc133() {
     assert_eq!(snap.rows, 24);
     assert_eq!(snap.lines[0][0].ch, 'R');
     assert!(snap.lines[0][0].bold);
+    assert!(snap.show_cursor);
+    assert_eq!(snap.cursor_shape, TerminalCursorShape::Block);
     assert_eq!(snap.lines[0][4].ch, 'Y');
 
     mgr.feed_output(
@@ -126,6 +128,325 @@ fn snapshot_grid_shared_reuses_arc_and_invalidates_on_mutations() {
         .expect("snap after resize");
     assert!(!Arc::ptr_eq(&snap_after_output, &snap_after_resize));
     assert_eq!((snap_after_resize.cols, snap_after_resize.rows), (100, 30));
+}
+
+#[test]
+fn listener_handles_osc52_title_bell_and_da_pty_write() {
+    use alacritty_terminal::event::{Event, EventListener};
+
+    let queue = Arc::new(Mutex::new(Vec::new()));
+    let listener = SessionEventListener::new(Arc::clone(&queue));
+    listener.send_event(Event::PtyWrite("\x1b[?6c".into()));
+    listener.send_event(Event::Bell);
+    let direct = queue.lock().expect("queue lock").clone();
+    assert_eq!(
+        direct,
+        vec![
+            TermSideEffect::PtyWrite("\x1b[?6c".into()),
+            TermSideEffect::Bell,
+        ]
+    );
+
+    let bus = EventBus::new();
+    let mut rx = bus.subscribe();
+    let mgr = SessionManager::new(bus);
+    let id = mgr.open_virtual_session(
+        "initial".into(),
+        "local://shell".into(),
+        PqcBadge::Unknown,
+        false,
+        80,
+        24,
+        "",
+    );
+
+    // Trigger OSC 52 store ("hello"), OSC 52 load, OSC 0 title, bell, and DA1 query.
+    mgr.feed_output(
+        id,
+        b"\x1b]52;c;aGVsbG8=\x07\x1b]52;c;?\x07\x1b]0;prod-shell\x07\x07\x1b[c",
+    );
+
+    let mut saw_clip_write = false;
+    let mut saw_clip_read = false;
+    let mut saw_title = false;
+    let mut saw_bell = false;
+    let mut output_events = 0usize;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            CoreEvent::TerminalClipboardWrite { session_id, text } if session_id == id => {
+                assert_eq!(text, "hello");
+                saw_clip_write = true;
+            }
+            CoreEvent::TerminalClipboardReadRequest { session_id } if session_id == id => {
+                saw_clip_read = true;
+            }
+            CoreEvent::TerminalTitleChanged { session_id, title } if session_id == id => {
+                assert_eq!(title, "prod-shell");
+                saw_title = true;
+            }
+            CoreEvent::TerminalBell { session_id } if session_id == id => {
+                saw_bell = true;
+            }
+            CoreEvent::SessionOutput { session_id, .. } if session_id == id => {
+                output_events += 1;
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_clip_write, "expected OSC 52 clipboard write event");
+    assert!(saw_clip_read, "expected OSC 52 clipboard read request");
+    assert!(saw_title, "expected title changed event");
+    assert!(saw_bell, "expected bell event");
+    // One SessionOutput for the original feed plus one for DA1 PtyWrite echo on virtual session.
+    assert!(
+        output_events >= 2,
+        "expected DA query PtyWrite to round-trip via write_input, got {output_events} output events"
+    );
+
+    let summary = mgr.list_sessions();
+    assert_eq!(summary[0].title, "prod-shell");
+}
+
+#[test]
+fn scrollback_config_clamping_and_clear_scrollback() {
+    let bus = EventBus::new();
+    let mgr = SessionManager::new(bus);
+
+    // Clamped to MIN_SCROLLBACK_LINES (100).
+    mgr.set_scrollback_lines(10);
+    let mut banner = String::new();
+    for i in 0..180 {
+        banner.push_str(&format!("hist-{i:03}\r\n"));
+    }
+    let id = mgr.open_virtual_session(
+        "sb-test".into(),
+        "local://shell".into(),
+        PqcBadge::Unknown,
+        false,
+        40,
+        5,
+        &banner,
+    );
+
+    let palette = ThemeId::AetherNight.palette();
+    let snap = mgr.snapshot_grid(id, &palette).expect("snapshot");
+    assert_eq!(snap.history_size, MIN_SCROLLBACK_LINES);
+
+    mgr.scroll_to_top(id);
+    let top_snap = mgr.snapshot_grid(id, &palette).expect("top snapshot");
+    assert_eq!(top_snap.display_offset, MIN_SCROLLBACK_LINES);
+
+    mgr.clear_scrollback(id);
+    let cleared = mgr.snapshot_grid(id, &palette).expect("cleared snapshot");
+    assert_eq!(cleared.history_size, 0);
+    assert_eq!(cleared.display_offset, 0);
+}
+
+#[test]
+fn grid_selection_and_coordinates_across_scroll_offsets() {
+    let bus = EventBus::new();
+    let mgr = SessionManager::new(bus);
+    // open_virtual_session clamps rows to at least 5; 7 lines -> 2 history (-2, -1) + 5 screen (0..=4).
+    let id = mgr.open_virtual_session(
+        "sel-test".into(),
+        "local://shell".into(),
+        PqcBadge::Unknown,
+        false,
+        40,
+        5,
+        "row-0\r\nrow-1\r\nrow-2\r\nrow-3\r\nrow-4\r\nrow-5\r\nrow-6",
+    );
+
+    // Active viewport shows row-2..row-6 (grid lines 0..4). History has row-0 (-2), row-1 (-1).
+    let (all_start, all_end) = mgr.select_all_range(id).expect("select all range");
+    assert_eq!(all_start, GridPoint { line: -2, col: 0 });
+    assert_eq!(all_end, GridPoint { line: 4, col: 39 });
+    assert_eq!(
+        mgr.extract_text_grid(id, all_start, all_end),
+        "row-0\nrow-1\nrow-2\nrow-3\nrow-4\nrow-5\nrow-6"
+    );
+
+    // Reversed endpoints produce the same text.
+    assert_eq!(
+        mgr.extract_text_grid(
+            id,
+            GridPoint { line: 1, col: 4 },
+            GridPoint { line: -2, col: 0 }
+        ),
+        "row-0\nrow-1\nrow-2\nrow-3"
+    );
+
+    // Round-trip viewport <-> grid coordinates while scrolled.
+    assert_eq!(
+        mgr.grid_point_to_viewport(id, GridPoint { line: -1, col: 2 }),
+        None
+    );
+    mgr.scroll_to_offset(id, 2);
+    assert_eq!(
+        mgr.viewport_to_grid_point(id, 2, 1),
+        Some(GridPoint { line: -1, col: 2 })
+    );
+    assert_eq!(
+        mgr.grid_point_to_viewport(id, GridPoint { line: -1, col: 2 }),
+        Some((2, 1))
+    );
+
+    mgr.scroll_to_bottom(id);
+    assert_eq!(
+        mgr.viewport_to_grid_point(id, 0, 0),
+        Some(GridPoint { line: 0, col: 0 })
+    );
+}
+
+#[test]
+fn search_scrollback_literal_case_and_regex() {
+    let bus = EventBus::new();
+    let mgr = SessionManager::new(bus);
+    // open_virtual_session clamps rows to at least 5; 7 lines -> 2 history (-2, -1) + 5 screen (0..=4).
+    let id = mgr.open_virtual_session(
+        "search-test".into(),
+        "local://shell".into(),
+        PqcBadge::Unknown,
+        false,
+        40,
+        5,
+        "Alpha boot\r\nerror 404\r\nERROR 500\r\nok fine\r\nalpha end\r\ntail 1\r\ntail 2",
+    );
+
+    // Case-insensitive literal across history (-1) and screen (0).
+    let ci = mgr.search_scrollback(id, "error", false, false);
+    assert_eq!(
+        ci,
+        vec![
+            TerminalSearchMatch {
+                line: -1,
+                start_col: 0,
+                end_col: 5,
+            },
+            TerminalSearchMatch {
+                line: 0,
+                start_col: 0,
+                end_col: 5,
+            },
+        ]
+    );
+
+    // Case-sensitive literal.
+    let cs = mgr.search_scrollback(id, "ERROR", true, false);
+    assert_eq!(
+        cs,
+        vec![TerminalSearchMatch {
+            line: 0,
+            start_col: 0,
+            end_col: 5,
+        }]
+    );
+
+    // Regex mode.
+    let re = mgr.search_scrollback(id, r"error\s+\d{3}", false, true);
+    assert_eq!(re.len(), 2);
+    assert_eq!(re[0].end_col - re[0].start_col, 9);
+
+    // Invalid regex returns empty without panicking.
+    assert!(
+        mgr.search_scrollback(id, "[unclosed", false, true)
+            .is_empty()
+    );
+
+    // Jumping to a history match scrolls it into the viewport.
+    mgr.scroll_to_line(id, -2);
+    assert_eq!(
+        mgr.grid_point_to_viewport(id, GridPoint { line: -2, col: 0 }),
+        Some((0, 0))
+    );
+}
+
+#[test]
+fn detect_row_urls_and_osc8_hyperlink_at() {
+    let urls = detect_row_urls(
+        "see (https://en.wikipedia.org/wiki/Foo_(bar))., http://example.com:8080/x! and file:///tmp/a.rs:12;",
+    );
+    assert_eq!(urls.len(), 3);
+    assert_eq!(
+        urls[0].2.as_ref(),
+        "https://en.wikipedia.org/wiki/Foo_(bar)"
+    );
+    assert_eq!(urls[1].2.as_ref(), "http://example.com:8080/x");
+    assert_eq!(urls[2].2.as_ref(), "file:///tmp/a.rs:12");
+
+    // Prefix glued onto alnum should not match.
+    assert!(detect_row_urls("foohttp://example.com").is_empty());
+
+    let bus = EventBus::new();
+    let mgr = SessionManager::new(bus);
+    let id = mgr.open_virtual_session(
+        "link-test".into(),
+        "local://shell".into(),
+        PqcBadge::Unknown,
+        false,
+        80,
+        5,
+        "visit https://bssh.dev/docs.\r\n\x1b]8;;https://osc8.example/path\x07click here\x1b]8;;\x07",
+    );
+
+    let palette = ThemeId::AetherNight.palette();
+    let snap = mgr.snapshot_grid(id, &palette).expect("snapshot");
+    assert_eq!(
+        snap.lines[0][6].hyperlink.as_deref(),
+        Some("https://bssh.dev/docs")
+    );
+    assert_eq!(snap.lines[0][27].hyperlink, None); // trailing period stripped
+    assert_eq!(
+        snap.lines[1][0].hyperlink.as_deref(),
+        Some("https://osc8.example/path")
+    );
+
+    assert_eq!(
+        mgr.hyperlink_at(id, 8, 0).as_deref(),
+        Some("https://bssh.dev/docs")
+    );
+    assert_eq!(mgr.hyperlink_at(id, 27, 0), None);
+    assert_eq!(
+        mgr.hyperlink_at(id, 3, 1).as_deref(),
+        Some("https://osc8.example/path")
+    );
+}
+
+#[test]
+fn format_paste_bytes_bracketed_sanitizes_and_trims() {
+    let bus = EventBus::new();
+    let mgr = SessionManager::new(bus);
+    let id = mgr.open_virtual_session(
+        "paste-test".into(),
+        "local://shell".into(),
+        PqcBadge::Unknown,
+        false,
+        80,
+        10,
+        "",
+    );
+
+    // Without bracketed paste mode.
+    assert_eq!(
+        mgr.format_paste_bytes(id, "ls -la\r\n", true),
+        b"ls -la".to_vec()
+    );
+    assert_eq!(
+        mgr.format_paste_bytes(id, "ls -la\n", false),
+        b"ls -la\n".to_vec()
+    );
+
+    // Enable bracketed paste (\x1b[?2004h) + verify flags.
+    mgr.feed_output(id, b"\x1b[?2004h");
+    assert!(mgr.mode_flags(id).bracketed_paste);
+
+    let sanitized = mgr.format_paste_bytes(id, "safe\x1b[201~evil\n", true);
+    assert_eq!(sanitized, b"\x1b[200~safeevil\x1b[201~".to_vec());
+
+    // Disable bracketed paste (\x1b[?2004l).
+    mgr.feed_output(id, b"\x1b[?2004l");
+    assert!(!mgr.mode_flags(id).bracketed_paste);
 }
 
 #[test]

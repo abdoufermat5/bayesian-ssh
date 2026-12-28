@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use bayesian_ssh::config::AppConfig;
@@ -20,9 +19,14 @@ impl AppCore {
     /// Spawns a real interactive local PTY shell, tags it with the active workspace,
     /// focuses it, and switches to Terminal mode.
     pub fn spawn_local_shell(&mut self, title: impl Into<String>) -> Result<Uuid> {
+        self.sessions
+            .set_scrollback_lines(self.settings.terminal.scrollback_lines);
         let id = self.sessions.open_local_shell(title.into(), 120, 34)?;
         self.sessions
             .set_session_workspace(id, self.active_workspace.clone());
+        if self.settings.terminal.auto_record_sessions && !self.is_session_recording(id) {
+            let _ = self.start_session_recording(id);
+        }
         self.active_session = Some(id);
         self.set_mode(WorkspaceMode::Focus);
         Ok(id)
@@ -30,9 +34,14 @@ impl AppCore {
 
     /// Spawns a local PTY shell tagged with the active workspace without changing `self.mode`.
     pub fn spawn_local_shell_in_place(&mut self, title: impl Into<String>) -> Result<Uuid> {
+        self.sessions
+            .set_scrollback_lines(self.settings.terminal.scrollback_lines);
         let id = self.sessions.open_local_shell(title.into(), 120, 34)?;
         self.sessions
             .set_session_workspace(id, self.active_workspace.clone());
+        if self.settings.terminal.auto_record_sessions && !self.is_session_recording(id) {
+            let _ = self.start_session_recording(id);
+        }
         self.active_session = Some(id);
         Ok(id)
     }
@@ -105,12 +114,16 @@ impl AppCore {
                 (item.host_uri.clone(), None)
             };
 
+            let mux_cmd = mux_attach_command(self.settings.mux_mode.as_str(), &item.name);
+            self.sessions
+                .set_scrollback_lines(self.settings.terminal.scrollback_lines);
             let id = self.sessions.open_ssh_session(
                 item.name.clone(),
                 item.host_uri.clone(),
                 &dest,
                 port,
                 item.bastion.as_deref(),
+                mux_cmd.as_deref(),
                 item.pqc.clone(),
                 item.is_prod,
                 120,
@@ -118,16 +131,6 @@ impl AppCore {
             )?;
             self.sessions
                 .set_session_workspace(id, self.active_workspace.clone());
-            if let Some(mux_cmd) = mux_attach_command(self.settings.mux_mode.as_str(), &item.name) {
-                let sessions = self.sessions.clone();
-                let payload = format!("{mux_cmd}\n");
-                let _ = std::thread::Builder::new()
-                    .name("bssh-mux-attach".to_string())
-                    .spawn(move || {
-                        std::thread::sleep(Duration::from_millis(450));
-                        let _ = sessions.write_input(id, payload.as_bytes());
-                    });
-            }
             if self.settings.terminal.auto_record_sessions && !self.is_session_recording(id) {
                 let _ = self.start_session_recording(id);
             }
@@ -209,6 +212,8 @@ impl AppCore {
             return Ok(existing.id);
         }
 
+        self.sessions
+            .set_scrollback_lines(self.settings.terminal.scrollback_lines);
         let id = self.transports.open_protocol_session(
             &self.sessions,
             name,

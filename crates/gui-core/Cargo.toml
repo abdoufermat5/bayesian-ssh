@@ -21,6 +21,7 @@ anyhow = "1.0"
 thiserror = "1.0"
 uuid = { version = "1.0", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
 tracing = "0.1"
 dirs = "5.0"
 

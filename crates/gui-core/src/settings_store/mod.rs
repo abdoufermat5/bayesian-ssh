@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::theme::{GpuEffectsConfig, ThemeId};
-pub use modules::{DockItemId, EnabledModules, TerminalBehaviorConfig, WorkspacePreset};
+pub use modules::{
+    CursorStyleSetting, DockItemId, EnabledModules, Osc52Policy, RightClickAction,
+    TerminalBehaviorConfig, WorkspacePreset,
+};
 
 /// User-selectable post-quantum SSH KEX negotiation policy in GUI settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -383,6 +386,17 @@ mod tests {
                 confirm_multiline_paste: false,
                 auto_record_sessions: true,
                 confirm_destructive_actions: true,
+                right_click_action: RightClickAction::SmartCopyOrPaste,
+                middle_click_paste: false,
+                smart_ctrl_c_v: true,
+                clear_selection_on_copy: true,
+                trim_trailing_newline_on_paste: true,
+                osc52_policy: Osc52Policy::Prompt,
+                scroll_to_bottom_on_input: false,
+                visual_bell: false,
+                font_family: "Fira Code".to_string(),
+                cursor_style: CursorStyleSetting::Beam,
+                cursor_blink: false,
             },
             auto_check_updates: false,
             update_channel: UpdateChannelSetting::Prerelease,

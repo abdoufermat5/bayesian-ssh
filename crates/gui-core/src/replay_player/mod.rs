@@ -292,6 +292,12 @@ impl ReplayPlayer {
                     bold: cell.flags.contains(Flags::BOLD),
                     italic: cell.flags.contains(Flags::ITALIC),
                     underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
+                    dim: cell.flags.contains(Flags::DIM),
+                    strikeout: cell.flags.contains(Flags::STRIKEOUT),
+                    wide_spacer: cell
+                        .flags
+                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER),
+                    hyperlink: None,
                 });
             }
             lines.push(row_cells);
@@ -308,6 +314,11 @@ impl ReplayPlayer {
             rows,
             cursor_col,
             cursor_row,
+            display_offset: grid.display_offset(),
+            history_size: grid.history_size(),
+            show_cursor: true,
+            cursor_shape: crate::terminal::TerminalCursorShape::Block,
+            modes: crate::terminal::TerminalModeFlags::default(),
             lines,
         }
     }

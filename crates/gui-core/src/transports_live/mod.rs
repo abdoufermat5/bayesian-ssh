@@ -58,12 +58,18 @@ pub fn detect_protocol(host_uri: &str) -> TransportProtocol {
     }
 }
 
-/// Build an auto-reattach multiplexer command (`tmux` or `bssh-mux`) with a sanitized session name.
+/// Build a POSIX-safe SSH remote command that attaches or creates a multiplexer session
+/// (`tmux` or `bssh-mux`) and falls back gracefully when the binary is unavailable remotely.
 pub fn mux_attach_command(mode: &str, session_name: &str) -> Option<String> {
     let safe = sanitize_mux_session_name(session_name);
+    let path_setup = r#"PATH="$PATH:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin""#;
     match mode.trim().to_ascii_lowercase().as_str() {
-        "tmux" => Some(format!("tmux new-session -A -s {safe}")),
-        "bssh-mux" | "bssh_mux" => Some(format!("bssh-mux attach-or-new {safe}")),
+        "tmux" => Some(format!(
+            "sh -c '{path_setup}; if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s {safe}; else printf \"\\033[2m[bssh] tmux not installed on remote host; starting plain shell.\\033[0m\\n\" >&2; exec \"${{SHELL:-/bin/sh}}\" -l; fi'"
+        )),
+        "bssh-mux" | "bssh_mux" => Some(format!(
+            "sh -c '{path_setup}; if command -v bssh-mux >/dev/null 2>&1 && bssh-mux attach-or-new --help >/dev/null 2>&1 && bssh-mux attach-or-new {safe}; then exit 0; fi; if command -v tmux >/dev/null 2>&1; then printf \"\\033[2m[bssh] bssh-mux unavailable on remote host; falling back to tmux.\\033[0m\\n\" >&2; exec tmux new-session -A -s {safe}; elif command -v screen >/dev/null 2>&1; then printf \"\\033[2m[bssh] bssh-mux unavailable on remote host; falling back to screen.\\033[0m\\n\" >&2; exec screen -d -R {safe}; else printf \"\\033[2m[bssh] bssh-mux unavailable on remote host; starting plain shell.\\033[0m\\n\" >&2; exec \"${{SHELL:-/bin/sh}}\" -l; fi'"
+        )),
         _ => None,
     }
 }
@@ -311,19 +317,125 @@ mod tests {
 
     #[test]
     fn builds_sanitized_mux_attach_commands() {
-        assert_eq!(
-            mux_attach_command("tmux", "prod/web@01; rm -rf /"),
-            Some("tmux new-session -A -s prod_web_01_rm_-rf".to_string())
-        );
-        assert_eq!(
-            mux_attach_command("bssh-mux", "api-worker.1"),
-            Some("bssh-mux attach-or-new api-worker.1".to_string())
-        );
-        assert_eq!(
-            mux_attach_command("tmux", "///"),
-            Some("tmux new-session -A -s bssh".to_string())
-        );
+        let tmux_cmd = mux_attach_command("tmux", "prod/web@01; rm -rf /").unwrap();
+        assert!(tmux_cmd.starts_with("sh -c '"));
+        assert!(tmux_cmd.contains("command -v tmux"));
+        assert!(tmux_cmd.contains("exec tmux new-session -A -s prod_web_01_rm_-rf;"));
+        assert!(tmux_cmd.contains("exec \"${SHELL:-/bin/sh}\" -l;"));
+        assert!(!tmux_cmd.contains("rm -rf /"));
+
+        let bssh_cmd = mux_attach_command("bssh-mux", "api-worker.1").unwrap();
+        assert!(bssh_cmd.starts_with("sh -c '"));
+        assert!(bssh_cmd.contains("command -v bssh-mux"));
+        assert!(bssh_cmd.contains("bssh-mux attach-or-new api-worker.1;"));
+        assert!(bssh_cmd.contains("exec tmux new-session -A -s api-worker.1;"));
+        assert!(bssh_cmd.contains("exec screen -d -R api-worker.1;"));
+        assert!(bssh_cmd.contains("exec \"${SHELL:-/bin/sh}\" -l;"));
+
+        let fallback_name = mux_attach_command("tmux", "///").unwrap();
+        assert!(fallback_name.contains("exec tmux new-session -A -s bssh;"));
         assert_eq!(mux_attach_command("none", "main"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mux_attach_command_falls_back_gracefully_without_mux_binaries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", fake_bin.join("sh")).unwrap();
+
+        let fake_shell = tmp.path().join("fake-shell.sh");
+        std::fs::write(&fake_shell, "#!/bin/sh\nprintf 'SHELL_OK:%s\\n' \"$1\"\n").unwrap();
+        std::fs::set_permissions(&fake_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cmd = mux_attach_command("bssh-mux", "ipa01").unwrap();
+
+        // 1) Working bssh-mux binary on PATH is used directly.
+        let fake_mux = fake_bin.join("bssh-mux");
+        std::fs::write(
+            &fake_mux,
+            "#!/bin/sh\nif [ \"$2\" = \"--help\" ]; then exit 0; fi\nprintf 'MUX_OK:%s:%s\\n' \"$1\" \"$2\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_mux, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out_mux = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd)
+            .env_clear()
+            .env("HOME", tmp.path())
+            .env("PATH", &fake_bin)
+            .env("SHELL", &fake_shell)
+            .output()
+            .unwrap();
+        assert!(
+            out_mux.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_mux.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_mux.stdout).trim(),
+            "MUX_OK:attach-or-new:ipa01"
+        );
+
+        // 2) Outdated bssh-mux (lacking attach-or-new) falls back cleanly to tmux without error spam.
+        std::fs::write(&fake_mux, "#!/bin/sh\nexit 2\n").unwrap();
+        let fake_tmux = fake_bin.join("tmux");
+        std::fs::write(&fake_tmux, "#!/bin/sh\nprintf 'TMUX_OK:%s\\n' \"$*\"\n").unwrap();
+        std::fs::set_permissions(&fake_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out_tmux = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd)
+            .env_clear()
+            .env("HOME", tmp.path())
+            .env("PATH", &fake_bin)
+            .env("SHELL", &fake_shell)
+            .output()
+            .unwrap();
+        let stderr_tmux = String::from_utf8_lossy(&out_tmux.stderr);
+        assert!(out_tmux.status.success(), "stderr: {stderr_tmux}");
+        assert!(
+            !stderr_tmux.contains("command not found"),
+            "stderr: {stderr_tmux}"
+        );
+        assert!(
+            stderr_tmux.contains("falling back to tmux"),
+            "stderr: {stderr_tmux}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_tmux.stdout).trim(),
+            "TMUX_OK:new-session -A -s ipa01"
+        );
+
+        // 3) No usable mux binary on PATH falls back cleanly to plain login shell.
+        std::fs::remove_file(&fake_tmux).unwrap();
+        let out_shell = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&cmd)
+            .env_clear()
+            .env("HOME", tmp.path())
+            .env("PATH", &fake_bin)
+            .env("SHELL", &fake_shell)
+            .output()
+            .unwrap();
+        let stderr_shell = String::from_utf8_lossy(&out_shell.stderr);
+        assert!(out_shell.status.success(), "stderr: {stderr_shell}");
+        assert!(
+            !stderr_shell.contains("command not found"),
+            "stderr: {stderr_shell}"
+        );
+        assert!(
+            stderr_shell.contains("starting plain shell"),
+            "stderr: {stderr_shell}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_shell.stdout).trim(),
+            "SHELL_OK:-l"
+        );
     }
 
     #[test]
