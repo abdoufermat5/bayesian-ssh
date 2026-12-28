@@ -114,7 +114,23 @@ impl MuxServer {
     }
 
     async fn accept_loop(&self, listener: UnixListener, token: Arc<String>) -> Result<()> {
+        // Keep the background daemon alive when a detached SSH PTY sends SIGHUP.
+        #[cfg(unix)]
+        let mut sighup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
         loop {
+            #[cfg(unix)]
+            let sighup_fut = async {
+                if let Some(sig) = sighup.as_mut() {
+                    let _ = sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            #[cfg(not(unix))]
+            let sighup_fut = std::future::pending::<()>();
+
             tokio::select! {
                 accepted = listener.accept() => {
                     match accepted {
@@ -137,6 +153,9 @@ impl MuxServer {
                             warn!(error = %err, "accept failed");
                         }
                     }
+                }
+                _ = sighup_fut => {
+                    debug!("ignoring SIGHUP in bssh-mux daemon");
                 }
                 _ = shutdown_signal() => {
                     info!("shutdown signal received; stopping bssh-mux daemon");
