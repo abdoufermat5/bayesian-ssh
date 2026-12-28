@@ -1,5 +1,6 @@
 use super::*;
 use bssh_teams_proto::api::AuditKind;
+use bssh_teams_proto::layout::AUDIT_GENESIS;
 use bssh_teams_proto::wire::Bytes;
 
 fn store() -> (tempfile::TempDir, TeamsStore, Uuid) {

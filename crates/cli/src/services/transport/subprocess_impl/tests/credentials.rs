@@ -1,4 +1,7 @@
+use super::argv::batch_extras;
 use super::*;
+use crate::config::HostKeyPolicy;
+use crate::services::transport::subprocess_impl::{ShellExtras, SubprocessTransport};
 
 #[test]
 fn allow_password_exec_argv_uses_askpass_without_batch_mode() {
