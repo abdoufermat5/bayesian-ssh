@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::default_true;
 use crate::events::WorkspaceMode;
 
 /// Pinnable destination items in the v3 workspace navigation dock.
@@ -18,11 +19,12 @@ pub enum DockItemId {
     AiJail,
     Trust,
     Replay,
+    Scheduler,
     Settings,
 }
 
 impl DockItemId {
-    pub const ALL: [DockItemId; 11] = [
+    pub const ALL: [DockItemId; 12] = [
         Self::Canvas,
         Self::Focus,
         Self::Fleet,
@@ -33,6 +35,7 @@ impl DockItemId {
         Self::AiJail,
         Self::Trust,
         Self::Replay,
+        Self::Scheduler,
         Self::Settings,
     ];
 
@@ -48,6 +51,7 @@ impl DockItemId {
             Self::AiJail => "AI Jail",
             Self::Trust => "Trust",
             Self::Replay => "Replay",
+            Self::Scheduler => "Scheduler",
             Self::Settings => "Settings",
         }
     }
@@ -64,6 +68,7 @@ impl DockItemId {
             Self::AiJail => "cpu",
             Self::Trust => "shield",
             Self::Replay => "play",
+            Self::Scheduler => "clock",
             Self::Settings => "settings",
         }
     }
@@ -119,6 +124,8 @@ pub struct EnabledModules {
     pub trust: bool,
     pub teams: bool,
     pub replay: bool,
+    #[serde(default = "default_true")]
+    pub scheduler: bool,
     pub credentials_vault: bool,
     pub kerberos: bool,
     pub cloud_sources: bool,
@@ -135,6 +142,7 @@ impl Default for EnabledModules {
             trust: true,
             teams: true,
             replay: true,
+            scheduler: true,
             credentials_vault: true,
             kerberos: true,
             cloud_sources: true,
@@ -155,6 +163,7 @@ impl EnabledModules {
             DockItemId::AiJail => self.ai_jail,
             DockItemId::Trust => self.trust,
             DockItemId::Replay => self.replay,
+            DockItemId::Scheduler => self.scheduler,
         }
     }
 
@@ -168,6 +177,7 @@ impl EnabledModules {
             WorkspaceMode::AiJail => self.ai_jail,
             WorkspaceMode::Trust => self.trust,
             WorkspaceMode::Replay => self.replay,
+            WorkspaceMode::Scheduler => self.scheduler,
         }
     }
 }
@@ -320,6 +330,7 @@ pub(super) fn default_operator_dock_items() -> Vec<DockItemId> {
         DockItemId::AiJail,
         DockItemId::Trust,
         DockItemId::Replay,
+        DockItemId::Scheduler,
     ]
 }
 
@@ -329,7 +340,7 @@ mod tests {
 
     #[test]
     fn dock_item_metadata_and_overlay_flags() {
-        assert_eq!(DockItemId::ALL.len(), 11);
+        assert_eq!(DockItemId::ALL.len(), 12);
         assert_eq!(DockItemId::PairOps.label(), "Pair Ops");
         assert_eq!(DockItemId::AiJail.label(), "AI Jail");
         assert_eq!(DockItemId::Canvas.icon_name(), "terminal");
@@ -359,6 +370,7 @@ mod tests {
             trust: false,
             teams: false,
             replay: false,
+            scheduler: false,
             credentials_vault: false,
             kerberos: false,
             cloud_sources: false,
@@ -371,6 +383,7 @@ mod tests {
         assert!(!modules.is_dock_item_enabled(DockItemId::Files));
         assert!(!modules.is_dock_item_enabled(DockItemId::AiJail));
         assert!(!modules.is_dock_item_enabled(DockItemId::Replay));
+        assert!(!modules.is_dock_item_enabled(DockItemId::Scheduler));
 
         assert!(modules.is_mode_enabled(WorkspaceMode::Canvas));
         assert!(modules.is_mode_enabled(WorkspaceMode::Focus));
@@ -378,6 +391,7 @@ mod tests {
         assert!(modules.is_mode_enabled(WorkspaceMode::Settings));
         assert!(!modules.is_mode_enabled(WorkspaceMode::Files));
         assert!(!modules.is_mode_enabled(WorkspaceMode::Trust));
+        assert!(!modules.is_mode_enabled(WorkspaceMode::Scheduler));
 
         modules.trust = true;
         assert!(modules.is_mode_enabled(WorkspaceMode::Trust));

@@ -124,6 +124,7 @@ fn enabled_modules_defaults_enable_all_v3_surfaces() {
     assert!(modules.trust);
     assert!(modules.teams);
     assert!(modules.replay);
+    assert!(modules.scheduler);
     assert!(modules.credentials_vault);
     assert!(modules.kerberos);
     assert!(modules.cloud_sources);
@@ -135,6 +136,7 @@ fn enabled_modules_defaults_enable_all_v3_surfaces() {
     assert!(modules.is_mode_enabled(WorkspaceMode::AiJail));
     assert!(modules.is_mode_enabled(WorkspaceMode::Trust));
     assert!(modules.is_mode_enabled(WorkspaceMode::Replay));
+    assert!(modules.is_mode_enabled(WorkspaceMode::Scheduler));
     assert_ne!(OverlayKind::Shortcuts, OverlayKind::None);
 }
 

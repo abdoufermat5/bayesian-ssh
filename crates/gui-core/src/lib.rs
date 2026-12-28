@@ -12,6 +12,7 @@ pub mod pair_client;
 pub mod pair_ops;
 pub mod recorder;
 pub mod replay_player;
+pub mod scheduler_live;
 pub mod settings_store;
 pub mod sftp;
 pub mod terminal;
@@ -46,6 +47,7 @@ pub use pair_client::{PairClientConfig, PairClientHandle, PairConnectionStatus};
 pub use pair_ops::{PairOpsSession, PairOpsState, PairPeer, PeerRole};
 pub use recorder::LiveSessionRecorder;
 pub use replay_player::{ReplayMarker, ReplayPlayer};
+pub use scheduler_live::{LiveScheduler, ScheduledJobView, SchedulerSnapshot};
 pub use settings_store::{
     CursorStyleSetting, DefaultMuxMode, DockItemId, EnabledModules, Osc52Policy,
     PersistedGuiSettings, PqcPolicySetting, RightClickAction, TerminalBehaviorConfig,

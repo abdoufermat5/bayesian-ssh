@@ -15,6 +15,7 @@ pub enum WorkspaceMode {
     AiJail,
     Trust,
     Replay,
+    Scheduler,
     Settings,
 }
 
@@ -28,6 +29,7 @@ impl WorkspaceMode {
             Self::AiJail => "AI Jail",
             Self::Trust => "Trust",
             Self::Replay => "Replay",
+            Self::Scheduler => "Scheduler",
             Self::Settings => "Settings",
         }
     }
@@ -41,7 +43,8 @@ impl WorkspaceMode {
             Self::AiJail => "5",
             Self::Trust => "6",
             Self::Replay => "7",
-            Self::Settings => "8",
+            Self::Scheduler => "8",
+            Self::Settings => ",",
         }
     }
 }
@@ -111,6 +114,7 @@ pub enum CoreEvent {
     },
     PairOpsUpdated,
     AiControlUpdated,
+    SchedulerUpdated,
     ThemeChanged(ThemeId),
     Toast {
         level: ToastLevel,

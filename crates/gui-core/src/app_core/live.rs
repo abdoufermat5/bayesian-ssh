@@ -97,6 +97,10 @@ impl AppCore {
             changed = true;
         }
 
+        if self.scheduler.poll(&mut self.scheduler_snapshot) {
+            changed = true;
+        }
+
         changed
     }
 

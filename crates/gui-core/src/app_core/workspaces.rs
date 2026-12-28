@@ -143,6 +143,8 @@ impl AppCore {
         self.reload_from_db();
         self.refresh_workspaces();
         self.ai_control.refresh_for_workspace(next_workspace);
+        self.scheduler.set_workspace(next_workspace);
+        self.refresh_scheduler();
 
         let carried_sessions = self
             .sessions
