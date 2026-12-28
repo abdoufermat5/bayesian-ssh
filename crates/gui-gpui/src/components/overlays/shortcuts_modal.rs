@@ -33,8 +33,8 @@ const GROUPS: &[ShortcutGroup] = &[
                 description: "Toggle workspace sidebar / dock (⌘B on macOS)",
             },
             ShortcutRow {
-                keys: &["Ctrl+1", "–", "Ctrl+7"],
-                description: "Switch between Focus, Canvas, Fleet, Files, Trust, AI Jail, Replay",
+                keys: &["Ctrl+1", "–", "Ctrl+8"],
+                description: "Switch between Focus, Canvas, Fleet, Files, Trust, AI Jail, Replay, Scheduler",
             },
             ShortcutRow {
                 keys: &["Ctrl+,"],

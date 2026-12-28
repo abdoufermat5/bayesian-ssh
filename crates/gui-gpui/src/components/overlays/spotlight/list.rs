@@ -1,14 +1,12 @@
-//! Command Palette (`^K`) overlay for host search, actions, and workspace switching.
+//! Scrollable hosts, actions, and workspaces list inside the Spotlight command palette.
 
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
-use super::overlay_card;
 use crate::app::BsshWorkspace;
 use crate::components::badges::{
     key_cap, pqc_badge, primary_cta_button, section_eyebrow, source_badge,
 };
-use crate::components::text_input::render_text_field;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
 #[derive(Clone, Copy)]
@@ -25,7 +23,7 @@ enum SpotlightAction {
     CustomizeWorkspace,
 }
 
-pub(super) fn render_spotlight_modal(
+pub(super) fn render_spotlight_list(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
@@ -33,7 +31,6 @@ pub(super) fn render_spotlight_modal(
     let raw_query = &ws.spotlight_field.value;
     let query_lc = raw_query.trim().to_ascii_lowercase();
     let items = ws.core.spotlight_filter(raw_query, ws.spotlight_pq_only);
-    let pq_only = ws.spotlight_pq_only;
     let hover_wash = tokens.hover_wash();
     let modules = &ws.core.settings.modules;
 
@@ -303,7 +300,7 @@ pub(super) fn render_spotlight_modal(
     }
 
     // ── WORKSPACES ────────────────────────────────────────────────────────
-    let jumps: [(&'static str, &'static str, WorkspaceMode, &'static str); 8] = [
+    let jumps: [(&'static str, &'static str, WorkspaceMode, &'static str); 9] = [
         ("terminal", "Terminal Workspace", WorkspaceMode::Focus, "^1"),
         ("network", "Topology Canvas", WorkspaceMode::Canvas, "^2"),
         ("server", "Fleet Inventory", WorkspaceMode::Fleet, "^3"),
@@ -311,6 +308,7 @@ pub(super) fn render_spotlight_modal(
         ("shield", "Trust & PQC Posture", WorkspaceMode::Trust, "^5"),
         ("cpu", "AI Jail Gate", WorkspaceMode::AiJail, "^6"),
         ("play", "Signed Session Replay", WorkspaceMode::Replay, "^7"),
+        ("clock", "Job Scheduler", WorkspaceMode::Scheduler, "^8"),
         (
             "settings",
             "Preferences & Themes",
@@ -349,6 +347,9 @@ pub(super) fn render_spotlight_modal(
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_wash))
                     .on_click(cx.listener(move |this, _ev, window, cx| {
+                        if matches!(mode, WorkspaceMode::Scheduler) {
+                            this.core.refresh_scheduler();
+                        }
                         this.core.set_mode(mode);
                         this.core.set_overlay(OverlayKind::None);
                         window.focus(&this.focus_handle, cx);
@@ -373,96 +374,7 @@ pub(super) fn render_spotlight_modal(
         }
     }
 
-    overlay_card(tokens, 620.0)
-        .id("spotlight-modal-card")
-        .on_click(|_ev, _window, _cx| {})
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(12.0))
-                .py(px(10.0))
-                .border_b_1()
-                .border_color(tokens.border_subtle)
-                .gap(px(8.0))
-                .child(div().flex_1().min_w_0().child(render_text_field(
-                    "spotlight-search-input",
-                    &ws.spotlight_field,
-                    true,
-                    Some("search"),
-                    tokens,
-                )))
-                .child(
-                    div()
-                        .id("spotlight-pq-filter")
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .bg(if pq_only {
-                            tokens.tint(tokens.status_ok, 0.20)
-                        } else {
-                            tokens.tint(tokens.text_primary, 0.05)
-                        })
-                        .border_1()
-                        .border_color(if pq_only {
-                            tokens.tint(tokens.status_ok, 0.50)
-                        } else {
-                            tokens.border_subtle
-                        })
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.spotlight_pq_only = !this.spotlight_pq_only;
-                            cx.notify();
-                        }))
-                        .child(icon(
-                            "shield",
-                            11.5,
-                            if pq_only {
-                                tokens.status_ok
-                            } else {
-                                tokens.text_muted
-                            },
-                        ))
-                        .child(
-                            div()
-                                .font_family(FONT_MONO)
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if pq_only {
-                                    tokens.status_ok
-                                } else {
-                                    tokens.text_secondary
-                                })
-                                .child("PQ Only"),
-                        ),
-                )
-                .child(key_cap("Esc", tokens)),
-        )
-        .child(list)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(14.0))
-                .py(px(8.0))
-                .border_t_1()
-                .border_color(tokens.border_subtle)
-                .bg(tokens.bg_surface)
-                .text_size(px(10.5))
-                .text_color(tokens.text_muted)
-                .child("Press Enter to connect to top host")
-                .child("Actions & workspaces follow enabled modules"),
-        )
-        .into_any_element()
+    list.into_any_element()
 }
 
 fn dispatch_spotlight_action(ws: &mut BsshWorkspace, action: SpotlightAction) {

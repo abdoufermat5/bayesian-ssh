@@ -322,6 +322,8 @@ impl BsshWorkspace {
         {
             paste_into_field(&mut self.history_search_field, text);
             return true;
+        } else if self.core.mode == WorkspaceMode::Scheduler {
+            return crate::views::scheduler::paste_scheduler_field(self, text);
         } else if self.core.mode == WorkspaceMode::Settings {
             if self.terminal_font_focused {
                 paste_into_field(&mut self.terminal_font_field, text);
@@ -442,7 +444,8 @@ impl BsshWorkspace {
             self.history_search_focused = false;
             return true;
         }
-        false
+        self.core.mode == WorkspaceMode::Scheduler
+            && crate::views::scheduler::dismiss_scheduler_focus(self)
     }
 
     /// Clears every transient inline focus flag when switching workspace modes.
@@ -474,6 +477,7 @@ impl BsshWorkspace {
             search.focused = false;
         }
         self.history_search_focused = false;
+        let _ = crate::views::scheduler::dismiss_scheduler_focus(self);
         self.dock_hovered = self.core.settings.dock_always_expanded;
     }
 }

@@ -81,6 +81,11 @@ fn dock_item_meta(item: DockItemId) -> DockMeta {
             label: "Replay",
             icon_name: "play",
         },
+        DockItemId::Scheduler => DockMeta {
+            target: DockTarget::Mode(WorkspaceMode::Scheduler),
+            label: "Scheduler",
+            icon_name: "clock",
+        },
         DockItemId::Settings => DockMeta {
             target: DockTarget::Mode(WorkspaceMode::Settings),
             label: "Settings",
@@ -98,6 +103,7 @@ fn mode_pill_label(mode: WorkspaceMode) -> &'static str {
         WorkspaceMode::AiJail => "AI JAIL",
         WorkspaceMode::Trust => "TRUST",
         WorkspaceMode::Replay => "REPLAY",
+        WorkspaceMode::Scheduler => "SCHEDULER",
         WorkspaceMode::Settings => "SETTINGS",
     }
 }
@@ -253,6 +259,12 @@ pub fn render_dock(
                 DockItemId::AiJail if pending_ai > 0 => Some(tokens.ai_amber),
                 DockItemId::Tunnels if any_active_tunnel => Some(tokens.status_ok),
                 DockItemId::PairOps if pair_active => Some(tokens.accent_sage),
+                DockItemId::Scheduler if ws.core.scheduler_snapshot.running_count > 0 => {
+                    Some(tokens.ai_amber)
+                }
+                DockItemId::Scheduler if ws.core.scheduler_snapshot.latest_failed => {
+                    Some(tokens.status_err)
+                }
                 _ => None,
             };
             let icon_color = if is_active {
@@ -321,6 +333,8 @@ pub fn render_dock(
                                 } else if matches!(mode, WorkspaceMode::AiJail) {
                                     let ws_name = this.core.active_workspace.clone();
                                     this.core.ai_control.refresh_for_workspace(&ws_name);
+                                } else if matches!(mode, WorkspaceMode::Scheduler) {
+                                    this.core.refresh_scheduler();
                                 }
                                 this.core.set_mode(mode);
                                 this.core.set_overlay(OverlayKind::None);

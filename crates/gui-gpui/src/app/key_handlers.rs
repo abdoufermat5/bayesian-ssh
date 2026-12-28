@@ -167,6 +167,14 @@ impl BsshWorkspace {
             return;
         }
 
+        // 2b. Scheduler view keyboard routing
+        if self.core.overlay == OverlayKind::None
+            && self.core.mode == WorkspaceMode::Scheduler
+            && crate::views::scheduler::handle_scheduler_key(self, ks, cx)
+        {
+            return;
+        }
+
         // 3. Mode-specific text field routing (Files, Fleet, AI Jail, Settings)
         if self.route_mode_field_key(ks, cx) {
             return;

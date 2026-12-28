@@ -7,6 +7,7 @@ pub mod fleet;
 pub mod mission_control;
 pub mod onboarding;
 pub mod replay;
+pub mod scheduler;
 pub mod settings;
 pub mod terminal_focus;
 pub mod trust;

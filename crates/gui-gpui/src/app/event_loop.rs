@@ -38,6 +38,7 @@ pub(super) fn spawn_event_loop(
             | CoreEvent::ModeChanged(_)
             | CoreEvent::PairOpsUpdated
             | CoreEvent::AiControlUpdated
+            | CoreEvent::SchedulerUpdated
             | CoreEvent::BroadcastDivergence { .. }
             | CoreEvent::TerminalTitleChanged { .. } => {
                 *needs_repaint = true;

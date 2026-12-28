@@ -6,6 +6,7 @@ mod field_keys;
 mod field_keys_extra;
 mod helpers;
 mod key_handlers;
+mod keymap;
 mod parity_actions;
 mod render;
 mod terminal_actions;
@@ -22,8 +23,7 @@ use bssh_gui_core::events::WorkspaceMode;
 use bssh_gui_core::pair_client::PairConnectionStatus;
 use bssh_gui_core::terminal::GridPoint;
 use gpui::{
-    App, Context, DevicePixels, FocusHandle, KeyBinding, RenderImage, SvgSize, Task, Window,
-    WindowHandle, actions, size,
+    Context, DevicePixels, FocusHandle, RenderImage, SvgSize, Task, Window, WindowHandle, size,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -33,6 +33,7 @@ use self::helpers::{
     default_add_host_fields, default_pair_fields, default_snippet_fields, default_tunnel_fields,
     llm_form_from_backend, pqc_policy_from_setting,
 };
+pub use self::keymap::*;
 pub(crate) use self::terminal_actions::open_terminal_url;
 use crate::components::motion::MotionState;
 use crate::components::overlays::PendingConfirmAction;
@@ -43,88 +44,6 @@ use crate::components::text_input::TextFieldState;
 use crate::components::toast::ToastStack;
 use crate::theme_bridge::PqcPolicy;
 use crate::views::detached_terminal::DetachedTerminalWindow;
-
-actions!(
-    bssh,
-    [
-        ToggleSpotlight,
-        ToggleSidebar,
-        NewLocalShell,
-        CloseActiveSession,
-        DetachActiveSession,
-        CopyTerminalSelection,
-        PasteToTerminal,
-        FindInTerminal,
-        SelectAllTerminal,
-        ClearTerminalScrollback,
-        ZoomInTerminal,
-        ZoomOutTerminal,
-        ResetZoomTerminal,
-        ModeFocus,
-        ModeCanvas,
-        ModeFleet,
-        ModeFiles,
-        ModeTrust,
-        ModeAiJail,
-        ModeReplay,
-        ModeSettings,
-        CloseOverlay,
-    ]
-);
-
-/// Registers global keyboard shortcuts for the desktop SSH workstation.
-pub fn bind_workspace_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-k", ToggleSpotlight, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-shift-p", ToggleSpotlight, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-shift-b", ToggleSidebar, Some("BsshWorkspace")),
-        KeyBinding::new("cmd-b", ToggleSidebar, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-shift-t", NewLocalShell, Some("BsshWorkspace")),
-        KeyBinding::new("cmd-t", NewLocalShell, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-shift-w", CloseActiveSession, Some("BsshWorkspace")),
-        KeyBinding::new("cmd-w", CloseActiveSession, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-shift-d", DetachActiveSession, Some("BsshWorkspace")),
-        KeyBinding::new("cmd-shift-d", DetachActiveSession, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-shift-c", CopyTerminalSelection, Some("BsshWorkspace")),
-        KeyBinding::new("cmd-c", CopyTerminalSelection, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-shift-v", PasteToTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("cmd-v", PasteToTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-shift-f", FindInTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("cmd-f", FindInTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-shift-a", SelectAllTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("cmd-a", SelectAllTerminal, Some("BsshWorkspace")),
-        KeyBinding::new(
-            "ctrl-shift-k",
-            ClearTerminalScrollback,
-            Some("BsshWorkspace"),
-        ),
-        KeyBinding::new(
-            "cmd-shift-k",
-            ClearTerminalScrollback,
-            Some("BsshWorkspace"),
-        ),
-        KeyBinding::new("ctrl-=", ZoomInTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-+", ZoomInTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("cmd-=", ZoomInTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("cmd-+", ZoomInTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl--", ZoomOutTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("cmd--", ZoomOutTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-0", ResetZoomTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("cmd-0", ResetZoomTerminal, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-1", ModeFocus, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-2", ModeCanvas, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-3", ModeFleet, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-4", ModeFiles, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-5", ModeTrust, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-6", ModeAiJail, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-7", ModeReplay, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-,", ModeSettings, Some("BsshWorkspace")),
-        KeyBinding::new("escape", CloseOverlay, Some("BsshWorkspace")),
-    ]);
-}
-
-/// `(session_id, start, end)` grid-absolute coordinates for active terminal text selection.
-pub type TermSelection = (Uuid, GridPoint, GridPoint);
 
 /// Top-level GPU-accelerated SSH workstation state.
 pub struct BsshWorkspace {
@@ -254,6 +173,7 @@ pub struct BsshWorkspace {
     pub replay_progress: f32,
     pub replay_playing: bool,
     pub replay_speed: f32,
+    pub scheduler: crate::views::scheduler::SchedulerViewState,
     pub pqc_policy: PqcPolicy,
     pub toasts: ToastStack,
     pub last_diagnosis: Option<ErrorDiagnosisResult>,
@@ -482,6 +402,7 @@ impl BsshWorkspace {
             replay_progress: 0.0,
             replay_playing: false,
             replay_speed: 1.0,
+            scheduler: crate::views::scheduler::SchedulerViewState::default(),
             pqc_policy,
             toasts: ToastStack::new(),
             last_diagnosis: None,
