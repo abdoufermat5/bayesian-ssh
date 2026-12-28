@@ -1,4 +1,4 @@
-//! Appearance settings: 5-Theme picker, typography, and GPU visual effects.
+//! Appearance settings: 5-Theme picker and GPU visual effects.
 
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, rgb};
 
@@ -148,7 +148,7 @@ pub(super) fn render_theme_card(
         .into_any_element()
 }
 
-pub(super) fn render_typography_and_effects_card(
+pub(super) fn render_gpu_effects_card(
     ws: &BsshWorkspace,
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
@@ -171,10 +171,18 @@ pub(super) fn render_typography_and_effects_card(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(icon("terminal", 14.0, tokens.accent_steel))
-                        .child(section_eyebrow("TYPOGRAPHY & GPU EFFECTS", tokens)),
+                        .child(icon("zap", 14.0, tokens.accent_steel))
+                        .child(section_eyebrow("GPU VISUAL EFFECTS", tokens)),
                 )
-                .child(pill_chip(FONT_MONO, tokens.text_secondary, tokens)),
+                .child(pill_chip(
+                    if effects.reduced_motion {
+                        "Reduced Motion"
+                    } else {
+                        "Full GPU"
+                    },
+                    tokens.text_secondary,
+                    tokens,
+                )),
         )
         .child(
             div()
@@ -182,42 +190,6 @@ pub(super) fn render_typography_and_effects_card(
                 .flex_row()
                 .flex_wrap()
                 .gap(px(10.0))
-                .child(render_stepper_card(
-                    "eff-font-size",
-                    "Font Size",
-                    "Monospace terminal glyph size (11–18 px)",
-                    format!("{:.0} px", effects.font_size_px),
-                    tokens,
-                    cx,
-                    |this| {
-                        this.core.effects.font_size_px =
-                            (this.core.effects.font_size_px - 1.0).max(11.0);
-                        this.persist_settings();
-                    },
-                    |this| {
-                        this.core.effects.font_size_px =
-                            (this.core.effects.font_size_px + 1.0).min(18.0);
-                        this.persist_settings();
-                    },
-                ))
-                .child(render_stepper_card(
-                    "eff-line-height",
-                    "Line Height",
-                    "Vertical row rhythm multiplier (1.15–1.80)",
-                    format!("{:.2}x", effects.line_height),
-                    tokens,
-                    cx,
-                    |this| {
-                        let next = ((this.core.effects.line_height - 0.05) * 20.0).round() / 20.0;
-                        this.core.effects.line_height = next.max(1.15);
-                        this.persist_settings();
-                    },
-                    |this| {
-                        let next = ((this.core.effects.line_height + 0.05) * 20.0).round() / 20.0;
-                        this.core.effects.line_height = next.min(1.80);
-                        this.persist_settings();
-                    },
-                ))
                 .child(render_stepper_card(
                     "eff-aurora-opacity",
                     "Aurora Opacity",
@@ -227,14 +199,18 @@ pub(super) fn render_typography_and_effects_card(
                     cx,
                     |this| {
                         let next =
-                            ((this.core.effects.aurora_opacity - 0.05) * 20.0).round() / 20.0;
-                        this.core.effects.aurora_opacity = next.max(0.0);
+                            (((this.core.effects.aurora_opacity - 0.05) * 20.0).round() / 20.0)
+                                .max(0.0);
+                        this.core.effects.aurora_opacity = next;
+                        this.core.settings.effects.aurora_opacity = next;
                         this.persist_settings();
                     },
                     |this| {
                         let next =
-                            ((this.core.effects.aurora_opacity + 0.05) * 20.0).round() / 20.0;
-                        this.core.effects.aurora_opacity = next.min(0.50);
+                            (((this.core.effects.aurora_opacity + 0.05) * 20.0).round() / 20.0)
+                                .min(0.50);
+                        this.core.effects.aurora_opacity = next;
+                        this.core.settings.effects.aurora_opacity = next;
                         this.persist_settings();
                     },
                 ))
@@ -246,7 +222,9 @@ pub(super) fn render_typography_and_effects_card(
                     tokens,
                     cx,
                     |this| {
-                        this.core.effects.reduced_motion = !this.core.effects.reduced_motion;
+                        let next = !this.core.effects.reduced_motion;
+                        this.core.effects.reduced_motion = next;
+                        this.core.settings.effects.reduced_motion = next;
                         this.persist_settings();
                     },
                 ))
@@ -258,10 +236,20 @@ pub(super) fn render_typography_and_effects_card(
                     tokens,
                     cx,
                     |this| {
-                        this.core.effects.window_blur = !this.core.effects.window_blur;
+                        let next = !this.core.effects.window_blur;
+                        this.core.effects.window_blur = next;
+                        this.core.settings.effects.window_blur = next;
                         this.persist_settings();
                     },
                 )),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(tokens.text_muted)
+                .child(
+                    "Terminal font family, size, line height, and cursor settings live in Terminal & Logs.",
+                ),
         )
         .into_any_element()
 }

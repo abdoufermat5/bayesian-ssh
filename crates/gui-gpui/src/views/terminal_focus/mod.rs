@@ -11,7 +11,7 @@ use gpui::{AnyElement, Context, div, prelude::*, px};
 
 use self::grid::render_pane_grid;
 use self::strips::{
-    render_broadcast_strip, render_divergence_banner, render_find_strip, render_osc_command_strip,
+    render_broadcast_strip, render_divergence_banner, render_osc_command_strip,
     render_pair_ops_strip,
 };
 use self::tab_bar::render_session_tab_bar;
@@ -38,11 +38,6 @@ pub fn render_terminal_focus(
 
     // Top sleek 34px inline session & layout strip
     stage = stage.child(render_session_tab_bar(ws, tokens, cx));
-
-    // Inline terminal find bar — shown when Find is toggled ON
-    if ws.term_find_open {
-        stage = stage.child(render_find_strip(ws, active_id, tokens, cx));
-    }
 
     // Contextual Broadcast bar & Divergence banner — ONLY shown when Broadcast is toggled ON
     if ws.core.is_broadcast_active() {

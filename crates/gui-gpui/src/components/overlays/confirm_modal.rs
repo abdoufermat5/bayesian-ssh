@@ -35,6 +35,10 @@ pub enum PendingConfirmAction {
         text: String,
         line_count: usize,
     },
+    Osc52ClipboardRead {
+        session_id: Uuid,
+        session_title: String,
+    },
 }
 
 impl PendingConfirmAction {
@@ -73,6 +77,13 @@ impl PendingConfirmAction {
                 format!("Paste {line_count} lines into terminal?"),
                 "Multi-line text may immediately execute commands in the active shell.".to_string(),
                 "Paste Anyway",
+                false,
+            ),
+            Self::Osc52ClipboardRead { session_title, .. } => (
+                "CLIPBOARD READ REQUEST (OSC 52)",
+                format!("Allow '{session_title}' to read your system clipboard?"),
+                "A terminal program requested your current clipboard contents via OSC 52. Only approve if you trust this session.".to_string(),
+                "Allow Read",
                 false,
             ),
         }
@@ -239,7 +250,7 @@ pub fn render_confirm_modal(
                         .child(
                             tinted_button("confirm-modal-accept", confirm_label, accent, tokens)
                                 .on_click(cx.listener(|this, _ev, window, cx| {
-                                    this.execute_pending_confirm();
+                                    this.execute_pending_confirm(cx);
                                     window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 })),

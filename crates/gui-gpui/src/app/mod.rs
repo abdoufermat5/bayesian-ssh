@@ -8,6 +8,7 @@ mod helpers;
 mod key_handlers;
 mod parity_actions;
 mod render;
+mod terminal_actions;
 mod workspace_actions;
 
 use std::collections::{HashMap, HashSet};
@@ -19,6 +20,7 @@ use bayesian_ssh::services::ai::synthesis::ErrorDiagnosisResult;
 use bssh_gui_core::app_core::AppCore;
 use bssh_gui_core::events::WorkspaceMode;
 use bssh_gui_core::pair_client::PairConnectionStatus;
+use bssh_gui_core::terminal::GridPoint;
 use gpui::{
     App, Context, DevicePixels, FocusHandle, KeyBinding, RenderImage, SvgSize, Task, Window,
     WindowHandle, actions, size,
@@ -31,10 +33,12 @@ use self::helpers::{
     default_add_host_fields, default_pair_fields, default_snippet_fields, default_tunnel_fields,
     llm_form_from_backend, pqc_policy_from_setting,
 };
-pub(crate) use self::key_handlers::keystroke_to_terminal_bytes;
+pub(crate) use self::terminal_actions::open_terminal_url;
 use crate::components::motion::MotionState;
 use crate::components::overlays::PendingConfirmAction;
 use crate::components::resize_handle::{ActiveResize, LayoutSplits};
+use crate::components::terminal_context_menu::TerminalContextMenuState;
+use crate::components::terminal_search_bar::TerminalSearchState;
 use crate::components::text_input::TextFieldState;
 use crate::components::toast::ToastStack;
 use crate::theme_bridge::PqcPolicy;
@@ -51,6 +55,11 @@ actions!(
         CopyTerminalSelection,
         PasteToTerminal,
         FindInTerminal,
+        SelectAllTerminal,
+        ClearTerminalScrollback,
+        ZoomInTerminal,
+        ZoomOutTerminal,
+        ResetZoomTerminal,
         ModeFocus,
         ModeCanvas,
         ModeFleet,
@@ -67,12 +76,12 @@ actions!(
 pub fn bind_workspace_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-k", ToggleSpotlight, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-k", ToggleSpotlight, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-b", ToggleSidebar, Some("BsshWorkspace")),
+        KeyBinding::new("ctrl-shift-p", ToggleSpotlight, Some("BsshWorkspace")),
+        KeyBinding::new("ctrl-shift-b", ToggleSidebar, Some("BsshWorkspace")),
         KeyBinding::new("cmd-b", ToggleSidebar, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-t", NewLocalShell, Some("BsshWorkspace")),
+        KeyBinding::new("ctrl-shift-t", NewLocalShell, Some("BsshWorkspace")),
         KeyBinding::new("cmd-t", NewLocalShell, Some("BsshWorkspace")),
-        KeyBinding::new("ctrl-w", CloseActiveSession, Some("BsshWorkspace")),
+        KeyBinding::new("ctrl-shift-w", CloseActiveSession, Some("BsshWorkspace")),
         KeyBinding::new("cmd-w", CloseActiveSession, Some("BsshWorkspace")),
         KeyBinding::new("ctrl-shift-d", DetachActiveSession, Some("BsshWorkspace")),
         KeyBinding::new("cmd-shift-d", DetachActiveSession, Some("BsshWorkspace")),
@@ -82,6 +91,26 @@ pub fn bind_workspace_keys(cx: &mut App) {
         KeyBinding::new("cmd-v", PasteToTerminal, Some("BsshWorkspace")),
         KeyBinding::new("ctrl-shift-f", FindInTerminal, Some("BsshWorkspace")),
         KeyBinding::new("cmd-f", FindInTerminal, Some("BsshWorkspace")),
+        KeyBinding::new("ctrl-shift-a", SelectAllTerminal, Some("BsshWorkspace")),
+        KeyBinding::new("cmd-a", SelectAllTerminal, Some("BsshWorkspace")),
+        KeyBinding::new(
+            "ctrl-shift-k",
+            ClearTerminalScrollback,
+            Some("BsshWorkspace"),
+        ),
+        KeyBinding::new(
+            "cmd-shift-k",
+            ClearTerminalScrollback,
+            Some("BsshWorkspace"),
+        ),
+        KeyBinding::new("ctrl-=", ZoomInTerminal, Some("BsshWorkspace")),
+        KeyBinding::new("ctrl-+", ZoomInTerminal, Some("BsshWorkspace")),
+        KeyBinding::new("cmd-=", ZoomInTerminal, Some("BsshWorkspace")),
+        KeyBinding::new("cmd-+", ZoomInTerminal, Some("BsshWorkspace")),
+        KeyBinding::new("ctrl--", ZoomOutTerminal, Some("BsshWorkspace")),
+        KeyBinding::new("cmd--", ZoomOutTerminal, Some("BsshWorkspace")),
+        KeyBinding::new("ctrl-0", ResetZoomTerminal, Some("BsshWorkspace")),
+        KeyBinding::new("cmd-0", ResetZoomTerminal, Some("BsshWorkspace")),
         KeyBinding::new("ctrl-1", ModeFocus, Some("BsshWorkspace")),
         KeyBinding::new("ctrl-2", ModeCanvas, Some("BsshWorkspace")),
         KeyBinding::new("ctrl-3", ModeFleet, Some("BsshWorkspace")),
@@ -94,8 +123,8 @@ pub fn bind_workspace_keys(cx: &mut App) {
     ]);
 }
 
-/// `(session_id, start_(col, row), end_(col, row))` for active terminal text selection.
-pub type TermSelection = (Uuid, (usize, usize), (usize, usize));
+/// `(session_id, start, end)` grid-absolute coordinates for active terminal text selection.
+pub type TermSelection = (Uuid, GridPoint, GridPoint);
 
 /// Top-level GPU-accelerated SSH workstation state.
 pub struct BsshWorkspace {
@@ -188,9 +217,6 @@ pub struct BsshWorkspace {
     pub pair_fields: [TextFieldState; 4],
     pub pair_active_field: Option<usize>,
     pub focus_pane_count: usize,
-    pub term_find_open: bool,
-    pub term_find_focused: bool,
-    pub term_find_field: TextFieldState,
     pub broadcast_prod_locked: bool,
     pub wire_route_mode: bool,
     pub selected_topology_node: Option<String>,
@@ -232,7 +258,14 @@ pub struct BsshWorkspace {
     pub toasts: ToastStack,
     pub last_diagnosis: Option<ErrorDiagnosisResult>,
     pub term_selection: Option<TermSelection>,
-    pub selecting_terminal: Option<(Uuid, (usize, usize))>,
+    pub selecting_terminal: Option<(Uuid, GridPoint)>,
+    pub term_search: HashMap<Uuid, TerminalSearchState>,
+    pub term_zoom: HashMap<Uuid, f32>,
+    pub term_context_menu: Option<TerminalContextMenuState>,
+    pub hovered_link: Option<(Uuid, String)>,
+    pub visual_bell_until: HashMap<Uuid, Instant>,
+    pub terminal_font_field: TextFieldState,
+    pub terminal_font_focused: bool,
     pub detached_windows: HashMap<Uuid, WindowHandle<DetachedTerminalWindow>>,
     pub(super) aurora_bg: Option<Arc<RenderImage>>,
     pub animation_wake: Arc<AtomicBool>,
@@ -312,6 +345,7 @@ impl BsshWorkspace {
         let last_trust_rev = core.trust.revision();
         let last_pair_status = core.pair_client.status();
         let dock_hovered = core.settings.dock_always_expanded;
+        let terminal_font_family = core.settings.terminal.font_family.clone();
 
         Self {
             core,
@@ -406,9 +440,6 @@ impl BsshWorkspace {
             pair_fields: default_pair_fields(),
             pair_active_field: None,
             focus_pane_count: 1,
-            term_find_open: false,
-            term_find_focused: false,
-            term_find_field: TextFieldState::new("Find in terminal output..."),
             broadcast_prod_locked: true,
             wire_route_mode: false,
             selected_topology_node: None,
@@ -456,6 +487,13 @@ impl BsshWorkspace {
             last_diagnosis: None,
             term_selection: None,
             selecting_terminal: None,
+            term_search: HashMap::new(),
+            term_zoom: HashMap::new(),
+            term_context_menu: None,
+            hovered_link: None,
+            visual_bell_until: HashMap::new(),
+            terminal_font_field: TextFieldState::with_value("JetBrains Mono", terminal_font_family),
+            terminal_font_focused: false,
             detached_windows: HashMap::new(),
             aurora_bg,
             animation_wake,

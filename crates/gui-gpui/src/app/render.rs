@@ -6,15 +6,17 @@ use std::time::Instant;
 use bssh_gui_core::events::{OverlayKind, ToastLevel, WorkspaceMode};
 use bssh_gui_core::sftp::TransferStatus;
 use gpui::{
-    AnyElement, ClipboardItem, Context, FontWeight, ImageSource, MouseButton, MouseMoveEvent,
-    ObjectFit, Window, div, img, prelude::*, px,
+    AnyElement, Context, FontWeight, ImageSource, MouseButton, MouseMoveEvent, ObjectFit, Window,
+    div, img, prelude::*, px,
 };
 
 use super::helpers::extract_inline_command;
 use super::{
-    BsshWorkspace, CloseActiveSession, CloseOverlay, CopyTerminalSelection, DetachActiveSession,
-    FindInTerminal, ModeAiJail, ModeCanvas, ModeFiles, ModeFleet, ModeFocus, ModeReplay,
-    ModeSettings, ModeTrust, NewLocalShell, PasteToTerminal, ToggleSidebar, ToggleSpotlight,
+    BsshWorkspace, ClearTerminalScrollback, CloseActiveSession, CloseOverlay,
+    CopyTerminalSelection, DetachActiveSession, FindInTerminal, ModeAiJail, ModeCanvas, ModeFiles,
+    ModeFleet, ModeFocus, ModeReplay, ModeSettings, ModeTrust, NewLocalShell, PasteToTerminal,
+    ResetZoomTerminal, SelectAllTerminal, ToggleSidebar, ToggleSpotlight, ZoomInTerminal,
+    ZoomOutTerminal,
 };
 use crate::components::badges::{ghost_button, pill_chip, risk_badge, section_eyebrow};
 use crate::components::dock::{DOCK_COLLAPSED_RESERVE_PX, render_dock};
@@ -22,6 +24,7 @@ use crate::components::overlays::{
     render_active_overlay, render_add_host_modal, render_confirm_modal,
 };
 use crate::components::resize_handle::ResizeAxis;
+use crate::components::terminal_context_menu::render_terminal_context_menu;
 use crate::components::toast::render_toast_stack;
 use crate::components::top_bar::render_top_bar;
 use crate::components::window_chrome::render_window_resize_edges;
@@ -283,6 +286,29 @@ impl Render for BsshWorkspace {
                     {
                         this.term_selection = None;
                     }
+                    if this
+                        .selecting_terminal
+                        .is_some_and(|(sel_sid, _)| sel_sid == sid)
+                    {
+                        this.selecting_terminal = None;
+                    }
+                    this.term_search.remove(&sid);
+                    this.term_zoom.remove(&sid);
+                    this.visual_bell_until.remove(&sid);
+                    if this
+                        .hovered_link
+                        .as_ref()
+                        .is_some_and(|(link_sid, _)| *link_sid == sid)
+                    {
+                        this.hovered_link = None;
+                    }
+                    if this
+                        .term_context_menu
+                        .as_ref()
+                        .is_some_and(|menu| menu.session_id == sid)
+                    {
+                        this.term_context_menu = None;
+                    }
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }
@@ -298,13 +324,10 @@ impl Render for BsshWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &CopyTerminalSelection, _window, cx| {
-                if let Some((sid, start, end)) = this.term_selection {
-                    let text = this.core.sessions.extract_text(sid, start, end);
-                    if !text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        this.push_toast("Copied terminal selection");
-                        cx.notify();
-                    }
+                if let Some((sid, _, _)) = this.term_selection
+                    && this.copy_terminal_selection(sid, cx)
+                {
+                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &PasteToTerminal, _window, cx| {
@@ -316,13 +339,60 @@ impl Render for BsshWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &FindInTerminal, window, cx| {
-                if matches!(this.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas) {
-                    if this.core.mode != WorkspaceMode::Focus {
-                        this.core.set_mode(WorkspaceMode::Focus);
+                if matches!(this.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
+                    && let Some(sid) = this.core.active_session_id()
+                {
+                    let is_open = this.term_search.get(&sid).is_some_and(|s| s.open);
+                    if is_open {
+                        this.close_terminal_search(sid);
+                    } else {
+                        this.open_terminal_search(sid);
                     }
-                    this.term_find_open = !this.term_find_open;
-                    this.term_find_focused = this.term_find_open;
                     window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectAllTerminal, _window, cx| {
+                if this.core.overlay == OverlayKind::None
+                    && matches!(this.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
+                    && let Some(sid) = this.core.active_session_id()
+                {
+                    this.select_all_terminal(sid);
+                    cx.notify();
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &ClearTerminalScrollback, _window, cx| {
+                    if this.core.overlay == OverlayKind::None
+                        && matches!(this.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
+                        && let Some(sid) = this.core.active_session_id()
+                    {
+                        this.clear_terminal_scrollback(sid);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ZoomInTerminal, _window, cx| {
+                if matches!(this.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
+                    && let Some(sid) = this.core.active_session_id()
+                {
+                    this.adjust_session_zoom(sid, 1.0);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOutTerminal, _window, cx| {
+                if matches!(this.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
+                    && let Some(sid) = this.core.active_session_id()
+                {
+                    this.adjust_session_zoom(sid, -1.0);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ResetZoomTerminal, _window, cx| {
+                if matches!(this.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
+                    && let Some(sid) = this.core.active_session_id()
+                {
+                    this.reset_session_zoom(sid);
                     cx.notify();
                 }
             }))
@@ -416,6 +486,8 @@ impl Render for BsshWorkspace {
             }))
             .on_action(cx.listener(|this, _: &ModeSettings, window, cx| {
                 this.sync_llm_form_from_core();
+                this.terminal_font_field
+                    .set_value(this.core.settings.terminal.font_family.clone());
                 this.core.set_mode(WorkspaceMode::Settings);
                 this.core.set_overlay(OverlayKind::None);
                 this.clear_transient_focus();
@@ -505,6 +577,28 @@ impl Render for BsshWorkspace {
         }
         if let Some(toast_stack) = render_toast_stack(self, &tokens, cx) {
             root = root.child(toast_stack);
+        }
+        if let Some(menu_state) = self.term_context_menu.as_ref() {
+            let session_id = menu_state.session_id;
+            let entity_action = cx.entity();
+            let entity_dismiss = cx.entity();
+            root = root.child(render_terminal_context_menu(
+                menu_state,
+                window.viewport_size(),
+                &tokens,
+                move |action, window, cx| {
+                    entity_action.update(cx, |this, cx| {
+                        this.execute_terminal_menu_action(session_id, action, window, cx);
+                        cx.notify();
+                    });
+                },
+                move |_window, cx| {
+                    entity_dismiss.update(cx, |this, cx| {
+                        this.dismiss_terminal_context_menu();
+                        cx.notify();
+                    });
+                },
+            ));
         }
 
         tracing::debug!(

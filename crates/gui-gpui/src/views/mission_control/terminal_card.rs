@@ -1,8 +1,10 @@
 //! Right-column `Card-LivingTerminal` housing the header, GPU terminal, banners, and SFTP strip.
 
+use std::time::Instant;
+
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
 use bssh_gui_core::osc::ProgressState;
-use gpui::{AnyElement, ClipboardItem, Context, FontWeight, div, prelude::*, px, relative};
+use gpui::{AnyElement, Context, FontWeight, MouseButton, div, prelude::*, px, relative};
 
 use super::helpers::{
     compact_status_pill, header_action_pill, session_crypto_pill, strip_uri_scheme,
@@ -12,7 +14,11 @@ use super::terminal_banners::{
 };
 use crate::app::BsshWorkspace;
 use crate::components::badges::{primary_cta_button, status_dot};
-use crate::components::terminal_element::TerminalElement;
+use crate::components::terminal_element::{TerminalElement, TerminalRenderOptions};
+use crate::components::terminal_pane::{
+    render_jump_to_bottom_pill, workspace_search_bar_callbacks,
+};
+use crate::components::terminal_search_bar::render_terminal_search_bar;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, shadow_island};
 
 pub(super) fn render_living_terminal_card(
@@ -59,6 +65,41 @@ pub(super) fn render_living_terminal_card(
         .gap(px(6.0))
         .flex_shrink_0();
 
+    if let Some(session) = active_session.as_ref()
+        && ws.term_zoom.contains_key(&session.id)
+    {
+        let sid = session.id;
+        let zoom_label = format!("{:.0}px", ws.effective_font_size(sid));
+        header_actions = header_actions.child(
+            div()
+                .id("mc-term-zoom-badge")
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(26.0))
+                .px(px(9.0))
+                .rounded_full()
+                .bg(tokens.tint(tokens.accent_sage, 0.12))
+                .border_1()
+                .border_color(tokens.tint(tokens.accent_sage, 0.30))
+                .font_family(FONT_MONO)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(tokens.accent_sage)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_wash))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    this.reset_session_zoom(sid);
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }))
+                .child(zoom_label),
+        );
+    }
+
     if let (Some(session), Some((start, end))) = (active_session.as_ref(), selection)
         && start != end
     {
@@ -78,14 +119,11 @@ pub(super) fn render_living_terminal_card(
                 .border_color(tokens.tint(tokens.accent_sage, 0.36))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_wash))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                    cx.stop_propagation();
+                })
                 .on_click(cx.listener(move |this, _ev, window, cx| {
-                    let text = this.core.sessions.extract_text(sid, start, end);
-                    if !text.is_empty() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        this.push_toast("Copied terminal selection to clipboard");
-                    }
-                    this.term_selection = None;
-                    this.selecting_terminal = None;
+                    let _ = this.copy_terminal_selection(sid, cx);
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }))
@@ -355,7 +393,51 @@ pub(super) fn render_living_terminal_card(
                     ),
                 )
         } else {
-            div()
+            let sid = session.id;
+            let palette = ws.core.palette();
+            let term_prefs = &ws.core.settings.terminal;
+            let search = ws.term_search.get(&sid).cloned();
+            let search_open = search.as_ref().is_some_and(|s| s.open);
+            let (search_matches, active_search_match) = match search.as_ref() {
+                Some(s) if s.open => (
+                    s.matches.clone(),
+                    (!s.matches.is_empty()).then_some(s.active_index.min(s.matches.len() - 1)),
+                ),
+                _ => (Vec::new(), None),
+            };
+            let hovered_link = ws
+                .hovered_link
+                .as_ref()
+                .filter(|(link_sid, _)| *link_sid == sid)
+                .map(|(_, url)| url.clone());
+            let visual_bell_active = ws
+                .visual_bell_until
+                .get(&sid)
+                .is_some_and(|until| *until > Instant::now());
+            let display_offset = ws
+                .core
+                .sessions
+                .snapshot_grid_shared(sid, &palette)
+                .map(|snap| snap.display_offset)
+                .unwrap_or(0);
+            let workspace = cx.entity();
+            let options = TerminalRenderOptions {
+                font_family: term_prefs.font_family.clone(),
+                font_size: ws.effective_font_size(sid),
+                line_height_ratio: ws.core.effects.line_height,
+                cursor_style: term_prefs.cursor_style,
+                cursor_blink: term_prefs.cursor_blink,
+                focused: true,
+                allow_splits: false,
+                visual_bell_active,
+                selection,
+                search_matches,
+                active_search_match,
+                hovered_link,
+            };
+
+            let mut term_wrap = div()
+                .relative()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -364,16 +446,39 @@ pub(super) fn render_living_terminal_card(
                 .w_full()
                 .overflow_hidden()
                 .child(TerminalElement::new(
-                    session.id,
+                    sid,
                     ws.core.sessions.clone(),
-                    ws.core.palette(),
+                    palette,
                     *tokens,
-                    ws.core.effects.font_size_px,
-                    ws.core.effects.line_height,
-                    true,
-                    selection,
-                    cx.entity(),
-                ))
+                    options,
+                    workspace.clone(),
+                ));
+
+            if search_open && let Some(ref search_state) = search {
+                term_wrap = term_wrap.child(render_terminal_search_bar(
+                    search_state,
+                    tokens,
+                    workspace_search_bar_callbacks(workspace.clone(), sid),
+                ));
+            }
+
+            if display_offset > 0 {
+                let jump_ws = workspace;
+                term_wrap = term_wrap.child(render_jump_to_bottom_pill(
+                    "mc-term-jump-bottom",
+                    display_offset,
+                    tokens,
+                    move |window, cx| {
+                        jump_ws.update(cx, |this, cx| {
+                            this.core.sessions.scroll_to_bottom(sid);
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+
+            term_wrap
         }
     } else {
         div()

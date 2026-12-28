@@ -12,19 +12,81 @@ impl BsshWorkspace {
         ks: &Keystroke,
         cx: &mut Context<Self>,
     ) -> bool {
-        // Terminal Focus Find bar
-        if self.core.mode == WorkspaceMode::Focus && self.term_find_open && self.term_find_focused {
-            if ks.key == "escape" {
-                self.term_find_open = false;
-                self.term_find_focused = false;
-                cx.notify();
-            } else {
-                let clip = clipboard_for_paste(ks, cx);
-                if self.term_find_field.handle_key(ks, clip) {
+        // Settings -> Terminal & Logs custom font family input
+        if self.core.mode == WorkspaceMode::Settings && self.terminal_font_focused {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.terminal_font_focused = false;
                     cx.notify();
+                }
+                "enter" => {
+                    let font = self.terminal_font_field.value.trim().to_string();
+                    let resolved = if font.is_empty() {
+                        "JetBrains Mono".to_string()
+                    } else {
+                        font
+                    };
+                    self.terminal_font_field.set_value(resolved.clone());
+                    self.core.settings.terminal.font_family = resolved;
+                    self.terminal_font_focused = false;
+                    self.persist_settings();
+                    cx.notify();
+                }
+                _ => {
+                    let clip = clipboard_for_paste(ks, cx);
+                    if self.terminal_font_field.handle_key(ks, clip) {
+                        let font = self.terminal_font_field.value.trim().to_string();
+                        if !font.is_empty() {
+                            self.core.settings.terminal.font_family = font;
+                            self.persist_settings();
+                        }
+                        cx.notify();
+                    }
                 }
             }
             return true;
+        }
+
+        // Pane-scoped Terminal Search bar (Focus & Canvas)
+        if matches!(self.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas) {
+            let search_sid = self
+                .core
+                .active_session_id()
+                .filter(|sid| {
+                    self.term_search
+                        .get(sid)
+                        .is_some_and(|s| s.open && s.focused)
+                })
+                .or_else(|| {
+                    self.term_search
+                        .iter()
+                        .find(|(_, s)| s.open && s.focused)
+                        .map(|(sid, _)| *sid)
+                });
+            if let Some(sid) = search_sid {
+                match ks.key.as_str() {
+                    "escape" => {
+                        self.close_terminal_search(sid);
+                        cx.notify();
+                    }
+                    "enter" => {
+                        self.step_terminal_search(sid, !ks.modifiers.shift);
+                        cx.notify();
+                    }
+                    _ => {
+                        let clip = clipboard_for_paste(ks, cx);
+                        let mutated = self
+                            .term_search
+                            .get_mut(&sid)
+                            .is_some_and(|state| state.query.handle_key(ks, clip));
+                        if mutated {
+                            self.refresh_terminal_search(sid);
+                            cx.notify();
+                        }
+                    }
+                }
+                return true;
+            }
         }
 
         // Replay Connection History search field
@@ -232,12 +294,28 @@ impl BsshWorkspace {
                 paste_into_field(&mut self.teams_passphrase_field, text);
                 return true;
             }
-        } else if self.core.mode == WorkspaceMode::Focus
-            && self.term_find_open
-            && self.term_find_focused
-        {
-            paste_into_field(&mut self.term_find_field, text);
-            return true;
+        } else if matches!(self.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas) {
+            let search_sid = self
+                .core
+                .active_session_id()
+                .filter(|sid| {
+                    self.term_search
+                        .get(sid)
+                        .is_some_and(|s| s.open && s.focused)
+                })
+                .or_else(|| {
+                    self.term_search
+                        .iter()
+                        .find(|(_, s)| s.open && s.focused)
+                        .map(|(sid, _)| *sid)
+                });
+            if let Some(sid) = search_sid {
+                if let Some(state) = self.term_search.get_mut(&sid) {
+                    paste_into_field(&mut state.query, text);
+                }
+                self.refresh_terminal_search(sid);
+                return true;
+            }
         } else if self.core.mode == WorkspaceMode::Replay
             && self.replay_tab == 1
             && self.history_search_focused
@@ -245,6 +323,15 @@ impl BsshWorkspace {
             paste_into_field(&mut self.history_search_field, text);
             return true;
         } else if self.core.mode == WorkspaceMode::Settings {
+            if self.terminal_font_focused {
+                paste_into_field(&mut self.terminal_font_field, text);
+                let font = self.terminal_font_field.value.trim().to_string();
+                if !font.is_empty() {
+                    self.core.settings.terminal.font_family = font;
+                    self.persist_settings();
+                }
+                return true;
+            }
             if self.vault_passphrase_focused {
                 paste_into_field(&mut self.vault_passphrase_field, text);
                 return true;
@@ -263,9 +350,24 @@ impl BsshWorkspace {
 
     /// Dismisses the highest-priority inline mode field focus on Escape. Returns `true` if one was active.
     pub(super) fn dismiss_focused_mode_field(&mut self) -> bool {
-        if self.term_find_open {
-            self.term_find_open = false;
-            self.term_find_focused = false;
+        if matches!(self.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas) {
+            let open_sid = self
+                .core
+                .active_session_id()
+                .filter(|sid| self.term_search.get(sid).is_some_and(|s| s.open))
+                .or_else(|| {
+                    self.term_search
+                        .iter()
+                        .find(|(_, s)| s.open)
+                        .map(|(sid, _)| *sid)
+                });
+            if let Some(sid) = open_sid {
+                self.close_terminal_search(sid);
+                return true;
+            }
+        }
+        if self.terminal_font_focused {
+            self.terminal_font_focused = false;
             return true;
         }
         if self.sftp_rename_focused || self.sftp_rename_target.is_some() {
@@ -366,7 +468,11 @@ impl BsshWorkspace {
         self.keygen_focused = false;
         self.krb_active_field = None;
         self.teams_passphrase_focused = false;
-        self.term_find_focused = false;
+        self.terminal_font_focused = false;
+        self.term_context_menu = None;
+        for search in self.term_search.values_mut() {
+            search.focused = false;
+        }
         self.history_search_focused = false;
         self.dock_hovered = self.core.settings.dock_always_expanded;
     }

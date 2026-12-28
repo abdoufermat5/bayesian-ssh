@@ -242,6 +242,19 @@ fn render_framed_pane(
         .term_selection
         .filter(|(sel_sid, _, _)| *sel_sid == sid)
         .map(|(_, start, end)| (start, end));
+    let term_prefs = &ws.core.settings.terminal;
+    let font_size = ws.effective_font_size(sid);
+    let is_zoomed = ws.term_zoom.contains_key(&sid);
+    let visual_bell_active = ws
+        .visual_bell_until
+        .get(&sid)
+        .is_some_and(|until| *until > std::time::Instant::now());
+    let search = ws.term_search.get(&sid).cloned();
+    let hovered_link = ws
+        .hovered_link
+        .as_ref()
+        .filter(|(link_sid, _)| *link_sid == sid)
+        .map(|(_, url)| url.clone());
 
     div()
         .flex()
@@ -264,15 +277,23 @@ fn render_framed_pane(
                 title: session.title,
                 route: session.host_uri,
                 pqc: session.pqc,
-                font_size: ws.core.effects.font_size_px,
+                font_family: term_prefs.font_family.clone(),
+                font_size,
                 line_height: ws.core.effects.line_height,
+                cursor_style: term_prefs.cursor_style,
+                cursor_blink: term_prefs.cursor_blink,
                 focused,
                 detached: ws.is_session_detached(sid),
+                allow_splits: true,
+                is_zoomed,
+                visual_bell_active,
                 foreign_workspace: (session.workspace != ws.core.active_workspace)
                     .then_some(session.workspace),
                 sessions: ws.core.sessions.clone(),
                 palette: ws.core.palette(),
                 selection,
+                search,
+                hovered_link,
                 progress: Some(session.progress),
                 last_command: session.last_error_block,
             },

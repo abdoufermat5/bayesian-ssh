@@ -5,7 +5,9 @@ use gpui::{Context, KeyDownEvent, Keystroke, Window};
 
 use super::BsshWorkspace;
 use super::helpers::{clipboard_for_paste, paste_into_field};
-use crate::components::overlays::PendingConfirmAction;
+use crate::components::terminal_protocol::{
+    encode_keystroke, should_smart_copy, should_smart_paste,
+};
 
 impl BsshWorkspace {
     pub(super) fn handle_key_down(
@@ -28,8 +30,44 @@ impl BsshWorkspace {
                     cx.notify();
                 }
                 "enter" => {
-                    self.execute_pending_confirm();
+                    self.execute_pending_confirm(cx);
                     window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 0b. Terminal Right-Click Context Menu keyboard navigation
+        if self.term_context_menu.is_some() {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.dismiss_terminal_context_menu();
+                    cx.notify();
+                }
+                "up" => {
+                    if let Some(menu) = self.term_context_menu.as_mut() {
+                        menu.move_selection(-1);
+                    }
+                    cx.notify();
+                }
+                "down" => {
+                    if let Some(menu) = self.term_context_menu.as_mut() {
+                        menu.move_selection(1);
+                    }
+                    cx.notify();
+                }
+                "enter" => {
+                    if let Some((sid, action)) = self
+                        .term_context_menu
+                        .as_ref()
+                        .and_then(|menu| menu.selected_action().map(|a| (menu.session_id, a)))
+                    {
+                        self.execute_terminal_menu_action(sid, action, window, cx);
+                    } else {
+                        self.dismiss_terminal_context_menu();
+                    }
                     cx.notify();
                 }
                 _ => {}
@@ -137,11 +175,77 @@ impl BsshWorkspace {
         // 4. Active Terminal PTY / external transport input routing
         if self.core.overlay == OverlayKind::None
             && matches!(self.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
-            && let Some(bytes) = keystroke_to_terminal_bytes(ks)
+            && let Some(sid) = self.core.active_session_id()
         {
-            self.term_selection = None;
-            if self.core.send_input_active(&bytes) > 0 {
-                cx.notify();
+            // Scrollback navigation shortcuts (Shift+PgUp / PgDn / Home / End).
+            if ks.modifiers.shift
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+            {
+                let page_rows = self
+                    .core
+                    .sessions
+                    .grid_dimensions(sid)
+                    .map(|(_, rows)| rows.saturating_sub(1).max(1) as i32)
+                    .unwrap_or(20);
+                match ks.key.as_str() {
+                    "pageup" => {
+                        self.core.sessions.scroll_display(sid, page_rows);
+                        cx.notify();
+                        return;
+                    }
+                    "pagedown" => {
+                        self.core.sessions.scroll_display(sid, -page_rows);
+                        cx.notify();
+                        return;
+                    }
+                    "home" => {
+                        self.core.sessions.scroll_to_top(sid);
+                        cx.notify();
+                        return;
+                    }
+                    "end" => {
+                        self.core.sessions.scroll_to_bottom(sid);
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+
+            // Smart Ctrl+C / Ctrl+V clipboard shortcuts when enabled in Settings.
+            let smart_cv = self.core.settings.terminal.smart_ctrl_c_v;
+            let has_selection = self
+                .term_selection
+                .is_some_and(|(sel_sid, start, end)| sel_sid == sid && start != end);
+            if should_smart_copy(smart_cv, ks, has_selection) {
+                if self.copy_terminal_selection(sid, cx) {
+                    cx.notify();
+                }
+                return;
+            }
+            if should_smart_paste(smart_cv, ks) {
+                self.paste_clipboard_to_session(sid, cx);
+                return;
+            }
+
+            let app_cursor = self.core.sessions.mode_flags(sid).app_cursor;
+            if let Some(bytes) = encode_keystroke(ks, app_cursor) {
+                self.term_selection = None;
+                let scroll_bottom = self.core.settings.terminal.scroll_to_bottom_on_input;
+                if self.core.send_input_active(&bytes) > 0 {
+                    if scroll_bottom {
+                        if self.core.is_broadcast_active() {
+                            for target_id in self.core.broadcast.dispatchable_targets() {
+                                self.core.sessions.scroll_to_bottom(target_id);
+                            }
+                        } else {
+                            self.core.sessions.scroll_to_bottom(sid);
+                        }
+                    }
+                    cx.notify();
+                }
             }
         }
     }
@@ -325,21 +429,10 @@ impl BsshWorkspace {
         } else if self.core.overlay == OverlayKind::None
             && matches!(self.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
         {
-            if self.core.settings.terminal.confirm_multiline_paste && text.contains('\n') {
-                if let Some(session_id) = self.core.active_session_id() {
-                    let line_count = text.lines().count().max(2);
-                    self.request_confirm(PendingConfirmAction::MultilinePaste {
-                        session_id,
-                        text,
-                        line_count,
-                    });
-                } else {
-                    return;
-                }
-            } else {
-                self.term_selection = None;
-                let _ = self.core.send_input_active(text.as_bytes());
+            if let Some(session_id) = self.core.active_session_id() {
+                self.paste_text_to_session(session_id, text, cx);
             }
+            return;
         } else {
             return;
         }
@@ -351,6 +444,8 @@ impl BsshWorkspace {
 
         if self.pending_confirm.is_some() {
             self.pending_confirm = None;
+        } else if self.term_context_menu.is_some() {
+            self.dismiss_terminal_context_menu();
         } else if self.add_host_open {
             self.add_host_open = false;
             self.editing_host_id = None;
@@ -378,67 +473,5 @@ impl BsshWorkspace {
             let _ = self.core.send_input_active(b"\x1b");
         }
         cx.notify();
-    }
-}
-
-pub(crate) fn keystroke_to_terminal_bytes(ks: &Keystroke) -> Option<Vec<u8>> {
-    if ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift {
-        let key = ks.key.as_str();
-        if key.len() == 1 {
-            let b = key.as_bytes()[0].to_ascii_lowercase();
-            if b.is_ascii_lowercase() {
-                return Some(vec![b - b'a' + 1]);
-            }
-        }
-        return match key {
-            "[" => Some(vec![0x1b]),
-            "\\" => Some(vec![0x1c]),
-            "]" => Some(vec![0x1d]),
-            "^" => Some(vec![0x1e]),
-            "_" => Some(vec![0x1f]),
-            "space" | "@" => Some(vec![0x00]),
-            _ => None,
-        };
-    }
-
-    if ks.modifiers.control {
-        return None;
-    }
-
-    match ks.key.as_str() {
-        "enter" => Some(b"\r".to_vec()),
-        "backspace" => Some(vec![0x7f]),
-        "tab" if ks.modifiers.shift => Some(b"\x1b[Z".to_vec()),
-        "tab" => Some(b"\t".to_vec()),
-        "up" => Some(b"\x1b[A".to_vec()),
-        "down" => Some(b"\x1b[B".to_vec()),
-        "right" => Some(b"\x1b[C".to_vec()),
-        "left" => Some(b"\x1b[D".to_vec()),
-        "home" => Some(b"\x1b[H".to_vec()),
-        "end" => Some(b"\x1b[F".to_vec()),
-        "pageup" => Some(b"\x1b[5~".to_vec()),
-        "pagedown" => Some(b"\x1b[6~".to_vec()),
-        "insert" => Some(b"\x1b[2~".to_vec()),
-        "delete" => Some(b"\x1b[3~".to_vec()),
-        "escape" => Some(vec![0x1b]),
-        "space" => Some(b" ".to_vec()),
-        _ if ks.modifiers.alt => {
-            let ch = ks.key_char.as_deref().unwrap_or(ks.key.as_str());
-            if ch.len() == 1 && ch.chars().all(|c| !c.is_control()) {
-                let mut out = vec![0x1b];
-                out.extend_from_slice(ch.as_bytes());
-                Some(out)
-            } else {
-                None
-            }
-        }
-        _ => {
-            let ch = ks.key_char.as_deref()?;
-            if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
-                Some(ch.as_bytes().to_vec())
-            } else {
-                None
-            }
-        }
     }
 }

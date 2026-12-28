@@ -86,6 +86,7 @@ pub fn render_settings(
                     this.vault_passphrase_focused = false;
                     this.vault_secret_focused = false;
                     this.llm_active_field = None;
+                    this.terminal_font_focused = false;
                     cx.notify();
                 }))
                 .child(icon(
@@ -135,14 +136,16 @@ pub fn render_settings(
             .child(workspace_deck::render_components_card(ws, tokens, cx)),
         1 => content
             .child(appearance::render_theme_card(ws, tokens, cx))
-            .child(appearance::render_typography_and_effects_card(
-                ws, tokens, cx,
-            )),
+            .child(appearance::render_gpu_effects_card(ws, tokens, cx)),
         2 => content
-            .child(terminal_prefs::render_mux_card(ws, tokens, cx))
-            .child(terminal_prefs::render_terminal_behavior_card(
+            .child(terminal_prefs::render_clipboard_mouse_card(ws, tokens, cx))
+            .child(terminal_prefs::render_typography_cursor_card(
                 ws, tokens, cx,
-            )),
+            ))
+            .child(terminal_prefs::render_scrollback_safety_card(
+                ws, tokens, cx,
+            ))
+            .child(terminal_prefs::render_mux_card(ws, tokens, cx)),
         3 => {
             let mut pane =
                 content.child(credentials_security::render_pqc_policy_card(ws, tokens, cx));

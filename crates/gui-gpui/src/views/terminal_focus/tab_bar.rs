@@ -18,7 +18,7 @@ pub(super) fn render_session_tab_bar(
     let broadcast_on = ws.core.is_broadcast_active();
     let pair_active = ws.core.pair_ops.state().active;
     let recording = active_id.is_some_and(|sid| ws.core.is_session_recording(sid));
-    let find_open = ws.term_find_open;
+    let find_open = active_id.is_some_and(|sid| ws.term_search.get(&sid).is_some_and(|s| s.open));
     let modules = &ws.core.settings.modules;
     let hover_wash = tokens.hover_wash();
     let border_strong = tokens.border_strong;
@@ -263,10 +263,16 @@ pub(super) fn render_session_tab_bar(
         .child(splits)
         .child(
             toggle_pill("focus-find-toggle", find_open, tokens.accent_sage, tokens)
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.term_find_open = !this.term_find_open;
-                    this.term_find_focused = this.term_find_open;
-                    cx.notify();
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    if let Some(sid) = this.core.active_session_id() {
+                        if this.term_search.get(&sid).is_some_and(|s| s.open) {
+                            this.close_terminal_search(sid);
+                        } else {
+                            this.open_terminal_search(sid);
+                        }
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }
                 }))
                 .child(icon(
                     "search",

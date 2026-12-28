@@ -1,8 +1,9 @@
 //! Hardware-accelerated GPU terminal element implementing `gpui::Element`.
 //!
-//! Renders cell backgrounds, selection highlights, cursor geometry, and pre-shaped
-//! monospace glyph runs directly into GPUI's scene graph with live PTY auto-resize,
-//! smooth scrollback wheel support, and exact cell-coordinate mouse selection.
+//! Renders cell backgrounds, search highlights, grid-anchored selection highlights,
+//! configurable blinking cursor geometry, visual bell flashes, thin scrollbars, and
+//! pre-shaped monospace glyph runs directly into GPUI's scene graph with live PTY
+//! auto-resize, smooth scrollback wheel support, mouse reporting, and hyperlinks.
 
 mod input;
 mod layout;
@@ -11,7 +12,10 @@ mod paint;
 use std::panic;
 use std::sync::Arc;
 
-use bssh_gui_core::terminal::{SessionManager, TerminalGridSnapshot};
+use bssh_gui_core::settings_store::CursorStyleSetting;
+use bssh_gui_core::terminal::{
+    GridPoint, SessionManager, TerminalGridSnapshot, TerminalSearchMatch,
+};
 use bssh_gui_core::theme::ThemePalette;
 use gpui::{
     App, Bounds, Element, ElementId, Entity, GlobalElementId, Hitbox, InspectorElementId, LayoutId,
@@ -45,11 +49,53 @@ impl From<Entity<DetachedTerminalWindow>> for TerminalHost {
     }
 }
 
+/// Visual, behavioral, and overlay rendering options passed to [`TerminalElement`].
+#[derive(Debug, Clone)]
+pub struct TerminalRenderOptions {
+    pub font_family: String,
+    pub font_size: f32,
+    pub line_height_ratio: f32,
+    pub cursor_style: CursorStyleSetting,
+    pub cursor_blink: bool,
+    pub focused: bool,
+    pub allow_splits: bool,
+    pub visual_bell_active: bool,
+    pub selection: Option<(GridPoint, GridPoint)>,
+    pub search_matches: Vec<TerminalSearchMatch>,
+    pub active_search_match: Option<usize>,
+    pub hovered_link: Option<String>,
+}
+
+/// Resolved cursor shape after combining DECSCUSR sequence and user preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RenderedCursorShape {
+    Block,
+    Beam,
+    Underline,
+    HollowBlock,
+}
+
+/// Pre-computed cursor geometry and shape for the current frame.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CursorDraw {
+    pub(super) rect: Bounds<Pixels>,
+    pub(super) shape: RenderedCursorShape,
+}
+
 /// Inner horizontal padding inside the GPU terminal canvas (pixels).
 pub(super) const TERMINAL_PAD_X: f32 = 10.0;
 
 /// Inner vertical padding inside the GPU terminal canvas (pixels).
 pub(super) const TERMINAL_PAD_Y: f32 = 6.0;
+
+/// Width of the clickable scrollbar track along the right edge (pixels).
+pub(super) const SCROLLBAR_TRACK_WIDTH: f32 = 10.0;
+
+/// Width of the visible rounded scrollbar thumb (pixels).
+pub(super) const SCROLLBAR_THUMB_WIDTH: f32 = 4.0;
+
+/// Distance from the right edge of the terminal bounds to the scrollbar thumb's left edge (pixels).
+pub(super) const SCROLLBAR_RIGHT_INSET: f32 = 6.0;
 
 /// Hardware-accelerated GPU terminal grid element.
 ///
@@ -60,28 +106,18 @@ pub struct TerminalElement {
     pub(super) sessions: SessionManager,
     pub(super) palette: ThemePalette,
     pub(super) tokens: PaletteTokens,
-    pub(super) font_size: f32,
-    pub(super) line_height_ratio: f32,
-    pub(super) focused: bool,
-    pub(super) selection: Option<((usize, usize), (usize, usize))>,
+    pub(super) options: TerminalRenderOptions,
     pub(super) host: TerminalHost,
 }
 
 impl TerminalElement {
     /// Creates a new GPU terminal element bound to a live `SessionManager` session.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "TerminalElement owns layout metrics, palette tokens, selection state, and host handle for direct GPU painting"
-    )]
     pub fn new(
         session_id: Uuid,
         sessions: SessionManager,
         palette: ThemePalette,
         tokens: PaletteTokens,
-        font_size: f32,
-        line_height_ratio: f32,
-        focused: bool,
-        selection: Option<((usize, usize), (usize, usize))>,
+        options: TerminalRenderOptions,
         host: impl Into<TerminalHost>,
     ) -> Self {
         Self {
@@ -89,10 +125,7 @@ impl TerminalElement {
             sessions,
             palette,
             tokens,
-            font_size,
-            line_height_ratio,
-            focused,
-            selection,
+            options,
             host: host.into(),
         }
     }
@@ -107,8 +140,11 @@ pub struct TerminalPrepaintState {
     pub(super) cols: usize,
     pub(super) rows: usize,
     pub(super) bg_quads: BgQuadList,
+    pub(super) search_quads: Vec<(Bounds<Pixels>, bool)>,
     pub(super) selection_quads: Vec<Bounds<Pixels>>,
-    pub(super) cursor_rect: Option<Bounds<Pixels>>,
+    pub(super) cursor_draw: Option<CursorDraw>,
+    pub(super) scrollbar_thumb: Option<Bounds<Pixels>>,
+    pub(super) hyperlink_hovered: bool,
     pub(super) shaped_lines: ShapedLineList,
     pub(super) snapshot: Option<Arc<TerminalGridSnapshot>>,
 }

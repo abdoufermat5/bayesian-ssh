@@ -1,88 +1,14 @@
-//! Contextual find, broadcast, pair-ops, divergence, and OSC 133 strips for Focus view.
+//! Contextual broadcast, pair-ops, divergence, and OSC 133 strips for Focus view.
 
 use bssh_gui_core::osc::CommandBlock;
 use bssh_gui_core::pair_ops::PeerRole;
 use gpui::{AnyElement, ClipboardItem, Context, FontWeight, div, prelude::*, px};
-use uuid::Uuid;
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{
-    ghost_button, icon_button, pill_chip, section_eyebrow, status_dot, tinted_button,
+    ghost_button, pill_chip, section_eyebrow, status_dot, tinted_button,
 };
-use crate::components::text_input::render_text_field;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon};
-
-pub(super) fn render_find_strip(
-    ws: &BsshWorkspace,
-    active_id: Option<Uuid>,
-    tokens: &PaletteTokens,
-    cx: &mut Context<BsshWorkspace>,
-) -> AnyElement {
-    let query = &ws.term_find_field.value;
-    let match_count = if query.is_empty() {
-        0
-    } else {
-        active_id
-            .map(|sid| ws.core.search_terminal_lines(sid, query).len())
-            .unwrap_or(0)
-    };
-
-    let count_label = if query.is_empty() {
-        "Type to search".to_string()
-    } else if match_count == 1 {
-        "1 match".to_string()
-    } else {
-        format!("{match_count} matches")
-    };
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(12.0))
-        .bg(tokens.bg_surface)
-        .border_1()
-        .border_color(tokens.border_subtle)
-        .flex_shrink_0()
-        .child(
-            div().flex_1().min_w_0().child(
-                render_text_field(
-                    "focus-find-input",
-                    &ws.term_find_field,
-                    ws.term_find_focused,
-                    Some("search"),
-                    tokens,
-                )
-                .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.term_find_focused = true;
-                    cx.notify();
-                })),
-            ),
-        )
-        .child(div().font_family(FONT_MONO).child(pill_chip(
-            count_label,
-            if match_count > 0 {
-                tokens.accent_sage
-            } else {
-                tokens.text_muted
-            },
-            tokens,
-        )))
-        .child(
-            icon_button("focus-find-close", "x", tokens.text_secondary, tokens).on_click(
-                cx.listener(|this, _ev, window, cx| {
-                    this.term_find_open = false;
-                    this.term_find_focused = false;
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }),
-            ),
-        )
-        .into_any_element()
-}
 
 pub(super) fn render_osc_command_strip(
     cmd: &CommandBlock,

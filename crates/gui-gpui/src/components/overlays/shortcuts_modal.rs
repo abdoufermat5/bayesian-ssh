@@ -25,24 +25,24 @@ const GROUPS: &[ShortcutGroup] = &[
         icon_name: "globe",
         rows: &[
             ShortcutRow {
-                keys: &["^K"],
-                description: "Open Spotlight Command Palette",
+                keys: &["Ctrl+Shift+P"],
+                description: "Open Spotlight Command Palette (⌘K on macOS)",
             },
             ShortcutRow {
-                keys: &["^B"],
-                description: "Toggle workspace sidebar / dock",
+                keys: &["Ctrl+Shift+B"],
+                description: "Toggle workspace sidebar / dock (⌘B on macOS)",
             },
             ShortcutRow {
-                keys: &["^1", "–", "^7"],
-                description: "Switch between Canvas, Focus, Fleet, Files, AI Jail, Trust, Replay",
+                keys: &["Ctrl+1", "–", "Ctrl+7"],
+                description: "Switch between Focus, Canvas, Fleet, Files, Trust, AI Jail, Replay",
             },
             ShortcutRow {
-                keys: &["^,"],
+                keys: &["Ctrl+,"],
                 description: "Open Settings & Workspace customization",
             },
             ShortcutRow {
                 keys: &["Esc"],
-                description: "Close active overlay, modal, or confirmation dialog",
+                description: "Close active overlay, search bar, context menu, or dialog",
             },
         ],
     },
@@ -51,24 +51,48 @@ const GROUPS: &[ShortcutGroup] = &[
         icon_name: "terminal",
         rows: &[
             ShortcutRow {
-                keys: &["^T"],
-                description: "Spawn new local PTY shell tab",
+                keys: &["Ctrl+Shift+T"],
+                description: "Spawn new local PTY shell tab (⌘T on macOS)",
             },
             ShortcutRow {
-                keys: &["^W"],
-                description: "Close active terminal session",
+                keys: &["Ctrl+Shift+W"],
+                description: "Close active terminal session (⌘W on macOS)",
             },
             ShortcutRow {
-                keys: &["^⇧D"],
-                description: "Detach active session into standalone window",
+                keys: &["Ctrl+Shift+D"],
+                description: "Detach / reattach active session popout window",
             },
             ShortcutRow {
-                keys: &["^⇧C"],
-                description: "Copy selected terminal text",
+                keys: &["Ctrl+Shift+C"],
+                description: "Copy selected terminal text (⌘C on macOS)",
             },
             ShortcutRow {
-                keys: &["^⇧V"],
+                keys: &["Ctrl+Shift+V"],
                 description: "Paste clipboard (prompts on multi-line paste if enabled)",
+            },
+            ShortcutRow {
+                keys: &["Ctrl+Shift+F"],
+                description: "Find in terminal scrollback (case-sensitive & regex)",
+            },
+            ShortcutRow {
+                keys: &["Ctrl+Shift+A"],
+                description: "Select all scrollback and visible terminal text",
+            },
+            ShortcutRow {
+                keys: &["Ctrl+Shift+K"],
+                description: "Clear terminal scrollback history",
+            },
+            ShortcutRow {
+                keys: &["Ctrl+=", "Ctrl+-", "Ctrl+0"],
+                description: "Zoom terminal font in / out / reset (or Ctrl+Wheel)",
+            },
+            ShortcutRow {
+                keys: &["Shift+PgUp", "Shift+PgDn"],
+                description: "Page through scrollback (Shift+Home / End for top / bottom)",
+            },
+            ShortcutRow {
+                keys: &["Shift+Right-Click"],
+                description: "Open terminal context menu (bypasses TUI mouse capture)",
             },
         ],
     },
@@ -77,19 +101,19 @@ const GROUPS: &[ShortcutGroup] = &[
         icon_name: "sliders",
         rows: &[
             ShortcutRow {
-                keys: &["^K", "→", "Tunnels"],
+                keys: &["Ctrl+Shift+P", "→", "Tunnels"],
                 description: "Open SSH Tunnels drawer (-L / -R / -D)",
             },
             ShortcutRow {
-                keys: &["^K", "→", "Snippets"],
+                keys: &["Ctrl+Shift+P", "→", "Snippets"],
                 description: "Open Snippets & Runbooks CRUD drawer",
             },
             ShortcutRow {
-                keys: &["^K", "→", "PQ Only"],
+                keys: &["Ctrl+Shift+P", "→", "PQ Only"],
                 description: "Filter Spotlight hosts to post-quantum handshakes",
             },
             ShortcutRow {
-                keys: &["^K", "→", "Shortcuts"],
+                keys: &["Ctrl+Shift+P", "→", "Shortcuts"],
                 description: "Show this keyboard shortcuts reference",
             },
         ],
@@ -99,11 +123,11 @@ const GROUPS: &[ShortcutGroup] = &[
         icon_name: "users",
         rows: &[
             ShortcutRow {
-                keys: &["^6"],
+                keys: &["Ctrl+6"],
                 description: "Open AI Jail Gate for reviewing proposed commands",
             },
             ShortcutRow {
-                keys: &["^K", "→", "Pair Ops"],
+                keys: &["Ctrl+Shift+P", "→", "Pair Ops"],
                 description: "Open Zero-Knowledge E2E Pair Ops room modal",
             },
             ShortcutRow {
@@ -243,7 +267,7 @@ pub(super) fn render_shortcuts_modal(
                 .bg(tokens.bg_surface)
                 .text_size(px(10.5))
                 .text_color(tokens.text_muted)
-                .child("On macOS, ^ represents Cmd (⌘) for global bindings")
+                .child("Raw Ctrl+T/W/B/K stay free for shells & TUIs · macOS uses ⌘")
                 .child("Press Esc to close"),
         )
         .into_any_element()

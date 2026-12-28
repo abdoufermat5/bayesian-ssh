@@ -105,8 +105,10 @@ impl BsshWorkspace {
                 self.krb_password_field.clear();
                 self.teams_passphrase_field.clear();
                 self.teams_passphrase_focused = false;
-                self.term_find_open = false;
-                self.term_find_focused = false;
+                for search in self.term_search.values_mut() {
+                    search.close();
+                }
+                self.term_context_menu = None;
                 self.last_diagnosis = None;
                 self.new_workspace_field.clear();
                 self.pending_workspace_switch = None;

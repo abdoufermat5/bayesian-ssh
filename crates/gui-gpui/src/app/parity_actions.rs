@@ -295,13 +295,14 @@ impl BsshWorkspace {
         }
     }
 
-    /// Requests explicit confirmation for a destructive action or multi-line paste, or executes
-    /// immediately when the corresponding safety setting is disabled.
+    /// Requests explicit confirmation for a destructive action, multi-line paste, or OSC 52
+    /// clipboard read, or executes immediately when the corresponding safety setting is disabled.
     pub fn request_confirm(&mut self, action: PendingConfirmAction) {
         let should_prompt = match &action {
             PendingConfirmAction::MultilinePaste { .. } => {
                 self.core.settings.terminal.confirm_multiline_paste
             }
+            PendingConfirmAction::Osc52ClipboardRead { .. } => true,
             PendingConfirmAction::DeleteHost { .. }
             | PendingConfirmAction::DeleteRemotePath { .. }
             | PendingConfirmAction::DeleteSnippet { .. }
@@ -310,8 +311,7 @@ impl BsshWorkspace {
             }
         };
         if !should_prompt {
-            self.pending_confirm = Some(action);
-            self.execute_pending_confirm();
+            self.execute_confirm_without_clipboard(action);
             return;
         }
         self.pending_confirm = Some(action);
@@ -320,12 +320,34 @@ impl BsshWorkspace {
         self.wake_animations();
     }
 
-    /// Executes the currently pending confirmed destructive action or multi-line terminal paste.
-    pub fn execute_pending_confirm(&mut self) {
+    /// Executes the currently pending confirmed action (including clipboard-backed OSC 52 reads).
+    pub fn execute_pending_confirm(&mut self, cx: &mut Context<Self>) {
         let Some(action) = self.pending_confirm.take() else {
             return;
         };
 
+        if let PendingConfirmAction::Osc52ClipboardRead {
+            session_id,
+            session_title,
+        } = action
+        {
+            let text = cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default();
+            self.core
+                .sessions
+                .respond_osc52_clipboard(session_id, &text);
+            self.push_toast(format!(
+                "Granted clipboard read to '{session_title}' (OSC 52)"
+            ));
+            return;
+        }
+
+        self.execute_confirm_without_clipboard(action);
+    }
+
+    fn execute_confirm_without_clipboard(&mut self, action: PendingConfirmAction) {
         match action {
             PendingConfirmAction::DeleteHost { id, name } => {
                 match self.core.delete_connection(id) {
@@ -385,10 +407,33 @@ impl BsshWorkspace {
                 line_count,
             } => {
                 self.term_selection = None;
+                let trim = self.core.settings.terminal.trim_trailing_newline_on_paste;
+                let scroll_bottom = self.core.settings.terminal.scroll_to_bottom_on_input;
                 let ok = if self.core.is_broadcast_active() {
-                    self.core.send_input_active(text.as_bytes()) > 0
+                    let mut sent = 0usize;
+                    for target_id in self.core.broadcast.dispatchable_targets() {
+                        let bytes = self
+                            .core
+                            .sessions
+                            .format_paste_bytes(target_id, &text, trim);
+                        if self.core.write_session_input(target_id, &bytes) {
+                            if scroll_bottom {
+                                self.core.sessions.scroll_to_bottom(target_id);
+                            }
+                            sent += 1;
+                        }
+                    }
+                    sent > 0
                 } else {
-                    self.core.write_session_input(session_id, text.as_bytes())
+                    let bytes = self
+                        .core
+                        .sessions
+                        .format_paste_bytes(session_id, &text, trim);
+                    let written = self.core.write_session_input(session_id, &bytes);
+                    if written && scroll_bottom {
+                        self.core.sessions.scroll_to_bottom(session_id);
+                    }
+                    written
                 };
                 if ok {
                     self.push_toast(format!("Pasted {line_count} lines into terminal"));
@@ -399,6 +444,7 @@ impl BsshWorkspace {
                     );
                 }
             }
+            PendingConfirmAction::Osc52ClipboardRead { .. } => {}
         }
     }
 
