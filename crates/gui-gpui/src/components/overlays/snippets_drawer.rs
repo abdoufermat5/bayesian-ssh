@@ -233,7 +233,9 @@ pub(super) fn render_snippets_drawer(
 
     overlay_card(tokens, 580.0)
         .id("snippets-drawer-card")
-        .on_click(|_ev, _window, _cx| {})
+        .on_click(|_ev, _window, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .flex()

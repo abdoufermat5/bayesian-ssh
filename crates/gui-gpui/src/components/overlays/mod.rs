@@ -11,7 +11,7 @@ mod spotlight;
 mod tunnels_drawer;
 
 use bssh_gui_core::events::OverlayKind;
-use gpui::{AnyElement, Context, Div, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, MouseButton, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
 use crate::components::motion::{ease_out_cubic, lerp};
@@ -62,6 +62,7 @@ pub fn render_active_overlay(
 /// Shared elevated glass card wrapper used by all workstation overlays.
 pub(super) fn overlay_card(tokens: &PaletteTokens, width_px: f32) -> Div {
     div()
+        .occlude()
         .flex()
         .flex_col()
         .w(px(width_px))
@@ -72,4 +73,10 @@ pub(super) fn overlay_card(tokens: &PaletteTokens, width_px: f32) -> Div {
         .border_color(tokens.border_strong)
         .shadow(shadow_island())
         .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_ev, _window, cx| {
+            cx.stop_propagation();
+        })
 }

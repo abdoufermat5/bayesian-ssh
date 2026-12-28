@@ -1,6 +1,6 @@
 //! Inline confirmation scrim (multi-line paste / OSC 52) and search bar callbacks.
 
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, MouseButton, div, prelude::*, px};
 
 use super::DetachedTerminalWindow;
 use crate::components::badges::{
@@ -98,6 +98,7 @@ impl DetachedTerminalWindow {
 
         let card = div()
             .id("detached-confirm-card")
+            .occlude()
             .w(px(440.0))
             .max_w(px(440.0))
             .flex()
@@ -108,6 +109,9 @@ impl DetachedTerminalWindow {
             .border_color(tokens.dock_border())
             .shadow(shadow_island())
             .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                cx.stop_propagation();
+            })
             .on_click(|_ev, _w, cx| {
                 cx.stop_propagation();
             })

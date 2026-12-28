@@ -7,7 +7,7 @@
 //! - Direct shortcut to open the Setup & Onboarding Guide anytime.
 
 use bssh_gui_core::events::OverlayKind;
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, MouseButton, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{ghost_button, pill_chip, section_eyebrow, status_dot};
@@ -421,6 +421,9 @@ pub fn render_workspace_switcher(
         .shadow(shadow_island())
         .opacity(t)
         .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+            cx.stop_propagation();
+        })
         .on_click(cx.listener(|_this, _ev, _window, cx| {
             cx.stop_propagation();
         }))

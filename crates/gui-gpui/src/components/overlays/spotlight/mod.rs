@@ -21,7 +21,9 @@ pub(super) fn render_spotlight_modal(
 
     overlay_card(tokens, 620.0)
         .id("spotlight-modal-card")
-        .on_click(|_ev, _window, _cx| {})
+        .on_click(|_ev, _window, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .flex()

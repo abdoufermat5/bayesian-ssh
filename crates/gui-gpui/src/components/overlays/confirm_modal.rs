@@ -167,7 +167,9 @@ pub fn render_confirm_modal(
 
     let card = overlay_card(tokens, 460.0)
         .id("confirm-modal-card")
-        .on_click(|_ev, _window, _cx| {})
+        .on_click(|_ev, _window, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .flex()

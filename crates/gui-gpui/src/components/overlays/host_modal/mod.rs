@@ -53,7 +53,9 @@ pub fn render_add_host_modal(
     let card =
         overlay_card(tokens, 500.0)
             .id("add-host-modal-card")
-            .on_click(|_ev, _window, _cx| {})
+            .on_click(|_ev, _window, cx| {
+                cx.stop_propagation();
+            })
             .child(
                 div()
                     .flex()

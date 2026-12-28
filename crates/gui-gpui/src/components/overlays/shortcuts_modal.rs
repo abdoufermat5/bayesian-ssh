@@ -218,7 +218,9 @@ pub(super) fn render_shortcuts_modal(
 
     overlay_card(tokens, 560.0)
         .id("shortcuts-modal-card")
-        .on_click(|_ev, _window, _cx| {})
+        .on_click(|_ev, _window, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .flex()

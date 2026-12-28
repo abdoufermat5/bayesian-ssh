@@ -224,7 +224,9 @@ pub(super) fn render_pair_ops_modal(
 
     overlay_card(tokens, 580.0)
         .id("pair-ops-modal-card")
-        .on_click(|_ev, _window, _cx| {})
+        .on_click(|_ev, _window, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .flex()

@@ -79,7 +79,9 @@ pub(super) fn render_tunnels_drawer(
 
     overlay_card(tokens, 580.0)
         .id("tunnels-drawer-card")
-        .on_click(|_ev, _window, _cx| {})
+        .on_click(|_ev, _window, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .flex()
