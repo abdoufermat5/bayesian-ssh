@@ -213,7 +213,10 @@ impl Database {
         super::insert_run_tx(&self.conn, run)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "maps 1:1 to schedule_runs update columns per SPEC §4.3"
+    )]
     pub fn finish_schedule_run(
         &self,
         run_id: Uuid,

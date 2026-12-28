@@ -46,11 +46,11 @@ impl Database {
         F: FnMut(&ScheduledJob, DateTime<Utc>) -> Result<Option<DateTime<Utc>>>,
     {
         self.with_immediate_tx(|| {
-            let mut outcome = ClaimCycleOutcome::default();
-            outcome.reaped_stale = reap_stale_leases_tx(&self.conn, now_utc)?;
-            outcome
-                .claimed
-                .extend(recover_orphaned_queues_tx(&self.conn, runner_id, now_utc)?);
+            let mut outcome = ClaimCycleOutcome {
+                reaped_stale: reap_stale_leases_tx(&self.conn, now_utc)?,
+                claimed: recover_orphaned_queues_tx(&self.conn, runner_id, now_utc)?,
+                ..Default::default()
+            };
 
             let mut due_jobs = select_due_jobs_tx(&self.conn, now_utc)?;
             due_jobs.sort_by(|a, b| a.next_run_at.cmp(&b.next_run_at).then(a.name.cmp(&b.name)));
