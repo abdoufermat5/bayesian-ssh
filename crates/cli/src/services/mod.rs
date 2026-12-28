@@ -12,6 +12,7 @@ pub mod pending;
 pub mod pqc;
 pub mod pty;
 pub mod recording;
+pub mod scheduler;
 pub mod security;
 pub mod sftp_shared;
 pub mod snippet;

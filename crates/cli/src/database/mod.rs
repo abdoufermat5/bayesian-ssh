@@ -15,6 +15,9 @@ mod connection;
 mod migrations;
 #[cfg(test)]
 mod perf_tests;
+mod scheduler;
+#[cfg(test)]
+mod scheduler_tests;
 mod search;
 mod session;
 mod snippet;
@@ -27,6 +30,7 @@ mod workspace;
 
 pub use connection::BatchInsertResult;
 use migrations::SCHEMA_VERSION;
+pub use scheduler::*;
 pub(crate) use search::weekday_name;
 pub use search::{Prediction, RankContext, ScoreBreakdown, SearchField};
 pub use session::{ActiveSession, live_pid};
