@@ -28,20 +28,26 @@ pub(super) fn render_audit_panel(
     let header_card = sculpted_card(tokens)
         .flex()
         .flex_col()
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
         .p(px(16.0))
         .gap(px(12.0))
         .child(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
+                        .min_w_0()
                         .child(icon("shield", 14.0, score_color))
                         .child(section_eyebrow("SECURITY AUDIT", tokens))
                         .when_some(audit.last_run_at.clone(), |el, ts| {
@@ -50,6 +56,7 @@ pub(super) fn render_audit_panel(
                                     .font_family(FONT_MONO)
                                     .text_size(px(10.0))
                                     .text_color(tokens.text_muted)
+                                    .min_w_0()
                                     .child(format!("Last run: {ts}")),
                             )
                         }),
@@ -57,8 +64,10 @@ pub(super) fn render_audit_panel(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
+                        .flex_shrink_0()
                         .child(
                             tinted_button(
                                 "trust-audit-fix-perms",
@@ -92,6 +101,7 @@ pub(super) fn render_audit_panel(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(14.0))
@@ -101,12 +111,14 @@ pub(super) fn render_audit_panel(
                             .flex_row()
                             .items_center()
                             .gap(px(14.0))
+                            .min_w_0()
                             .child(
                                 div()
                                     .font_family(FONT_MONO)
                                     .text_size(px(34.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(score_color)
+                                    .flex_shrink_0()
                                     .child(format!("{}", audit.score)),
                             )
                             .child(
@@ -114,22 +126,29 @@ pub(super) fn render_audit_panel(
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.0))
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap(px(8.0))
-                                            .child(pill_chip(
-                                                format!("Grade {}", audit.grade),
-                                                score_color,
-                                                tokens,
-                                            ))
+                                            .min_w_0()
+                                            .child(
+                                                pill_chip(
+                                                    format!("Grade {}", audit.grade),
+                                                    score_color,
+                                                    tokens,
+                                                )
+                                                .flex_shrink_0(),
+                                            )
                                             .child(
                                                 div()
                                                     .text_size(px(13.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(tokens.text_primary)
+                                                    .min_w_0()
                                                     .child(audit.rating.clone()),
                                             ),
                                     )
@@ -149,8 +168,10 @@ pub(super) fn render_audit_panel(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
+                            .flex_shrink_0()
                             .child(pill_chip(
                                 format!("{} critical", audit.critical),
                                 tokens.status_err,
@@ -172,6 +193,7 @@ pub(super) fn render_audit_panel(
                 div()
                     .w_full()
                     .h(px(6.0))
+                    .overflow_hidden()
                     .rounded_full()
                     .bg(tokens.tint(tokens.text_primary, 0.08))
                     .child(
@@ -231,13 +253,7 @@ pub(super) fn render_audit_panel(
             )
             .into_any_element()
     } else {
-        let mut list = div()
-            .id("trust-audit-findings-scroll")
-            .flex()
-            .flex_col()
-            .max_h(px(360.0))
-            .gap(px(8.0))
-            .overflow_y_scroll();
+        let mut list = div().flex().flex_col().w_full().gap(px(8.0));
 
         for (idx, finding) in audit.findings.iter().enumerate() {
             let sev_lower = finding.severity.to_ascii_lowercase();
@@ -255,6 +271,9 @@ pub(super) fn render_audit_panel(
                     .id(("trust-audit-finding", idx))
                     .flex()
                     .flex_col()
+                    .flex_shrink_0()
+                    .w_full()
+                    .min_w_0()
                     .p(px(11.0))
                     .gap(px(6.0))
                     .rounded(px(9.0))
@@ -265,11 +284,16 @@ pub(super) fn render_audit_panel(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
+                            .w_full()
+                            .min_w_0()
                             .gap(px(8.0))
-                            .child(pill_chip(sev_label, sev_color, tokens))
+                            .child(pill_chip(sev_label, sev_color, tokens).flex_shrink_0())
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(tokens.text_primary)
@@ -278,6 +302,8 @@ pub(super) fn render_audit_panel(
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(11.0))
                             .text_color(tokens.text_secondary)
                             .child(finding.description.clone()),
@@ -286,7 +312,9 @@ pub(super) fn render_audit_panel(
                         div()
                             .flex()
                             .flex_row()
-                            .items_center()
+                            .items_start()
+                            .w_full()
+                            .min_w_0()
                             .gap(px(6.0))
                             .px(px(9.0))
                             .py(px(6.0))
@@ -294,9 +322,15 @@ pub(super) fn render_audit_panel(
                             .bg(tokens.bg_base)
                             .border_1()
                             .border_color(tokens.border_subtle)
-                            .child(icon("check", 11.5, tokens.accent_sage))
+                            .child(div().flex_shrink_0().mt(px(2.0)).child(icon(
+                                "check",
+                                11.5,
+                                tokens.accent_sage,
+                            )))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .font_family(FONT_MONO)
                                     .text_size(px(10.5))
                                     .text_color(tokens.accent_sage)
@@ -311,36 +345,44 @@ pub(super) fn render_audit_panel(
     let findings_card = sculpted_card(tokens)
         .flex()
         .flex_col()
-        .overflow_hidden()
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .px(px(14.0))
                 .py(px(10.0))
                 .border_b_1()
                 .border_color(tokens.border_subtle)
                 .child(section_eyebrow("AUDIT FINDINGS", tokens))
-                .child(pill_chip(
-                    format!("{}", audit.findings.len()),
-                    if audit.critical > 0 {
-                        tokens.status_err
-                    } else if audit.warning > 0 {
-                        tokens.ai_amber
-                    } else {
-                        tokens.text_secondary
-                    },
-                    tokens,
-                )),
+                .child(
+                    pill_chip(
+                        format!("{}", audit.findings.len()),
+                        if audit.critical > 0 {
+                            tokens.status_err
+                        } else if audit.warning > 0 {
+                            tokens.ai_amber
+                        } else {
+                            tokens.text_secondary
+                        },
+                        tokens,
+                    )
+                    .flex_shrink_0(),
+                ),
         )
-        .child(div().p(px(14.0)).child(findings_body));
+        .child(div().w_full().p(px(14.0)).child(findings_body));
 
     div()
         .flex()
         .flex_col()
+        .flex_shrink_0()
         .w_full()
+        .min_w_0()
         .gap(px(12.0))
         .child(header_card)
         .child(findings_card)

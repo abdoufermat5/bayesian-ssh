@@ -65,7 +65,8 @@ pub(super) fn render_pqc_readiness_card(
     sculpted_card(tokens)
         .flex()
         .flex_col()
-        .flex_1()
+        .flex_shrink_0()
+        .w_full()
         .min_w_0()
         .p(px(16.0))
         .gap(px(12.0))
@@ -73,6 +74,7 @@ pub(super) fn render_pqc_readiness_card(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
@@ -81,6 +83,7 @@ pub(super) fn render_pqc_readiness_card(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
+                        .min_w_0()
                         .child(icon("shield", 14.0, kpi_color))
                         .child(section_eyebrow("POST-QUANTUM READINESS", tokens)),
                 )
@@ -89,6 +92,7 @@ pub(super) fn render_pqc_readiness_card(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
+                        .flex_shrink_0()
                         .child(pqc_badge(&pq_badge, tokens))
                         .child(scan_action),
                 ),
@@ -99,12 +103,14 @@ pub(super) fn render_pqc_readiness_card(
                 .flex_row()
                 .items_center()
                 .gap(px(14.0))
+                .min_w_0()
                 .child(
                     div()
                         .font_family(FONT_MONO)
                         .text_size(px(34.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(kpi_color)
+                        .flex_shrink_0()
                         .child(if has_hosts {
                             format!("{pct:.0}%")
                         } else {
@@ -115,10 +121,13 @@ pub(super) fn render_pqc_readiness_card(
                     div()
                         .flex()
                         .flex_col()
+                        .flex_1()
                         .gap(px(3.0))
                         .min_w_0()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(tokens.text_primary)
@@ -130,6 +139,8 @@ pub(super) fn render_pqc_readiness_card(
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .font_family(FONT_MONO)
                                 .text_size(px(10.5))
                                 .text_color(tokens.text_muted)
@@ -150,6 +161,7 @@ pub(super) fn render_pqc_readiness_card(
             div()
                 .w_full()
                 .h(px(6.0))
+                .overflow_hidden()
                 .rounded_full()
                 .bg(tokens.tint(tokens.text_primary, 0.08))
                 .child(
@@ -171,6 +183,8 @@ pub(super) fn render_pqc_readiness_card(
                     div()
                         .flex()
                         .flex_col()
+                        .flex_shrink_0()
+                        .w_full()
                         .p(px(10.0))
                         .gap(px(6.0))
                         .rounded(px(8.0))
@@ -181,6 +195,7 @@ pub(super) fn render_pqc_readiness_card(
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.0))
@@ -189,6 +204,7 @@ pub(super) fn render_pqc_readiness_card(
                                         .font_family(FONT_MONO)
                                         .text_size(px(10.5))
                                         .text_color(tokens.text_secondary)
+                                        .min_w_0()
                                         .child(if scan.running {
                                             format!(
                                                 "Probing SSH KEX handshakes ({}/{})",
@@ -207,6 +223,7 @@ pub(super) fn render_pqc_readiness_card(
                                             .font_family(FONT_MONO)
                                             .text_size(px(10.0))
                                             .text_color(tokens.text_muted)
+                                            .flex_shrink_0()
                                             .child(ts),
                                     )
                                 }),
@@ -215,6 +232,7 @@ pub(super) fn render_pqc_readiness_card(
                             div()
                                 .w_full()
                                 .h(px(4.0))
+                                .overflow_hidden()
                                 .rounded_full()
                                 .bg(tokens.tint(tokens.text_primary, 0.08))
                                 .child(
@@ -241,7 +259,8 @@ pub(super) fn render_pqc_readiness_card(
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
+                    .items_start()
+                    .w_full()
                     .gap(px(7.0))
                     .px(px(10.0))
                     .py(px(7.0))
@@ -249,13 +268,18 @@ pub(super) fn render_pqc_readiness_card(
                     .bg(tokens.tint(tokens.status_err, 0.10))
                     .border_1()
                     .border_color(tokens.tint(tokens.status_err, 0.30))
-                    .child(icon("alert", 13.0, tokens.status_err))
+                    .child(div().flex_shrink_0().mt(px(2.0)).child(icon(
+                        "alert",
+                        13.0,
+                        tokens.status_err,
+                    )))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .font_family(FONT_MONO)
                             .text_size(px(10.5))
                             .text_color(tokens.status_err)
-                            .truncate()
                             .child(err_msg),
                     ),
             )
@@ -321,13 +345,7 @@ pub(super) fn render_remediation_queue(
             )
             .into_any_element()
     } else {
-        let mut list = div()
-            .id("trust-remediation-scroll")
-            .flex()
-            .flex_col()
-            .max_h(px(260.0))
-            .gap(px(7.0))
-            .overflow_y_scroll();
+        let mut list = div().flex().flex_col().w_full().gap(px(7.0));
 
         for (idx, host) in targets.iter().enumerate() {
             list = list.child(
@@ -337,6 +355,8 @@ pub(super) fn render_remediation_queue(
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .flex_shrink_0()
+                    .w_full()
                     .px(px(11.0))
                     .py(px(9.0))
                     .gap(px(10.0))
@@ -349,11 +369,14 @@ pub(super) fn render_remediation_queue(
                             .flex()
                             .flex_row()
                             .items_center()
+                            .flex_1()
                             .gap(px(8.0))
                             .min_w_0()
                             .child(status_dot(tokens.ai_amber, 5.5))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .font_family(FONT_MONO)
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -364,6 +387,7 @@ pub(super) fn render_remediation_queue(
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .font_family(FONT_MONO)
                             .text_size(px(10.0))
                             .text_color(tokens.ai_amber)
@@ -378,15 +402,17 @@ pub(super) fn render_remediation_queue(
     sculpted_card(tokens)
         .flex()
         .flex_col()
-        .flex_1()
+        .flex_shrink_0()
+        .w_full()
         .min_w_0()
-        .overflow_hidden()
         .child(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .px(px(14.0))
                 .py(px(10.0))
                 .border_b_1()
@@ -397,6 +423,7 @@ pub(super) fn render_remediation_queue(
                         .flex()
                         .items_center()
                         .gap(px(8.0))
+                        .flex_shrink_0()
                         .child(pill_chip(
                             if targets.is_empty() {
                                 "0 pending".to_string()
@@ -428,6 +455,6 @@ pub(super) fn render_remediation_queue(
                         }),
                 ),
         )
-        .child(div().p(px(14.0)).child(body))
+        .child(div().w_full().p(px(14.0)).child(body))
         .into_any_element()
 }

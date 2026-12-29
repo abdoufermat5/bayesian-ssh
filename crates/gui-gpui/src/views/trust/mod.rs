@@ -56,6 +56,7 @@ pub fn render_trust(
         0 => div()
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .w_full()
             .gap(px(12.0))
             .child(pqc_panel::render_pqc_readiness_card(
@@ -71,6 +72,18 @@ pub fn render_trust(
         _ => pqc_panel::render_pqc_readiness_card(ws, &snap.scan, tokens, cx),
     };
 
+    let content = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w_full()
+        .px(px(16.0))
+        .pt(px(8.0))
+        .pb(px(56.0))
+        .gap(px(12.0))
+        .child(tab_bar)
+        .child(body);
+
     div()
         .id("trust-scroll")
         .flex()
@@ -78,12 +91,8 @@ pub fn render_trust(
         .flex_1()
         .min_h_0()
         .w_full()
-        .px(px(16.0))
-        .py(px(8.0))
-        .gap(px(12.0))
         .overflow_y_scroll()
-        .child(tab_bar)
-        .child(body)
+        .child(content)
         .into_any_element()
 }
 
