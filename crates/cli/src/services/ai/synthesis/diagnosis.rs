@@ -1,8 +1,9 @@
 //! One-click OSC 133 command error diagnosis (offline heuristics + LLM).
 
-use super::llm::{LlmBackend, complete_prompt};
+use super::llm::{LlmBackend, complete_prompt_with_options};
+use super::providers::{CompletionOptions, extract_json_object};
 use super::redact::redact_for_llm;
-use super::{MAX_OUTPUT_CONTEXT_CHARS, strip_code_fences, truncate_tail_chars};
+use super::{MAX_OUTPUT_CONTEXT_CHARS, truncate_tail_chars};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +25,8 @@ pub struct ErrorDiagnosisResult {
     pub suggested_fix: Option<String>,
     pub risk_level: String,
     pub redactions_applied: usize,
+    #[serde(default)]
+    pub used_llm: bool,
 }
 
 /// Redact every field of `req` and construct a safe prompt for LLM diagnosis.
@@ -187,6 +190,7 @@ pub fn diagnose_offline_heuristics(
         suggested_fix,
         risk_level: risk_level.to_string(),
         redactions_applied,
+        used_llm: false,
     }
 }
 
@@ -203,10 +207,20 @@ pub async fn diagnose_command_error(
     let system = "You are a concise Linux and infrastructure troubleshooting assistant. \
                   Never invent credentials or repeat redacted placeholders verbatim.";
     let (prompt, redactions_applied) = build_diagnosis_prompt(req, vault_secrets);
-    let raw = complete_prompt(backend, system, &prompt).await?;
+    let raw = complete_prompt_with_options(
+        backend,
+        system,
+        &prompt,
+        CompletionOptions {
+            temperature: Some(0.1),
+            max_tokens: Some(1024),
+            json_mode: true,
+        },
+    )
+    .await?;
 
-    let cleaned = strip_code_fences(&raw);
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(cleaned)
+    if let Some(json_str) = extract_json_object(&raw)
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_str)
         && let Some(root_cause) = parsed.get("root_cause").and_then(|v| v.as_str())
     {
         let explanation = parsed
@@ -229,6 +243,7 @@ pub async fn diagnose_command_error(
             suggested_fix,
             risk_level,
             redactions_applied,
+            used_llm: true,
         });
     }
 
@@ -239,5 +254,6 @@ pub async fn diagnose_command_error(
         suggested_fix: fallback.suggested_fix,
         risk_level: fallback.risk_level,
         redactions_applied,
+        used_llm: false,
     })
 }

@@ -2,9 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 mod load;
+mod timezone;
 mod validate;
 
 pub use crate::services::update::UpdateConfig;
+pub use timezone::{COMMON_TIMEZONES, DisplayTimezone, format_utc_offset};
 pub use validate::{atomic_write, enforce_secure_dir, enforce_secure_file, ensure_secure_dir};
 
 /// Maximum length of an environment name (it becomes a directory name).
@@ -132,6 +134,12 @@ pub struct AiConfig {
     /// Stores API keys strictly by environment variable name — never raw secrets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_backend: Option<crate::services::ai::synthesis::LlmBackend>,
+    /// Saved BYOK / local LLM provider profiles for instant switching.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub llm_profiles: Vec<crate::services::ai::synthesis::LlmProfile>,
+    /// Active profile ID inside `llm_profiles`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_llm_profile_id: Option<String>,
 }
 
 impl Default for AiConfig {
@@ -142,6 +150,8 @@ impl Default for AiConfig {
             approval_timeout_secs: 300,
             trusted_tag_sources: Vec::new(),
             llm_backend: None,
+            llm_profiles: Vec::new(),
+            active_llm_profile_id: None,
         }
     }
 }
@@ -220,6 +230,9 @@ pub struct AppConfig {
     pub ai: AiConfig,
     #[serde(default)]
     pub updates: UpdateConfig,
+    /// Global display timezone for human-facing timestamps (`"local"`, `"utc"`, IANA name, or `"±HH:MM"`).
+    #[serde(default)]
+    pub timezone: DisplayTimezone,
 }
 
 fn default_search_mode() -> String {
@@ -254,6 +267,7 @@ pub struct AppConfigUpdates {
     pub recording_tags: Option<Vec<String>>,
     pub prediction_enabled: Option<bool>,
     pub capture_cwd: Option<bool>,
+    pub timezone: Option<DisplayTimezone>,
 }
 
 #[cfg(test)]

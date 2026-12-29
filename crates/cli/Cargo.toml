@@ -47,6 +47,7 @@ whoami = "1.5"
 
 # Utilities
 chrono = { version = "0.4", features = ["serde"] }
+jiff = "0.2"
 uuid = { version = "1.0", features = ["v4", "serde"] }
 
 # Async trait
@@ -55,11 +56,14 @@ async-trait = "0.1"
 # bssh Teams wire contract
 bssh-teams-proto = { version = "0.1.0", path = "../teams-proto" }
 
-# HTTPS client for bssh Teams. rustls-no-provider: the ring provider is already
+# HTTPS client for bssh Teams and BYOK LLM synthesis. rustls-no-provider: the ring provider is already
 # in the tree (see russh below); the default feature would pull aws-lc-sys.
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
-# Provider for reqwest above (installed once in TeamsClient::new).
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
+# Provider for reqwest above (installed once in TeamsClient::new / LLM client).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Unified multi-provider LLM client (OpenAI, Anthropic, Gemini, Groq, DeepSeek, Ollama, LM Studio).
+# default-features = false avoids reqwest/rustls (aws-lc-sys); we inject our ring-backed reqwest::Client.
+genai = { version = "0.7", default-features = false }
 
 # Native SSH
 # ring instead of the default aws-lc-rs: ring is already in the tree via rustls,

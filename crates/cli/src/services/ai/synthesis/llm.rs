@@ -1,28 +1,49 @@
-//! LLM/MCP backend router and natural-language shell command synthesis.
+//! LLM/MCP backend router, connectivity probe, and model discovery backed by `genai`.
 
-use super::redact::redact_for_llm;
-use super::{classify_command_risk, strip_code_fences};
-use anyhow::{Context, Result, bail};
+use super::providers::{
+    CompletionOptions, LlmProviderPreset, format_http_error, genai_base_url,
+    infer_openai_compatible_adapter, is_azure_openai_endpoint, is_openrouter_endpoint,
+    is_reasoning_model, normalize_openai_chat_url, normalize_openai_models_url,
+    validate_endpoint_url,
+};
+use super::secrets::{LlmSecretStore, resolve_api_key_spec};
+use anyhow::{Context, Result, anyhow, bail};
+use genai::adapter::AdapterKind;
+use genai::chat::{ChatOptions, ChatRequest, ChatResponseFormat};
+use genai::resolver::{AuthData, Endpoint};
+use genai::{Client as GenaiClient, Headers, ModelIden, ServiceTarget};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use zeroize::Zeroizing;
 
-const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+pub(super) const LLM_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const HTTP_OVERALL_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 2048;
+const MAX_ERROR_BODY_BYTES: usize = 4096;
+const MAX_PROFILE_SLUG_LEN: usize = 24;
+const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
+pub(super) const OPENROUTER_REFERER: &str = "https://github.com/abdoufermat5/bayesian-ssh";
+pub(super) const OPENROUTER_TITLE: &str = "Bayesian SSH";
 
 /// Hybrid LLM / MCP routing configuration.
 ///
-/// API keys are referenced strictly by environment variable name and are never
-/// stored in configuration or logged.
+/// `api_key_env` holds either a keyring/vault sentinel (`"secret:<id>"`), an
+/// environment variable name (`"OPENAI_API_KEY"` or `"env:OPENAI_API_KEY"`),
+/// or an empty string for unauthenticated local OpenAI-compatible servers.
+/// Raw API keys are never stored in configuration or logged.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case")]
 pub enum LlmBackend {
     /// Zero-cloud local MCP elicitation/prompt handler over a Unix socket.
     LocalMcp { socket_path: PathBuf },
-    /// Local or self-hosted Ollama HTTP server (`POST /api/generate`).
+    /// Local or self-hosted Ollama HTTP server (`POST /api/chat`).
     Ollama { endpoint: String, model: String },
     /// OpenAI-compatible chat completions API; reads bearer key from `api_key_env`.
     OpenAiCompatible {
@@ -76,197 +97,567 @@ impl fmt::Debug for LlmBackend {
     }
 }
 
-fn build_http_client() -> Result<reqwest::Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .timeout(LLM_REQUEST_TIMEOUT)
-        .build()
-        .context("building LLM HTTP client")
+/// Saved BYOK or local LLM provider profile for instant model and provider switching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmProfile {
+    pub id: String,
+    pub label: String,
+    pub backend: LlmBackend,
+    /// Optional pinned or fetched model names for instant in-chat switching.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
-fn read_api_key_env(env_name: &str) -> Result<String> {
-    let trimmed = env_name.trim();
-    if trimmed.is_empty() {
-        bail!("LLM API key environment variable name is empty");
-    }
-    let val = std::env::var(trimmed)
-        .with_context(|| format!("missing API key in environment variable {trimmed}"))?;
-    if val.trim().is_empty() {
-        bail!("environment variable {trimmed} is empty");
-    }
-    Ok(val)
-}
-
-/// Dispatch an already-redacted `(system_prompt, user_prompt)` to `backend`.
-pub async fn complete_prompt(
-    backend: &LlmBackend,
-    system_prompt: &str,
-    user_prompt: &str,
-) -> Result<String> {
-    match backend {
-        LlmBackend::LocalMcp { socket_path } => {
-            let mut stream = UnixStream::connect(socket_path).await.with_context(|| {
-                format!("connecting to local MCP socket {}", socket_path.display())
-            })?;
-            let request = serde_json::json!({
-                "type": "synthesis",
-                "system": system_prompt,
-                "prompt": user_prompt,
-            });
-            let mut line = serde_json::to_vec(&request)?;
-            line.push(b'\n');
-            stream.write_all(&line).await?;
-            stream.shutdown().await?;
-
-            let mut buf = Vec::new();
-            stream.read_to_end(&mut buf).await?;
-            let resp: serde_json::Value =
-                serde_json::from_slice(&buf).context("parsing local MCP synthesis response")?;
-            if let Some(err) = resp.get("error").and_then(|v| v.as_str()) {
-                bail!("local MCP synthesis failed: {err}");
+impl LlmBackend {
+    /// Returns the configured model name for HTTP backends, if non-empty.
+    #[must_use]
+    pub fn backend_model(&self) -> Option<&str> {
+        match self {
+            Self::LocalMcp { .. } => None,
+            Self::Ollama { model, .. }
+            | Self::OpenAiCompatible { model, .. }
+            | Self::Anthropic { model, .. } => {
+                let trimmed = model.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
             }
-            resp.get("text")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .context("local MCP response missing `text` field")
+        }
+    }
+
+    /// Returns the configured endpoint URL for HTTP backends, if non-empty.
+    #[must_use]
+    pub fn backend_endpoint(&self) -> Option<&str> {
+        match self {
+            Self::LocalMcp { .. } => None,
+            Self::Ollama { endpoint, .. }
+            | Self::OpenAiCompatible { endpoint, .. }
+            | Self::Anthropic { endpoint, .. } => {
+                let trimmed = endpoint.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+        }
+    }
+
+    /// Returns a copy of this backend with its model replaced by `model`.
+    #[must_use]
+    pub fn with_model(&self, model: &str) -> Self {
+        let model = model.trim().to_string();
+        match self {
+            Self::LocalMcp { socket_path } => Self::LocalMcp {
+                socket_path: socket_path.clone(),
+            },
+            Self::Ollama { endpoint, .. } => Self::Ollama {
+                endpoint: endpoint.clone(),
+                model,
+            },
+            Self::OpenAiCompatible {
+                endpoint,
+                api_key_env,
+                ..
+            } => Self::OpenAiCompatible {
+                endpoint: endpoint.clone(),
+                model,
+                api_key_env: api_key_env.clone(),
+            },
+            Self::Anthropic {
+                endpoint,
+                api_key_env,
+                ..
+            } => Self::Anthropic {
+                endpoint: endpoint.clone(),
+                model,
+                api_key_env: api_key_env.clone(),
+            },
+        }
+    }
+}
+
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    hash
+}
+
+/// Builds a deterministic, config/UI-safe profile identifier (`<slug>-<8-hex-hash>`).
+#[must_use]
+pub fn make_profile_id(label: &str, endpoint: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in label.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= MAX_PROFILE_SLUG_LEN {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "profile" } else { slug };
+
+    let norm_label = label.trim().to_ascii_lowercase();
+    let norm_endpoint = endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+    let mut hash = fnv1a_64_update(FNV1A_64_OFFSET_BASIS, norm_label.as_bytes());
+    hash = fnv1a_64_update(hash, &[0]);
+    hash = fnv1a_64_update(hash, norm_endpoint.as_bytes());
+    let short_hash = ((hash ^ (hash >> 32)) & 0xffff_ffff) as u32;
+
+    format!("{slug}-{short_hash:08x}")
+}
+
+/// Returns a concise human-readable label for a configured [`LlmBackend`].
+#[must_use]
+pub fn backend_display_label(backend: &LlmBackend) -> String {
+    let provider = match backend {
+        LlmBackend::LocalMcp { .. } => return "Local MCP".to_string(),
+        LlmBackend::Ollama { .. } => LlmProviderPreset::Ollama.label(),
+        LlmBackend::Anthropic { .. } => LlmProviderPreset::Anthropic.label(),
+        LlmBackend::OpenAiCompatible { endpoint, .. } => {
+            if is_azure_openai_endpoint(endpoint) {
+                "Azure OpenAI"
+            } else {
+                LlmProviderPreset::infer_from_endpoint(endpoint, false).label()
+            }
+        }
+    };
+
+    match backend.backend_model() {
+        Some(model) => format!("{provider} · {model}"),
+        None => provider.to_string(),
+    }
+}
+
+pub(super) fn http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let built = reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_OVERALL_TIMEOUT)
+        .build()
+        .context("building LLM HTTP client")?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
+pub(super) fn genai_client() -> Result<&'static GenaiClient> {
+    static GENAI_CLIENT: OnceLock<GenaiClient> = OnceLock::new();
+    if let Some(client) = GENAI_CLIENT.get() {
+        return Ok(client);
+    }
+    let reqwest_client = http_client()?.clone();
+    let built = GenaiClient::builder()
+        .with_reqwest(reqwest_client)
+        .build()
+        .context("building genai LLM client")?;
+    Ok(GENAI_CLIENT.get_or_init(|| built))
+}
+
+pub(super) struct ResolvedGenaiTarget {
+    pub target: ServiceTarget,
+    pub chat_options: ChatOptions,
+    pub provider_label: &'static str,
+    pub secret_for_redaction: Option<Zeroizing<String>>,
+}
+
+fn openrouter_headers() -> Headers {
+    Headers::from([
+        ("HTTP-Referer", OPENROUTER_REFERER),
+        ("X-Title", OPENROUTER_TITLE),
+    ])
+}
+
+/// Maps an HTTP [`LlmBackend`] variant into an explicit `genai` [`ServiceTarget`] and
+/// [`ChatOptions`], without relying on model-name adapter inference.
+pub(super) fn resolve_genai_target(
+    backend: &LlmBackend,
+    opts: CompletionOptions,
+    store: &LlmSecretStore,
+) -> Result<ResolvedGenaiTarget> {
+    match backend {
+        LlmBackend::LocalMcp { .. } => {
+            bail!("LocalMcp backend uses Unix socket IPC rather than genai HTTP transport")
         }
         LlmBackend::Ollama { endpoint, model } => {
-            let client = build_http_client()?;
-            let url = format!("{}/api/generate", endpoint.trim_end_matches('/'));
-            let body = serde_json::json!({
-                "model": model,
-                "system": system_prompt,
-                "prompt": user_prompt,
-                "stream": false,
-            });
-            let resp = client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await
-                .with_context(|| format!("sending request to Ollama at {url}"))?;
-            if !resp.status().is_success() {
-                bail!("Ollama request failed with HTTP {}", resp.status());
+            let base_url = genai_base_url(endpoint, AdapterKind::Ollama)?;
+            let target = ServiceTarget {
+                endpoint: Endpoint::from_owned(base_url),
+                auth: AuthData::None,
+                model: ModelIden::new(AdapterKind::Ollama, model.as_str()),
+            };
+            let mut chat_options = ChatOptions::default();
+            if let Some(temp) = opts.temperature
+                && !is_reasoning_model(model)
+            {
+                chat_options.temperature = Some(f64::from(temp));
             }
-            let json: serde_json::Value = resp.json().await.context("parsing Ollama JSON")?;
-            json.get("response")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .context("Ollama response missing `response` field")
+            if let Some(max_tokens) = opts.max_tokens {
+                chat_options.max_tokens = Some(max_tokens);
+            }
+            if opts.json_mode {
+                chat_options.response_format = Some(ChatResponseFormat::JsonMode);
+            }
+            Ok(ResolvedGenaiTarget {
+                target,
+                chat_options,
+                provider_label: "Ollama",
+                secret_for_redaction: None,
+            })
         }
         LlmBackend::OpenAiCompatible {
             endpoint,
             model,
             api_key_env,
         } => {
-            let api_key = read_api_key_env(api_key_env)?;
-            let client = build_http_client()?;
-            let base = endpoint.trim_end_matches('/');
-            let url = if base.ends_with("/v1") {
-                format!("{base}/chat/completions")
-            } else {
-                format!("{base}/v1/chat/completions")
-            };
-            let body = serde_json::json!({
-                "model": model,
-                "messages": [
-                    { "role": "system", "content": system_prompt },
-                    { "role": "user", "content": user_prompt },
-                ],
-                "temperature": 0.1,
-            });
-            let resp = client
-                .post(&url)
-                .bearer_auth(api_key)
-                .json(&body)
-                .send()
-                .await
-                .with_context(|| format!("sending request to OpenAI-compatible API at {url}"))?;
-            if !resp.status().is_success() {
-                bail!(
-                    "OpenAI-compatible API request failed with HTTP {}",
-                    resp.status()
-                );
+            let api_key = resolve_api_key_spec(api_key_env, store, true)?;
+            let adapter = infer_openai_compatible_adapter(endpoint);
+            let base_url = genai_base_url(endpoint, adapter)?;
+
+            let mut chat_options = ChatOptions::default();
+            if let Some(temp) = opts.temperature
+                && !is_reasoning_model(model)
+            {
+                chat_options.temperature = Some(f64::from(temp));
             }
-            let json: serde_json::Value = resp
-                .json()
-                .await
-                .context("parsing OpenAI-compatible JSON")?;
-            json.pointer("/choices/0/message/content")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .context("OpenAI-compatible response missing choices[0].message.content")
+            if let Some(max_tokens) = opts.max_tokens {
+                chat_options.max_tokens = Some(max_tokens);
+            }
+
+            let auth = if is_azure_openai_endpoint(endpoint) {
+                let url = normalize_openai_chat_url(endpoint)?;
+                let headers = match api_key.as_ref() {
+                    Some(key) => Headers::from(("api-key", key.as_str())),
+                    None => Headers::default(),
+                };
+                AuthData::RequestOverride { url, headers }
+            } else if let Some(ref key) = api_key {
+                if is_openrouter_endpoint(endpoint) {
+                    chat_options.extra_headers = Some(openrouter_headers());
+                }
+                AuthData::from_single(key.as_str())
+            } else if adapter == AdapterKind::Gemini {
+                bail!("Gemini requires an API key");
+            } else {
+                // Unauthenticated local OpenAI-compatible servers (LM Studio, vLLM, llama.cpp):
+                // `genai`'s OpenAIAdapter requires a key unless `RequestOverride` is used, and
+                // omitting `Authorization` avoids breaking strict local proxies.
+                let url = normalize_openai_chat_url(endpoint)?;
+                let headers = if is_openrouter_endpoint(endpoint) {
+                    openrouter_headers()
+                } else {
+                    Headers::default()
+                };
+                AuthData::RequestOverride { url, headers }
+            };
+
+            let target = ServiceTarget {
+                endpoint: Endpoint::from_owned(base_url),
+                auth,
+                model: ModelIden::new(adapter, model.as_str()),
+            };
+            Ok(ResolvedGenaiTarget {
+                target,
+                chat_options,
+                provider_label: "OpenAI-compatible API",
+                secret_for_redaction: api_key,
+            })
         }
         LlmBackend::Anthropic {
             endpoint,
             model,
             api_key_env,
         } => {
-            let api_key = read_api_key_env(api_key_env)?;
-            let client = build_http_client()?;
-            let base = endpoint.trim_end_matches('/');
-            let url = if base.ends_with("/v1") {
-                format!("{base}/messages")
-            } else {
-                format!("{base}/v1/messages")
+            let api_key = resolve_api_key_spec(api_key_env, store, false)?
+                .context("Anthropic requires an API key")?;
+            let base_url = genai_base_url(endpoint, AdapterKind::Anthropic)?;
+            let target = ServiceTarget {
+                endpoint: Endpoint::from_owned(base_url),
+                auth: AuthData::from_single(api_key.as_str()),
+                model: ModelIden::new(AdapterKind::Anthropic, model.as_str()),
             };
-            let body = serde_json::json!({
-                "model": model,
-                "max_tokens": 1024,
-                "system": system_prompt,
-                "messages": [
-                    { "role": "user", "content": user_prompt },
-                ],
-            });
-            let resp = client
-                .post(&url)
-                .header("x-api-key", api_key)
-                .header("anthropic-version", ANTHROPIC_API_VERSION)
-                .json(&body)
-                .send()
-                .await
-                .with_context(|| format!("sending request to Anthropic API at {url}"))?;
-            if !resp.status().is_success() {
-                bail!("Anthropic API request failed with HTTP {}", resp.status());
+            let mut chat_options = ChatOptions::default()
+                .with_max_tokens(opts.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS));
+            // Omit temperature for Anthropic reasoning/extended-thinking models; genai also
+            // drops temperature automatically for models that reject sampling parameters.
+            if let Some(temp) = opts.temperature
+                && !is_reasoning_model(model)
+            {
+                chat_options.temperature = Some(f64::from(temp));
             }
-            let json: serde_json::Value = resp.json().await.context("parsing Anthropic JSON")?;
-            json.pointer("/content/0/text")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .context("Anthropic response missing content[0].text")
+            Ok(ResolvedGenaiTarget {
+                target,
+                chat_options,
+                provider_label: "Anthropic API",
+                secret_for_redaction: Some(api_key),
+            })
         }
     }
 }
 
-// ------------------------------------------------ 1-click OSC 133 diagnosis
-
-/// Input describing an operator's natural-language shell command request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandSynthRequest {
-    pub intent: String,
-    pub host_os: Option<String>,
-    pub cwd: Option<String>,
+fn scrub_secret(text: &str, secret: Option<&str>) -> String {
+    match secret.filter(|k| !k.is_empty()) {
+        Some(key) => text.replace(key, "[REDACTED]"),
+        None => text.to_string(),
+    }
 }
 
-/// Structured command synthesized by an LLM or offline heuristic fallback.
-///
-/// The desktop UI ALWAYS runs this through `ShellAnalyzer` + `DefaultPolicyEngine` and
-/// pre-fills it without auto-executing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandSynthResult {
-    pub command: String,
-    pub explanation: String,
-    pub risk_level: String,
-    pub redactions_applied: usize,
-    pub used_llm: bool,
+/// Converts a `genai::Error` into a concise, secret-scrubbed `anyhow::Error`.
+pub(super) fn format_genai_error(
+    provider: &str,
+    err: genai::Error,
+    secret: Option<&str>,
+) -> anyhow::Error {
+    match &err {
+        genai::Error::WebModelCall {
+            webc_error: genai::webc::Error::ResponseFailedStatus { status, body, .. },
+            ..
+        }
+        | genai::Error::WebAdapterCall {
+            webc_error: genai::webc::Error::ResponseFailedStatus { status, body, .. },
+            ..
+        }
+        | genai::Error::HttpError { status, body, .. }
+        | genai::Error::StreamResponseNotSse { status, body, .. } => {
+            anyhow!(
+                "{}",
+                format_http_error(provider, status.as_u16(), body, secret)
+            )
+        }
+        genai::Error::WebStream { error, .. } => {
+            if let Some(inner) = error.downcast_ref::<genai::Error>() {
+                match inner {
+                    genai::Error::HttpError { status, body, .. }
+                    | genai::Error::StreamResponseNotSse { status, body, .. } => {
+                        return anyhow!(
+                            "{}",
+                            format_http_error(provider, status.as_u16(), body, secret)
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            anyhow!(
+                "{provider} stream failed: {}",
+                scrub_secret(&err.to_string(), secret)
+            )
+        }
+        _ => anyhow!(
+            "{provider} request failed: {}",
+            scrub_secret(&err.to_string(), secret)
+        ),
+    }
+}
+
+pub(super) async fn complete_local_mcp(
+    socket_path: &std::path::Path,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .with_context(|| format!("connecting to local MCP socket {}", socket_path.display()))?;
+    let request = serde_json::json!({
+        "type": "synthesis",
+        "system": system_prompt,
+        "prompt": user_prompt,
+    });
+    let mut line = serde_json::to_vec(&request)?;
+    line.push(b'\n');
+    stream.write_all(&line).await?;
+    stream.shutdown().await?;
+
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await?;
+    let resp: serde_json::Value =
+        serde_json::from_slice(&buf).context("parsing local MCP synthesis response")?;
+    if let Some(err) = resp.get("error").and_then(|v| v.as_str()) {
+        bail!("local MCP synthesis failed: {err}");
+    }
+    resp.get("text")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .context("local MCP response missing `text` field")
+}
+
+async fn read_error_body(resp: reqwest::Response) -> String {
+    let bytes = resp.bytes().await.unwrap_or_default();
+    let slice = &bytes[..bytes.len().min(MAX_ERROR_BODY_BYTES)];
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+/// Dispatch an already-redacted `(system_prompt, user_prompt)` to `backend` with defaults.
+pub async fn complete_prompt(
+    backend: &LlmBackend,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<String> {
+    complete_prompt_with_options(
+        backend,
+        system_prompt,
+        user_prompt,
+        CompletionOptions::default(),
+    )
+    .await
+}
+
+/// Dispatch an already-redacted `(system_prompt, user_prompt)` with explicit generation options.
+pub async fn complete_prompt_with_options(
+    backend: &LlmBackend,
+    system_prompt: &str,
+    user_prompt: &str,
+    opts: CompletionOptions,
+) -> Result<String> {
+    let store = LlmSecretStore::new();
+    complete_prompt_with_store(backend, system_prompt, user_prompt, opts, &store).await
+}
+
+/// Dispatch an already-redacted `(system_prompt, user_prompt)` using an explicit secret store.
+pub async fn complete_prompt_with_store(
+    backend: &LlmBackend,
+    system_prompt: &str,
+    user_prompt: &str,
+    opts: CompletionOptions,
+    store: &LlmSecretStore,
+) -> Result<String> {
+    if let LlmBackend::LocalMcp { socket_path } = backend {
+        return complete_local_mcp(socket_path, system_prompt, user_prompt).await;
+    }
+
+    let resolved = resolve_genai_target(backend, opts, store)?;
+    let client = genai_client()?;
+    let chat_req = ChatRequest::from_system(system_prompt)
+        .append_message(genai::chat::ChatMessage::user(user_prompt));
+
+    let response = tokio::time::timeout(
+        LLM_REQUEST_TIMEOUT,
+        client.exec_chat(resolved.target, chat_req, Some(&resolved.chat_options)),
+    )
+    .await
+    .map_err(|_| anyhow!("{} request timed out", resolved.provider_label))?
+    .map_err(|err| {
+        format_genai_error(
+            resolved.provider_label,
+            err,
+            resolved.secret_for_redaction.as_deref().map(String::as_str),
+        )
+    })?;
+
+    let text = response.into_texts().join("\n");
+    if text.trim().is_empty() {
+        bail!(
+            "{} returned an empty text response",
+            resolved.provider_label
+        );
+    }
+    Ok(text)
+}
+
+/// Lists available model IDs from an Ollama or OpenAI-compatible endpoint.
+pub async fn list_llm_models(backend: &LlmBackend) -> Result<Vec<String>> {
+    let store = LlmSecretStore::new();
+    let client = http_client()?;
+    match backend {
+        LlmBackend::Ollama { endpoint, .. } => {
+            validate_endpoint_url(endpoint)?;
+            let base = genai_base_url(endpoint, AdapterKind::Ollama)?;
+            let url = format!("{base}api/tags");
+            let resp = client
+                .get(&url)
+                .timeout(LLM_REQUEST_TIMEOUT)
+                .send()
+                .await
+                .with_context(|| format!("fetching Ollama models from {url}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_body = read_error_body(resp).await;
+                bail!(
+                    "{}",
+                    format_http_error("Ollama", status.as_u16(), &err_body, None)
+                );
+            }
+            let json: serde_json::Value = resp.json().await.context("parsing Ollama tags JSON")?;
+            let mut models: Vec<String> = json
+                .get("models")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            models.sort();
+            Ok(models)
+        }
+        LlmBackend::OpenAiCompatible {
+            endpoint,
+            api_key_env,
+            ..
+        } => {
+            let api_key = resolve_api_key_spec(api_key_env, &store, true)?;
+            let url = normalize_openai_models_url(endpoint)?;
+            let mut req = client.get(&url).timeout(LLM_REQUEST_TIMEOUT);
+            if let Some(ref key) = api_key {
+                if is_azure_openai_endpoint(endpoint) {
+                    req = req.header("api-key", key.as_str());
+                } else {
+                    req = req.bearer_auth(key.as_str());
+                }
+            }
+            if is_openrouter_endpoint(endpoint) {
+                req = req
+                    .header("HTTP-Referer", OPENROUTER_REFERER)
+                    .header("X-Title", OPENROUTER_TITLE);
+            }
+            let resp = req
+                .send()
+                .await
+                .with_context(|| format!("fetching models from {url}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let err_body = read_error_body(resp).await;
+                bail!(
+                    "{}",
+                    format_http_error(
+                        "OpenAI-compatible API",
+                        status.as_u16(),
+                        &err_body,
+                        api_key.as_deref().map(String::as_str),
+                    )
+                );
+            }
+            let json: serde_json::Value = resp.json().await.context("parsing models JSON")?;
+            let mut models: Vec<String> = json
+                .get("data")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.get("id").and_then(|n| n.as_str()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            models.sort();
+            Ok(models)
+        }
+        LlmBackend::Anthropic { .. } | LlmBackend::LocalMcp { .. } => Ok(Vec::new()),
+    }
 }
 
 /// Lightweight connectivity probe for a configured [`LlmBackend`].
 pub async fn test_llm_backend(backend: &LlmBackend) -> Result<String> {
-    let reply = complete_prompt(
+    let reply = complete_prompt_with_options(
         backend,
         "You are a concise health-check responder. Reply with the single word OK.",
         "Ping",
+        CompletionOptions {
+            temperature: None,
+            max_tokens: Some(64),
+            json_mode: false,
+        },
     )
     .await?;
     let trimmed = reply.trim();
@@ -276,145 +667,156 @@ pub async fn test_llm_backend(backend: &LlmBackend) -> Result<String> {
     Ok(trimmed.chars().take(48).collect())
 }
 
-/// Deterministic offline fallback for common Linux/SRE shell intents.
-pub fn synthesize_command_offline(
-    req: &CommandSynthRequest,
-    vault_secrets: &[String],
-) -> CommandSynthResult {
-    let redacted = redact_for_llm(&req.intent, vault_secrets);
-    let lower = redacted.text.to_ascii_lowercase();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let (command, explanation) = if (lower.contains("port") || lower.contains("listen"))
-        && (lower.contains("tcp")
-            || lower.contains("open")
-            || lower.contains("show")
-            || lower.contains("list"))
-    {
-        (
-            "ss -tulpn",
-            "List listening TCP/UDP sockets and their owning processes.",
-        )
-    } else if lower.contains("disk")
-        && (lower.contains("large") || lower.contains("biggest") || lower.contains("top"))
-    {
-        (
-            "du -xhd 2 /var/log 2>/dev/null | sort -hr | head -n 20",
-            "Show the 20 largest directories under /var/log on the same filesystem.",
-        )
-    } else if lower.contains("disk") || lower.contains("space") || lower.contains("df") {
-        (
-            "df -hT",
-            "Display mounted filesystems with human-readable usage and types.",
-        )
-    } else if lower.contains("memory") || lower.contains("ram") || lower.contains("oom") {
-        (
-            "free -h && ps aux --sort=-%mem | head -n 15",
-            "Inspect memory summary and top 15 memory-consuming processes.",
-        )
-    } else if lower.contains("cpu") || lower.contains("load") || lower.contains("process") {
-        (
-            "uptime && ps aux --sort=-%cpu | head -n 15",
-            "Inspect system load averages and top 15 CPU-consuming processes.",
-        )
-    } else if lower.contains("failed")
-        && (lower.contains("service") || lower.contains("unit") || lower.contains("systemd"))
-    {
-        (
-            "systemctl --failed --no-pager",
-            "List all failed systemd units without paging.",
-        )
-    } else if lower.contains("docker") || lower.contains("container") {
-        (
-            "docker ps --format 'table {{.Names}}\\t{{.Status}}\\t{{.Ports}}'",
-            "List running Docker containers with status and exposed ports.",
-        )
-    } else if lower.contains("log") || lower.contains("journal") {
-        (
-            "journalctl -p err -n 50 --no-pager",
-            "Show the latest 50 error-level systemd journal entries.",
-        )
-    } else if lower.contains("cert") || lower.contains("tls") || lower.contains("ssl") {
-        (
-            "openssl s_client -connect 127.0.0.1:443 -servername localhost </dev/null 2>/dev/null | openssl x509 -noout -dates -subject",
-            "Inspect TLS certificate subject and expiration dates on localhost:443.",
-        )
-    } else {
-        (
-            "uname -a && uptime && df -h /",
-            "Offline heuristics did not match a specific command; configure an Ollama or BYOK LLM provider in Settings for arbitrary intent synthesis.",
-        )
-    };
+    #[test]
+    fn llm_profile_serde_roundtrip_and_empty_models_default() {
+        let profile = LlmProfile {
+            id: make_profile_id("DeepSeek", "https://api.deepseek.com/v1"),
+            label: "DeepSeek".to_string(),
+            backend: LlmBackend::OpenAiCompatible {
+                endpoint: "https://api.deepseek.com/v1".to_string(),
+                model: "deepseek-chat".to_string(),
+                api_key_env: "DEEPSEEK_API_KEY".to_string(),
+            },
+            models: vec!["deepseek-chat".to_string(), "deepseek-reasoner".to_string()],
+        };
 
-    let risk_level = classify_command_risk(command).to_string();
-    CommandSynthResult {
-        command: command.to_string(),
-        explanation: explanation.to_string(),
-        risk_level,
-        redactions_applied: redacted.total_redactions(),
-        used_llm: false,
-    }
-}
+        let json = serde_json::to_string(&profile).expect("serialize LlmProfile to JSON");
+        let parsed: LlmProfile =
+            serde_json::from_str(&json).expect("deserialize LlmProfile from JSON");
+        assert_eq!(parsed, profile);
 
-/// Synthesize a single safe shell command from natural language using `backend`,
-/// falling back cleanly to [`synthesize_command_offline`] when no backend is set.
-pub async fn synthesize_shell_command(
-    backend: Option<&LlmBackend>,
-    req: &CommandSynthRequest,
-    vault_secrets: &[String],
-) -> Result<CommandSynthResult> {
-    let Some(backend) = backend else {
-        return Ok(synthesize_command_offline(req, vault_secrets));
-    };
+        let toml_str = toml::to_string(&profile).expect("serialize LlmProfile to TOML");
+        let from_toml: LlmProfile =
+            toml::from_str(&toml_str).expect("deserialize LlmProfile from TOML");
+        assert_eq!(from_toml, profile);
 
-    let intent_redacted = redact_for_llm(&req.intent, vault_secrets);
-    let mut redactions_applied = intent_redacted.total_redactions();
-    let cwd = req.cwd.as_deref().map(|v| {
-        let r = redact_for_llm(v, vault_secrets);
-        redactions_applied += r.total_redactions();
-        r.text
-    });
-    let host_os = req.host_os.as_deref().unwrap_or("linux");
-
-    let system = "You are a cautious senior Linux SRE assistant. Translate the operator's request \
-                  into a SINGLE concise, POSIX/bash shell command. Prefer read-only inspection when \
-                  ambiguous. Respond ONLY with a JSON object containing keys `command` (single-line \
-                  string without newlines), `explanation` (1 short sentence), and `risk_level` \
-                  (\"low\"|\"medium\"|\"high\"). Never include secrets.";
-    let prompt = format!(
-        "Operator intent: {}\nHost OS: {}\nWorking directory: {}",
-        intent_redacted.text,
-        host_os,
-        cwd.as_deref().unwrap_or("unknown"),
-    );
-
-    let raw = complete_prompt(backend, system, &prompt).await?;
-    let cleaned = strip_code_fences(&raw);
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(cleaned)
-        && let Some(cmd) = parsed.get("command").and_then(|v| v.as_str())
-    {
-        let single_line = cmd.replace(['\r', '\n'], " ").trim().to_string();
-        if !single_line.is_empty() {
-            let explanation = parsed
-                .get("explanation")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Synthesized by configured LLM provider.")
-                .to_string();
-            let risk_level = parsed
-                .get("risk_level")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| classify_command_risk(&single_line).to_string());
-            return Ok(CommandSynthResult {
-                command: single_line,
-                explanation,
-                risk_level,
-                redactions_applied,
-                used_llm: true,
-            });
-        }
+        let empty_models = LlmProfile {
+            models: Vec::new(),
+            ..profile
+        };
+        let empty_json =
+            serde_json::to_string(&empty_models).expect("serialize LlmProfile with empty models");
+        assert!(
+            !empty_json.contains("\"models\""),
+            "empty models should be skipped during serialization: {empty_json}"
+        );
+        let parsed_empty: LlmProfile =
+            serde_json::from_str(&empty_json).expect("deserialize LlmProfile without models field");
+        assert_eq!(parsed_empty, empty_models);
     }
 
-    let mut fallback = synthesize_command_offline(req, vault_secrets);
-    fallback.redactions_applied = redactions_applied;
-    Ok(fallback)
+    #[test]
+    fn backend_accessors_and_with_model() {
+        let openai = LlmBackend::OpenAiCompatible {
+            endpoint: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        assert_eq!(openai.backend_model(), Some("gpt-4o-mini"));
+        assert_eq!(openai.backend_endpoint(), Some("https://api.openai.com/v1"));
+
+        let switched = openai.with_model(" gpt-4.1 ");
+        assert_eq!(switched.backend_model(), Some("gpt-4.1"));
+        assert_eq!(
+            switched,
+            LlmBackend::OpenAiCompatible {
+                endpoint: "https://api.openai.com/v1".to_string(),
+                model: "gpt-4.1".to_string(),
+                api_key_env: "OPENAI_API_KEY".to_string(),
+            }
+        );
+
+        let ollama = LlmBackend::Ollama {
+            endpoint: "http://127.0.0.1:11434".to_string(),
+            model: "llama3.2".to_string(),
+        };
+        assert_eq!(
+            ollama.with_model("qwen2.5").backend_model(),
+            Some("qwen2.5")
+        );
+
+        let anthropic = LlmBackend::Anthropic {
+            endpoint: "https://api.anthropic.com/v1".to_string(),
+            model: "claude-sonnet-4-5".to_string(),
+            api_key_env: "ANTHROPIC_API_KEY".to_string(),
+        };
+        assert_eq!(
+            anthropic.with_model("claude-opus-4-5").backend_model(),
+            Some("claude-opus-4-5")
+        );
+
+        let mcp = LlmBackend::LocalMcp {
+            socket_path: PathBuf::from("/tmp/bssh.sock"),
+        };
+        assert_eq!(mcp.backend_model(), None);
+        assert_eq!(mcp.backend_endpoint(), None);
+        assert_eq!(mcp.with_model("ignored"), mcp);
+    }
+
+    #[test]
+    fn make_profile_id_is_deterministic_safe_and_distinct() {
+        let id1 = make_profile_id("LM Studio", "http://127.0.0.1:1234/v1");
+        let id2 = make_profile_id("LM Studio", "http://127.0.0.1:1234/v1/");
+        assert_eq!(id1, id2, "trailing slash should normalize identically");
+        assert!(id1.starts_with("lm-studio-"), "unexpected id: {id1}");
+        assert!(
+            id1.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+            "profile id must be safe for config/UI keys: {id1}"
+        );
+
+        let other_endpoint = make_profile_id("LM Studio", "http://192.168.1.50:1234/v1");
+        assert_ne!(id1, other_endpoint);
+
+        let fallback = make_profile_id("  !!!  ", "https://api.openai.com/v1");
+        assert!(
+            fallback.starts_with("profile-"),
+            "unexpected fallback id: {fallback}"
+        );
+    }
+
+    #[test]
+    fn backend_display_label_formats_known_and_custom_backends() {
+        assert_eq!(
+            backend_display_label(&LlmBackend::OpenAiCompatible {
+                endpoint: "http://127.0.0.1:1234/v1".to_string(),
+                model: "qwen2.5".to_string(),
+                api_key_env: String::new(),
+            }),
+            "LM Studio · qwen2.5"
+        );
+        assert_eq!(
+            backend_display_label(&LlmBackend::OpenAiCompatible {
+                endpoint: "https://api.deepseek.com/v1".to_string(),
+                model: "deepseek-chat".to_string(),
+                api_key_env: "DEEPSEEK_API_KEY".to_string(),
+            }),
+            "DeepSeek · deepseek-chat"
+        );
+        assert_eq!(
+            backend_display_label(&LlmBackend::OpenAiCompatible {
+                endpoint: "https://api.openai.com/v1".to_string(),
+                model: "gpt-4o-mini".to_string(),
+                api_key_env: "OPENAI_API_KEY".to_string(),
+            }),
+            "OpenAI · gpt-4o-mini"
+        );
+        assert_eq!(
+            backend_display_label(&LlmBackend::Ollama {
+                endpoint: "http://127.0.0.1:11434".to_string(),
+                model: "llama3.2".to_string(),
+            }),
+            "Ollama · llama3.2"
+        );
+        assert_eq!(
+            backend_display_label(&LlmBackend::LocalMcp {
+                socket_path: PathBuf::from("/tmp/bssh.sock"),
+            }),
+            "Local MCP"
+        );
+    }
 }

@@ -2,7 +2,9 @@
 
 use crate::config::AppConfig;
 use crate::database::Database;
-use crate::services::ai::synthesis::{parse_asciicast_v2, synthesize_runbook_offline};
+use crate::services::ai::synthesis::{
+    parse_asciicast_v2, synthesize_runbook_offline, synthesize_runbook_with_llm,
+};
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
@@ -38,7 +40,19 @@ pub async fn execute(
             .with_context(|| format!("failed to read recording '{}'", path.display()))?;
         let cast = parse_asciicast_v2(&raw)
             .with_context(|| format!("failed to parse asciicast '{}'", path.display()))?;
-        let synthesized = synthesize_runbook_offline(&cast, &[]);
+        let synthesized = if let Some(backend) = config.ai.llm_backend.as_ref() {
+            match synthesize_runbook_with_llm(backend, &cast, &[]).await {
+                Ok(rb) => rb,
+                Err(err) => {
+                    eprintln!(
+                        "[warn] LLM runbook synthesis unavailable ({err}); using offline mode"
+                    );
+                    synthesize_runbook_offline(&cast, &[])
+                }
+            }
+        } else {
+            synthesize_runbook_offline(&cast, &[])
+        };
 
         if let Some(out_path) = out {
             if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {

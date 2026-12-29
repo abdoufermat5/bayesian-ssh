@@ -4,10 +4,16 @@
 //! hypervisor/infrastructure patterns so zero raw credentials ever leave the host in any LLM or
 //! MCP prompt.
 
+#[cfg(test)]
+mod byok_tests;
 mod diagnosis;
 mod llm;
+mod providers;
 mod redact;
 mod runbook;
+mod secrets;
+mod stream;
+mod synth_cmd;
 #[cfg(test)]
 mod tests;
 
@@ -16,14 +22,33 @@ pub use diagnosis::{
     diagnose_offline_heuristics,
 };
 pub use llm::{
-    CommandSynthRequest, CommandSynthResult, LlmBackend, complete_prompt,
-    synthesize_command_offline, synthesize_shell_command, test_llm_backend,
+    LlmBackend, LlmProfile, backend_display_label, complete_prompt, complete_prompt_with_options,
+    complete_prompt_with_store, list_llm_models, make_profile_id, test_llm_backend,
+};
+pub use providers::{
+    CompletionOptions, LlmProviderPreset, extract_anthropic_text, extract_json_object,
+    extract_ollama_text, extract_openai_text, format_http_error, genai_base_url,
+    infer_openai_compatible_adapter, is_local_no_key_endpoint, is_reasoning_model,
+    normalize_anthropic_messages_url, normalize_ollama_url, normalize_openai_chat_url,
+    normalize_openai_models_url, validate_endpoint_url,
 };
 pub use redact::{RedactedPayload, redact_for_llm};
 pub use runbook::{
     AsciicastRecording, CastEvent, CastEventKind, CastMetadata, ExtractedSnippet,
     SynthesizedRunbook, parse_asciicast_v2, strip_ansi_escapes, synthesize_runbook_offline,
     synthesize_runbook_with_llm,
+};
+pub use secrets::{
+    ApiKeyStatus, LlmSecretStore, inspect_api_key_spec, is_valid_env_var_name,
+    looks_like_raw_api_key, provider_secret_id, resolve_api_key_spec, strip_secret_ref,
+    validate_api_key_spec,
+};
+pub use stream::{
+    AgentMessage, AgentRole, AgentStreamEvent, AgentToolCall, AgentToolSpec,
+    stream_chat_with_tools, stream_chat_with_tools_with_store,
+};
+pub use synth_cmd::{
+    CommandSynthRequest, CommandSynthResult, synthesize_command_offline, synthesize_shell_command,
 };
 
 pub(super) const MAX_OUTPUT_CONTEXT_CHARS: usize = 8_000;
@@ -66,15 +91,6 @@ pub(super) fn classify_command_risk(cmd: &str) -> &'static str {
         return "medium";
     }
     "low"
-}
-
-pub(super) fn strip_code_fences(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    let Some(rest) = trimmed.strip_prefix("```") else {
-        return trimmed;
-    };
-    let after_lang = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
-    after_lang.strip_suffix("```").unwrap_or(after_lang).trim()
 }
 
 pub(super) fn truncate_tail_chars(text: &str, max_chars: usize) -> &str {

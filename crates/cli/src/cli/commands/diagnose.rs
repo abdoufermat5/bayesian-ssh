@@ -1,7 +1,9 @@
 //! Offline command failure diagnosis with automatic secret redaction (`bssh diagnose`).
 
+use crate::config::AppConfig;
 use crate::services::ai::synthesis::{
-    ErrorDiagnosisRequest, ErrorDiagnosisResult, diagnose_offline_heuristics,
+    ErrorDiagnosisRequest, ErrorDiagnosisResult, diagnose_command_error,
+    diagnose_offline_heuristics,
 };
 use crate::ui::{KvList, Style, Tone, heading};
 use anyhow::Result;
@@ -41,7 +43,8 @@ pub fn format_diagnosis_text(result: &ErrorDiagnosisResult, style: &Style) -> St
     };
 
     let mut out = String::new();
-    out.push_str(&heading(style, "Command Diagnosis", Some("offline")));
+    let source_label = if result.used_llm { "llm" } else { "offline" };
+    out.push_str(&heading(style, "Command Diagnosis", Some(source_label)));
 
     let mut summary = KvList::new();
     summary.push("Root cause", style.paint(Tone::Strong, &result.root_cause));
@@ -70,7 +73,24 @@ fn read_output_tail(explicit: Option<String>) -> Result<String> {
 
 pub async fn execute(args: DiagnoseArgs) -> Result<()> {
     let output_tail = read_output_tail(args.output.clone())?;
-    let result = run_diagnosis(&args, output_tail);
+    let backend = AppConfig::load(None).ok().and_then(|c| c.ai.llm_backend);
+    let req = ErrorDiagnosisRequest {
+        command: args.command.clone(),
+        exit_code: args.exit_code,
+        cwd: args.cwd.clone(),
+        host_os: args.host.clone(),
+        host_kind: Some("ssh".to_string()),
+        output_tail: output_tail.clone(),
+    };
+    let result = match diagnose_command_error(backend.as_ref(), &req, &[]).await {
+        Ok(res) => res,
+        Err(err) => {
+            if !args.json {
+                eprintln!("[warn] LLM diagnosis unavailable ({err}); using offline heuristics");
+            }
+            diagnose_offline_heuristics(&req, &[])
+        }
+    };
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
