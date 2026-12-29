@@ -1,12 +1,12 @@
 //! Express 1-screen BYOK setup rendered inside the AI Assistant panel when unconfigured.
 
-use bayesian_ssh::services::ai::synthesis::{LlmProviderPreset, LlmSecretStore, inspect_api_key_spec};
+use bayesian_ssh::services::ai::synthesis::{
+    LlmProviderPreset, LlmSecretStore, inspect_api_key_spec,
+};
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
-use crate::components::badges::{
-    ghost_button, pill_chip, primary_cta_button, section_eyebrow,
-};
+use crate::components::badges::{ghost_button, pill_chip, primary_cta_button, section_eyebrow};
 use crate::components::text_input::{render_secret_field, render_text_field};
 use crate::theme_bridge::{PaletteTokens, icon};
 
