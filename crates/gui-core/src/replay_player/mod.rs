@@ -6,7 +6,8 @@
 
 mod colors;
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use alacritty_terminal::Term;
@@ -32,6 +33,73 @@ const DEFAULT_ROWS: usize = 24;
 const MIN_SPEED: f32 = 0.25;
 const MAX_SPEED: f32 = 8.0;
 const MAX_EXTRACTED_MARKERS: usize = 128;
+/// Maximum plausible single recording duration (30 days); rejects epoch-timestamp corruption.
+const MAX_SANE_DURATION_SECS: f64 = 30.0 * 86_400.0;
+/// Maximum plausible forward timestamp jump between consecutive events (24 hours).
+const MAX_SANE_EVENT_DELTA_SECS: f64 = 86_400.0;
+
+fn sanitize_duration(secs: f64) -> Option<f64> {
+    (secs.is_finite() && (0.0..=MAX_SANE_DURATION_SECS).contains(&secs)).then_some(secs)
+}
+
+fn sanitize_event_timestamp(raw_ts: f64, current_max_ts: f64) -> Option<f64> {
+    if !raw_ts.is_finite() || raw_ts < 0.0 || raw_ts > MAX_SANE_DURATION_SECS {
+        return None;
+    }
+    if raw_ts > current_max_ts && (raw_ts - current_max_ts) > MAX_SANE_EVENT_DELTA_SECS {
+        return None;
+    }
+    Some(raw_ts)
+}
+
+fn extract_header_duration(content: &str) -> Option<f64> {
+    let header_line = content.lines().find(|line| !line.trim().is_empty())?;
+    let val: serde_json::Value = serde_json::from_str(header_line).ok()?;
+    val.get("duration")
+        .and_then(|v| v.as_f64())
+        .and_then(sanitize_duration)
+}
+
+/// Probes an asciicast v2 `.cast` file on disk for its precise duration in seconds,
+/// combining the optional header `"duration"` with the last valid event timestamp while
+/// ignoring `NaN`, negative, or absurd outlier values.
+pub fn probe_cast_duration(path: &Path) -> Option<f64> {
+    let file = File::open(path).ok()?;
+    let mut lines = BufReader::new(file).lines();
+    let mut header_duration = 0.0_f64;
+    let mut saw_header = false;
+    let mut max_ts = 0.0_f64;
+
+    for line in lines.by_ref().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !saw_header {
+            saw_header = true;
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+                && let Some(dur) = val
+                    .get("duration")
+                    .and_then(|v| v.as_f64())
+                    .and_then(sanitize_duration)
+            {
+                header_duration = dur;
+            }
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+            && let Some(raw_ts) = val
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_f64())
+            && let Some(valid_ts) = sanitize_event_timestamp(raw_ts, max_ts)
+        {
+            max_ts = max_ts.max(valid_ts);
+        }
+    }
+
+    saw_header.then_some(max_ts.max(header_duration))
+}
 
 /// Timeline bookmark extracted from asciicast `"m"` events, OSC 133 commands, or shell prompts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -118,6 +186,7 @@ impl ReplayPlayer {
     /// Parses an asciicast v2 recording string and resets playback to `t = 0.0`.
     pub fn load_cast_str(&mut self, content: &str) -> Result<()> {
         let recording = parse_asciicast_v2(content)?;
+        let header_duration = extract_header_duration(content).unwrap_or(0.0);
         let cols = usize::from(recording.header.width).max(20);
         let rows = usize::from(recording.header.height).max(5);
 
@@ -128,14 +197,18 @@ impl ReplayPlayer {
         let mut max_ts = 0.0_f64;
 
         for ev in recording.events {
-            let ts = if ev.timestamp.is_finite() && ev.timestamp > 0.0 {
-                ev.timestamp
-            } else {
+            let ts = if let Some(valid_ts) = sanitize_event_timestamp(ev.timestamp, max_ts) {
+                if valid_ts > max_ts {
+                    max_ts = valid_ts;
+                }
+                valid_ts
+            } else if !ev.timestamp.is_finite() || ev.timestamp < 0.0 {
                 0.0
+            } else {
+                // Absurd forward outlier delta — clamp frame to last valid timestamp
+                // so playback order stays coherent without corrupting total duration.
+                max_ts
             };
-            if ts > max_ts {
-                max_ts = ts;
-            }
 
             match ev.kind {
                 CastEventKind::Output => {
@@ -194,7 +267,7 @@ impl ReplayPlayer {
 
         self.cols = cols;
         self.rows = rows;
-        self.duration_secs = max_ts;
+        self.duration_secs = max_ts.max(header_duration);
         self.frames = frames;
         self.markers = markers;
         self.loaded = true;
@@ -206,6 +279,10 @@ impl ReplayPlayer {
         self.loaded
     }
 
+    pub fn has_frames(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
     pub fn duration_secs(&self) -> f64 {
         self.duration_secs
     }
@@ -215,8 +292,15 @@ impl ReplayPlayer {
     }
 
     pub fn progress_fraction(&self) -> f32 {
-        if !self.loaded || self.duration_secs <= 0.0 {
+        if !self.loaded {
             return 0.0;
+        }
+        if self.duration_secs <= 0.0 {
+            return if !self.frames.is_empty() && self.next_frame_idx >= self.frames.len() {
+                1.0
+            } else {
+                0.0
+            };
         }
         (self.current_time_secs / self.duration_secs).clamp(0.0, 1.0) as f32
     }
@@ -452,5 +536,75 @@ mod tests {
         assert_eq!(snap.lines[0][0].ch, 'S');
         assert!(snap.lines[0][0].bold);
         assert_eq!(snap.lines[0][0].fg, palette.status_ok);
+    }
+
+    #[test]
+    fn duration_uses_header_when_longer_than_events() {
+        let cast = r#"{"version": 2, "width": 80, "height": 24, "duration": 18.5}
+[0.5, "o", "hello\r\n"]
+[3.2, "o", "done\r\n"]
+"#;
+        let mut player = ReplayPlayer::new();
+        player.load_cast_str(cast).expect("load ok");
+        assert!((player.duration_secs() - 18.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn duration_uses_events_when_longer_than_header() {
+        let cast = r#"{"version": 2, "width": 80, "height": 24, "duration": 2.0}
+[0.5, "o", "step1\r\n"]
+[9.75, "o", "step2\r\n"]
+"#;
+        let mut player = ReplayPlayer::new();
+        player.load_cast_str(cast).expect("load ok");
+        assert!((player.duration_secs() - 9.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn duration_preserves_sub_second_precision() {
+        let cast = r#"{"version": 2, "width": 80, "height": 24}
+[0.000015, "o", "$ uptime\r\n"]
+[0.000042, "o", "up 4 days\r\n"]
+[0.42, "o", "[exit 0]\r\n"]
+"#;
+        let mut player = ReplayPlayer::new();
+        player.load_cast_str(cast).expect("load ok");
+        assert!((player.duration_secs() - 0.42).abs() < 1e-6);
+
+        let micro_cast = r#"{"version": 2, "width": 80, "height": 24}
+[0.000008, "o", "$ uname\r\n"]
+[0.000031, "o", "Linux\r\n"]
+"#;
+        player.load_cast_str(micro_cast).expect("load ok");
+        assert!((player.duration_secs() - 0.000031).abs() < 1e-9);
+    }
+
+    #[test]
+    fn duration_ignores_negative_and_absurd_outlier_timestamps() {
+        let cast = r#"{"version": 2, "width": 80, "height": 24, "duration": -5.0}
+[-3.5, "o", "bad-neg\r\n"]
+[1.2, "o", "valid1\r\n"]
+[2.8, "o", "valid2\r\n"]
+[1798467784.0, "o", "epoch-outlier\r\n"]
+"#;
+        let mut player = ReplayPlayer::new();
+        player.load_cast_str(cast).expect("load ok");
+        assert!((player.duration_secs() - 2.8).abs() < 1e-6);
+        assert!(player.has_frames());
+    }
+
+    #[test]
+    fn probe_cast_duration_matches_player_duration() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("bssh_probe_test_{}.cast", std::process::id()));
+        let cast = r#"{"version": 2, "width": 80, "height": 24, "duration": 0.45}
+[0.00001, "o", "$ ls\r\n"]
+[0.12, "o", "file.txt\r\n"]
+[1798467784.0, "o", "outlier\r\n"]
+"#;
+        fs::write(&path, cast).expect("write temp cast");
+        let probed = probe_cast_duration(&path);
+        let _ = fs::remove_file(&path);
+        assert_eq!(probed, Some(0.45));
     }
 }
