@@ -267,15 +267,6 @@ impl BsshWorkspace {
                 paste_into_field(&mut self.batch_cmd_field, text);
                 return true;
             }
-        } else if self.core.mode == WorkspaceMode::AiJail && self.ai_jail_tab == 2 {
-            if self.ai_intent_focused {
-                paste_into_field(&mut self.ai_intent_field, text);
-                return true;
-            }
-            if self.ai_sandbox_focused {
-                paste_into_field(&mut self.ai_sandbox_field, text);
-                return true;
-            }
         } else if self.core.mode == WorkspaceMode::Trust {
             if self.keygen_open && self.keygen_focused {
                 paste_into_field(&mut self.keygen_name_field, text);
@@ -342,8 +333,12 @@ impl BsshWorkspace {
                 paste_into_field(&mut self.vault_secret_field, text);
                 return true;
             }
+            if self.timezone_custom_focused {
+                paste_into_field(&mut self.timezone_custom_field, text);
+                return true;
+            }
             if let Some(idx) = self.llm_active_field {
-                paste_into_field(&mut self.llm_fields[idx.min(2)], text);
+                paste_into_field(&mut self.llm_fields[idx.min(3)], text);
                 return true;
             }
         }
@@ -408,14 +403,6 @@ impl BsshWorkspace {
             self.batch_cmd_focused = false;
             return true;
         }
-        if self.ai_intent_focused {
-            self.ai_intent_focused = false;
-            return true;
-        }
-        if self.ai_sandbox_focused {
-            self.ai_sandbox_focused = false;
-            return true;
-        }
         if self.keygen_focused {
             self.keygen_focused = false;
             return true;
@@ -436,8 +423,13 @@ impl BsshWorkspace {
             self.vault_secret_focused = false;
             return true;
         }
+        if self.timezone_custom_focused {
+            self.timezone_custom_focused = false;
+            return true;
+        }
         if self.llm_active_field.is_some() {
             self.llm_active_field = None;
+            self.timezone_custom_focused = false;
             return true;
         }
         if self.history_search_focused {
@@ -463,9 +455,10 @@ impl BsshWorkspace {
         self.sftp_filter_focused = false;
         self.sftp_rename_focused = false;
         self.snippet_var_focused = false;
-        self.ai_sandbox_focused = false;
-        self.ai_intent_focused = false;
         self.llm_active_field = None;
+        self.llm_model_filter_focused = false;
+        self.clear_ai_assistant_focus();
+        self.timezone_custom_focused = false;
         self.vault_passphrase_focused = false;
         self.vault_secret_focused = false;
         self.keygen_focused = false;

@@ -17,7 +17,12 @@ impl BsshWorkspace {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        if ks.modifiers.platform {
+        if ks.modifiers.platform
+            && !matches!(
+                ks.key.as_str(),
+                "v" | "V" | "u" | "U" | "a" | "A" | "e" | "E"
+            )
+        {
             return;
         }
 
@@ -175,6 +180,28 @@ impl BsshWorkspace {
             return;
         }
 
+        // 2c. AI Assistant inline palette, panel composer, approval card, and express onboarding
+        if self.route_ai_assistant_key(ks, window, cx) {
+            return;
+        }
+
+        // 2d. Settings LLM model picker filter input
+        if self.core.overlay == OverlayKind::None
+            && self.core.mode == WorkspaceMode::Settings
+            && self.llm_model_filter_focused
+        {
+            if ks.key == "escape" {
+                self.llm_model_filter_focused = false;
+                cx.notify();
+            } else {
+                let clip = clipboard_for_paste(ks, cx);
+                if self.llm_model_filter_field.handle_key(ks, clip) {
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
         // 3. Mode-specific text field routing (Files, Fleet, AI Jail, Settings)
         if self.route_mode_field_key(ks, cx) {
             return;
@@ -240,6 +267,12 @@ impl BsshWorkspace {
 
             let app_cursor = self.core.sessions.mode_flags(sid).app_cursor;
             if let Some(bytes) = encode_keystroke(ks, app_cursor) {
+                if matches!(
+                    self.core.ai_control.agent_session_state(sid).target,
+                    bssh_gui_core::ai_control::AgentTarget::CurrentSession
+                ) {
+                    self.core.ai_control.notify_human_keystroke(sid);
+                }
                 self.term_selection = None;
                 let scroll_bottom = self.core.settings.terminal.scroll_to_bottom_on_input;
                 if self.core.send_input_active(&bytes) > 0 {
@@ -432,6 +465,10 @@ impl BsshWorkspace {
             && let Some(idx) = self.pair_active_field
         {
             paste_into_field(&mut self.pair_fields[idx.min(3)], text);
+        } else if self.paste_ai_assistant_field(text.clone()) {
+            // Handled by an active AI Assistant palette/panel/onboarding field.
+        } else if self.core.mode == WorkspaceMode::Settings && self.llm_model_filter_focused {
+            paste_into_field(&mut self.llm_model_filter_field, text);
         } else if self.paste_mode_field(text.clone()) {
             // Handled by an active mode-specific inline field.
         } else if self.core.overlay == OverlayKind::None
@@ -467,6 +504,10 @@ impl BsshWorkspace {
             self.snippet_var_focused = false;
             self.pair_active_field = None;
             self.core.set_overlay(OverlayKind::None);
+        } else if self.dismiss_ai_assistant_focus() {
+            // Dismissed AI Assistant palette or panel inline focus.
+        } else if self.llm_model_filter_focused {
+            self.llm_model_filter_focused = false;
         } else if self.dismiss_focused_mode_field() {
             // Dismissed focused inline field or find bar.
         } else if !self.toasts.is_empty() || self.last_diagnosis.is_some() {

@@ -175,6 +175,7 @@ pub(super) fn render_pane_header(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _ev, window, cx| {
+                this.clear_ai_assistant_focus();
                 this.core.set_active_session(sid);
                 window.focus(&this.focus_handle, cx);
                 cx.notify();

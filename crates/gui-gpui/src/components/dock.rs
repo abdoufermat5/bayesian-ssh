@@ -325,7 +325,6 @@ pub fn render_dock(
                         this.motion.switcher_open.set_target(0.0);
                         this.add_host_open = false;
                         this.fleet_search_focused = false;
-                        this.ai_sandbox_focused = false;
                         match meta.target {
                             DockTarget::Mode(mode) => {
                                 if matches!(mode, WorkspaceMode::Trust) {

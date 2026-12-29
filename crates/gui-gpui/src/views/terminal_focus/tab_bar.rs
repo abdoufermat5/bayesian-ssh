@@ -19,6 +19,7 @@ pub(super) fn render_session_tab_bar(
     let pair_active = ws.core.pair_ops.state().active;
     let recording = active_id.is_some_and(|sid| ws.core.is_session_recording(sid));
     let find_open = active_id.is_some_and(|sid| ws.term_search.get(&sid).is_some_and(|s| s.open));
+    let ai_open = ws.ai_panel_open;
     let modules = &ws.core.settings.modules;
     let hover_wash = tokens.hover_wash();
     let border_strong = tokens.border_strong;
@@ -401,6 +402,44 @@ pub(super) fn render_session_tab_bar(
             cx,
         ));
     }
+    controls = controls.child(
+        toggle_pill("focus-ai-toggle", ai_open, tokens.ai_amber, tokens)
+            .on_click(cx.listener(|this, _ev, window, cx| {
+                this.ai_panel_open = !this.ai_panel_open;
+                if !this.ai_panel_open {
+                    this.ai_onboarding_forced = false;
+                    this.ai_assistant.model_picker_open = false;
+                    this.clear_ai_assistant_focus();
+                }
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            }))
+            .child(icon(
+                "cpu",
+                12.0,
+                if ai_open {
+                    tokens.ai_amber
+                } else {
+                    tokens.text_secondary
+                },
+            ))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(if ai_open {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if ai_open {
+                        tokens.ai_amber
+                    } else {
+                        tokens.text_secondary
+                    })
+                    .whitespace_nowrap()
+                    .child("AI"),
+            ),
+    );
 
     div()
         .flex()

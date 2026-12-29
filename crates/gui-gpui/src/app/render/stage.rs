@@ -7,8 +7,8 @@ use crate::app::{
     BsshWorkspace, ClearTerminalScrollback, CloseActiveSession, CloseOverlay,
     CopyTerminalSelection, DetachActiveSession, FindInTerminal, ModeAiJail, ModeCanvas, ModeFiles,
     ModeFleet, ModeFocus, ModeReplay, ModeScheduler, ModeSettings, ModeTrust, NewLocalShell,
-    PasteToTerminal, ResetZoomTerminal, SelectAllTerminal, ToggleSidebar, ToggleSpotlight,
-    ZoomInTerminal, ZoomOutTerminal,
+    PasteToTerminal, ResetZoomTerminal, SelectAllTerminal, ToggleAiAssistant, ToggleSidebar,
+    ToggleSpotlight, ZoomInTerminal, ZoomOutTerminal,
 };
 use crate::theme_bridge::PaletteTokens;
 use crate::views::ai_jail::render_ai_jail;
@@ -53,8 +53,14 @@ pub(super) fn attach_action_handlers(
         this.add_host_open = false;
         this.editing_host_id = None;
         this.fleet_search_focused = false;
+        this.ai_palette_open = false;
+        this.ai_assistant.palette_focused = false;
         this.toggle_overlay(OverlayKind::Spotlight);
         window.focus(&this.focus_handle, cx);
+        cx.notify();
+    }))
+    .on_action(cx.listener(|this, _: &ToggleAiAssistant, window, cx| {
+        this.toggle_ai_palette(window, cx);
         cx.notify();
     }))
     .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {

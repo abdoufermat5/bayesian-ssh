@@ -79,8 +79,6 @@ impl BsshWorkspace {
                 self.selected_topology_node = None;
                 self.hovered_topology_node = None;
                 self.selected_ai_index = 0;
-                self.ai_sandbox_focused = false;
-                self.ai_intent_focused = false;
                 self.llm_active_field = None;
                 self.sync_llm_form_from_core();
                 self.selected_replay_index = 0;

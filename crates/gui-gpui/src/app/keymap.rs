@@ -8,6 +8,7 @@ actions!(
     bssh,
     [
         ToggleSpotlight,
+        ToggleAiAssistant,
         ToggleSidebar,
         NewLocalShell,
         CloseActiveSession,
@@ -38,6 +39,8 @@ pub fn bind_workspace_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-k", ToggleSpotlight, Some("BsshWorkspace")),
         KeyBinding::new("ctrl-shift-p", ToggleSpotlight, Some("BsshWorkspace")),
+        KeyBinding::new("ctrl-shift-i", ToggleAiAssistant, Some("BsshWorkspace")),
+        KeyBinding::new("cmd-shift-i", ToggleAiAssistant, Some("BsshWorkspace")),
         KeyBinding::new("ctrl-shift-b", ToggleSidebar, Some("BsshWorkspace")),
         KeyBinding::new("cmd-b", ToggleSidebar, Some("BsshWorkspace")),
         KeyBinding::new("ctrl-shift-t", NewLocalShell, Some("BsshWorkspace")),

@@ -18,7 +18,7 @@ use crate::components::dock::{DOCK_COLLAPSED_RESERVE_PX, render_dock};
 use crate::components::overlays::{
     render_active_overlay, render_add_host_modal, render_confirm_modal,
 };
-use crate::components::resize_handle::ResizeAxis;
+use crate::components::resize_handle::{ResizeAxis, ResizeTarget, col_resize_handle};
 use crate::components::terminal_context_menu::render_terminal_context_menu;
 use crate::components::toast::render_toast_stack;
 use crate::components::top_bar::render_top_bar;
@@ -59,6 +59,46 @@ impl Render for BsshWorkspace {
 
         let tokens = PaletteTokens::from_palette(self.core.palette());
 
+        let panel_opt = if self.ai_panel_open
+            && matches!(self.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
+        {
+            crate::app::ai_assistant::render_agent_panel(self, &tokens, cx)
+        } else {
+            None
+        };
+
+        let stage_body = if let Some(panel) = panel_opt {
+            div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(self.render_stage(&tokens, cx)),
+                )
+                .child(col_resize_handle(
+                    "ai-assistant-resize",
+                    ResizeTarget::AiAssistantCol,
+                    self,
+                    &tokens,
+                    cx,
+                ))
+                .child(panel)
+                .into_any_element()
+        } else {
+            self.render_stage(&tokens, cx)
+        };
+
         let stage = div()
             .flex()
             .flex_col()
@@ -68,7 +108,7 @@ impl Render for BsshWorkspace {
             .w_full()
             .pb(px(DOCK_COLLAPSED_RESERVE_PX))
             .overflow_hidden()
-            .child(self.render_stage(&tokens, cx));
+            .child(stage_body);
 
         let root = div()
             .id("bssh-workspace-root")
@@ -155,6 +195,9 @@ impl Render for BsshWorkspace {
         }
         if let Some(diag_card) = self.render_diagnosis_card(&tokens, cx) {
             root = root.child(diag_card);
+        }
+        if let Some(ai_palette) = crate::app::ai_assistant::render_ai_palette(self, &tokens, cx) {
+            root = root.child(ai_palette);
         }
         if let Some(toast_stack) = render_toast_stack(self, &tokens, cx) {
             root = root.child(toast_stack);

@@ -157,6 +157,22 @@ impl TextFieldState {
     }
 }
 
+/// Renders a masked 32px-high secret input (bullets only; never displays raw characters).
+pub fn render_secret_field(
+    id: impl Into<ElementId>,
+    state: &TextFieldState,
+    focused: bool,
+    icon_name: Option<&'static str>,
+    tokens: &PaletteTokens,
+) -> Stateful<Div> {
+    let masked = TextFieldState {
+        value: "•".repeat(state.value.chars().count()),
+        cursor: state.cursor,
+        placeholder: state.placeholder.clone(),
+    };
+    render_text_field(id, &masked, focused, icon_name, tokens)
+}
+
 /// Renders a recessed 32px-high single-line text input with optional leading SVG icon and caret.
 pub fn render_text_field(
     id: impl Into<ElementId>,
@@ -218,9 +234,12 @@ pub fn render_text_field(
             .overflow_hidden()
             .text_size(px(12.5))
             .whitespace_nowrap()
+            // Keep the caret and newly typed suffix visible inside narrow fields (e.g. long URLs).
+            .when(focused && after.is_empty(), |el| el.justify_end())
             .when(!before.is_empty(), |el| {
                 el.child(
                     div()
+                        .flex_shrink_0()
                         .text_color(tokens.text_primary)
                         .child(before.to_owned()),
                 )
@@ -229,6 +248,7 @@ pub fn render_text_field(
             .when(!after.is_empty(), |el| {
                 el.child(
                     div()
+                        .flex_shrink_0()
                         .text_color(tokens.text_primary)
                         .child(after.to_owned()),
                 )

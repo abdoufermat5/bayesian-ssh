@@ -1,12 +1,15 @@
 //! Root `BsshWorkspace` GPUI view, keyboard routing, and Spatial Canvas workstation shell.
 
 mod actions;
+#[path = "../views/ai_assistant/mod.rs"]
+pub mod ai_assistant;
 mod event_loop;
 mod field_keys;
 mod field_keys_extra;
 mod helpers;
 mod key_handlers;
 mod keymap;
+mod llm_actions;
 mod parity_actions;
 mod render;
 mod terminal_actions;
@@ -145,15 +148,23 @@ pub struct BsshWorkspace {
     pub last_viewport_width: f32,
     pub selected_ai_index: usize,
     pub ai_jail_tab: usize,
-    pub ai_sandbox_field: TextFieldState,
-    pub ai_sandbox_focused: bool,
-    pub ai_intent_field: TextFieldState,
-    pub ai_intent_focused: bool,
     pub ai_synth_applied_rev: u64,
     pub ai_install_guard: bool,
     pub llm_provider_kind: usize,
-    pub llm_fields: [TextFieldState; 3],
+    pub llm_fields: [TextFieldState; 4],
     pub llm_active_field: Option<usize>,
+    pub llm_model_filter_field: TextFieldState,
+    pub llm_model_filter_focused: bool,
+    pub llm_drafts: HashMap<usize, (String, String, String)>,
+    pub llm_preserve_local_mcp: Option<std::path::PathBuf>,
+    pub ai_palette_open: bool,
+    pub ai_panel_open: bool,
+    pub ai_panel_width: f32,
+    pub ai_onboarding_dismissed: bool,
+    pub ai_onboarding_forced: bool,
+    pub ai_assistant: self::ai_assistant::AiAssistantUiState,
+    pub timezone_custom_field: TextFieldState,
+    pub timezone_custom_focused: bool,
     pub trust_tab: usize,
     pub trust_copy_host_index: usize,
     pub keygen_open: bool,
@@ -237,6 +248,13 @@ impl BsshWorkspace {
         let active_ws_name = core.active_workspace.clone();
         let (llm_provider_kind, llm_fields) =
             llm_form_from_backend(core.ai_control.llm_backend.as_ref());
+        let llm_preserve_local_mcp = match core.ai_control.llm_backend.as_ref() {
+            Some(bayesian_ssh::services::ai::synthesis::LlmBackend::LocalMcp { socket_path }) => {
+                Some(socket_path.clone())
+            }
+            _ => None,
+        };
+        let initial_tz = core.display_timezone().canonical_id();
 
         let t_aurora = Instant::now();
         let aurora_bg = cx
@@ -369,20 +387,26 @@ impl BsshWorkspace {
             last_viewport_width: 1440.0,
             selected_ai_index: 0,
             ai_jail_tab: 0,
-            ai_sandbox_field: TextFieldState::with_value(
-                "Test a shell command (e.g. sudo systemctl restart nginx)...",
-                "systemctl status nginx",
-            ),
-            ai_sandbox_focused: false,
-            ai_intent_field: TextFieldState::new(
-                "Describe a command in plain language (e.g. show listening TCP ports)...",
-            ),
-            ai_intent_focused: false,
             ai_synth_applied_rev: 0,
             ai_install_guard: true,
             llm_provider_kind,
             llm_fields,
             llm_active_field: None,
+            llm_model_filter_field: TextFieldState::new("Filter models…"),
+            llm_model_filter_focused: false,
+            llm_drafts: HashMap::new(),
+            llm_preserve_local_mcp,
+            ai_palette_open: false,
+            ai_panel_open: false,
+            ai_panel_width: 390.0,
+            ai_onboarding_dismissed: false,
+            ai_onboarding_forced: false,
+            ai_assistant: self::ai_assistant::AiAssistantUiState::default(),
+            timezone_custom_field: TextFieldState::with_value(
+                "e.g. Europe/Paris, America/New_York, or +05:30",
+                initial_tz,
+            ),
+            timezone_custom_focused: false,
             trust_tab: 0,
             trust_copy_host_index: 0,
             keygen_open: false,

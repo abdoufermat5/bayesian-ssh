@@ -260,20 +260,16 @@ impl DetachedTerminalWindow {
                 if let Some((_, start, end)) = self.term_selection
                     && let Some(parent) = self.parent.upgrade()
                 {
-                    let text = self.sessions.extract_text_grid(self.session_id, start, end);
+                    let sid = self.session_id;
+                    let text = self.sessions.extract_text_grid(sid, start, end);
                     if !text.trim().is_empty() {
                         parent.update(cx, |ws, cx| {
-                            ws.core.set_overlay(OverlayKind::None);
-                            ws.ai_intent_field
-                                .set_value(format!("Explain this terminal output:\n\n{text}"));
-                            ws.ai_jail_tab = 2;
-                            ws.ai_intent_focused = true;
-                            let ws_name = ws.core.active_workspace.clone();
-                            ws.core.ai_control.refresh_for_workspace(&ws_name);
-                            ws.core.set_mode(WorkspaceMode::AiJail);
-                            ws.push_toast_with_level(
-                                ToastLevel::Info,
-                                "Selection loaded into AI Assistant",
+                            ws.open_ai_assistant_for_selection(
+                                sid,
+                                text,
+                                bssh_gui_core::ai_control::QuickAiAction::ExplainSelection,
+                                window,
+                                cx,
                             );
                             cx.notify();
                         });

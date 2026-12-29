@@ -222,9 +222,8 @@ pub(super) fn spawn_event_loop(
                         dirty = true;
                     }
                     if synth_state.synth_revision > ws.ai_synth_applied_rev
-                        && let Some(res) = synth_state.latest_synth
+                        && synth_state.latest_synth.is_some()
                     {
-                        ws.ai_sandbox_field.set_value(res.command);
                         ws.ai_synth_applied_rev = synth_state.synth_revision;
                         dirty = true;
                     }

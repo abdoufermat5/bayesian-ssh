@@ -359,17 +359,13 @@ impl BsshWorkspace {
                     self.push_toast_with_level(ToastLevel::Warning, "No terminal text selected");
                     return;
                 };
-                self.core.set_overlay(OverlayKind::None);
-                self.clear_all_field_focus();
-                self.ai_intent_field
-                    .set_value(format!("Explain this terminal output:\n\n{selected}"));
-                self.ai_jail_tab = 2;
-                self.ai_intent_focused = true;
-                let ws_name = self.core.active_workspace.clone();
-                self.core.ai_control.refresh_for_workspace(&ws_name);
-                self.core.set_mode(WorkspaceMode::AiJail);
-                self.push_toast("Selection loaded into AI Assistant");
-                window.focus(&self.focus_handle, cx);
+                self.open_ai_assistant_for_selection(
+                    session_id,
+                    selected,
+                    bssh_gui_core::ai_control::QuickAiAction::ExplainSelection,
+                    window,
+                    cx,
+                );
             }
             TerminalMenuAction::SaveAsSnippet => {
                 let Some(selected) = self.extract_selected_text(session_id) else {

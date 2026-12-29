@@ -54,6 +54,7 @@ pub(super) fn register_mouse_down(
                         TerminalHost::Main(ws_entity) => {
                             ws_entity.update(cx, |ws, cx| {
                                 ws.dismiss_terminal_context_menu();
+                                ws.clear_ai_assistant_focus();
                                 ws.core.set_active_session(session_id);
                                 window.focus(&ws.focus_handle, cx);
                                 cx.notify();
@@ -113,6 +114,7 @@ pub(super) fn register_mouse_down(
                         TerminalHost::Main(ws_entity) => {
                             ws_entity.update(cx, |ws, cx| {
                                 ws.dismiss_terminal_context_menu();
+                                ws.clear_ai_assistant_focus();
                                 ws.core.set_active_session(session_id);
                                 window.focus(&ws.focus_handle, cx);
                                 cx.notify();
@@ -169,6 +171,7 @@ pub(super) fn register_mouse_down(
                     TerminalHost::Main(ws_entity) => {
                         ws_entity.update(cx, |ws, cx| {
                             ws.dismiss_terminal_context_menu();
+                            ws.clear_ai_assistant_focus();
                             ws.core.set_active_session(session_id);
                             window.focus(&ws.focus_handle, cx);
                             let copy_on_select = ws.core.settings.terminal.copy_on_select;
@@ -233,6 +236,7 @@ pub(super) fn register_mouse_down(
                     match &down_host {
                         TerminalHost::Main(ws_entity) => {
                             ws_entity.update(cx, |ws, cx| {
+                                ws.clear_ai_assistant_focus();
                                 ws.core.set_active_session(session_id);
                                 window.focus(&ws.focus_handle, cx);
                                 cx.notify();
@@ -251,6 +255,7 @@ pub(super) fn register_mouse_down(
                 match &down_host {
                     TerminalHost::Main(ws_entity) => {
                         ws_entity.update(cx, |ws, cx| {
+                            ws.clear_ai_assistant_focus();
                             ws.core.set_active_session(session_id);
                             window.focus(&ws.focus_handle, cx);
                             let has_selection = matches!(
@@ -329,6 +334,7 @@ pub(super) fn register_mouse_down(
                         TerminalHost::Main(ws_entity) => {
                             ws_entity.update(cx, |ws, cx| {
                                 ws.dismiss_terminal_context_menu();
+                                ws.clear_ai_assistant_focus();
                                 ws.core.set_active_session(session_id);
                                 window.focus(&ws.focus_handle, cx);
                                 cx.notify();
@@ -349,6 +355,7 @@ pub(super) fn register_mouse_down(
                     TerminalHost::Main(ws_entity) => {
                         ws_entity.update(cx, |ws, cx| {
                             ws.dismiss_terminal_context_menu();
+                            ws.clear_ai_assistant_focus();
                             ws.core.set_active_session(session_id);
                             window.focus(&ws.focus_handle, cx);
                             if ws.core.settings.terminal.middle_click_paste {

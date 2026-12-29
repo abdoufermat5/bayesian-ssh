@@ -31,6 +31,8 @@ pub struct LayoutSplits {
     pub replay_list_width: f32,
     /// Fleet contextual Parallel Batch right panel width in logical pixels.
     pub fleet_batch_width: f32,
+    /// AI Assistant right-docked side panel width in logical pixels.
+    pub ai_panel_width: f32,
 }
 
 impl Default for LayoutSplits {
@@ -45,6 +47,7 @@ impl Default for LayoutSplits {
             ai_queue_width: 300.0,
             replay_list_width: 290.0,
             fleet_batch_width: 310.0,
+            ai_panel_width: 400.0,
         }
     }
 }
@@ -61,6 +64,7 @@ pub enum ResizeTarget {
     AiQueueCol,
     ReplayListCol,
     FleetBatchCol,
+    AiAssistantCol,
 }
 
 /// Orientation of a resize divider handle.
@@ -81,7 +85,8 @@ impl ResizeTarget {
             | Self::FilesCol
             | Self::AiQueueCol
             | Self::ReplayListCol
-            | Self::FleetBatchCol => ResizeAxis::Horizontal,
+            | Self::FleetBatchCol
+            | Self::AiAssistantCol => ResizeAxis::Horizontal,
         }
     }
 }
@@ -107,6 +112,7 @@ impl LayoutSplits {
             ResizeTarget::AiQueueCol => self.ai_queue_width,
             ResizeTarget::ReplayListCol => self.replay_list_width,
             ResizeTarget::FleetBatchCol => self.fleet_batch_width,
+            ResizeTarget::AiAssistantCol => self.ai_panel_width,
         }
     }
 
@@ -129,6 +135,7 @@ impl LayoutSplits {
             ResizeTarget::AiQueueCol => self.ai_queue_width = defaults.ai_queue_width,
             ResizeTarget::ReplayListCol => self.replay_list_width = defaults.replay_list_width,
             ResizeTarget::FleetBatchCol => self.fleet_batch_width = defaults.fleet_batch_width,
+            ResizeTarget::AiAssistantCol => self.ai_panel_width = defaults.ai_panel_width,
         }
     }
 
@@ -181,6 +188,11 @@ impl LayoutSplits {
                 // Batch panel is docked on the right edge, so dragging left widens it.
                 let max_w = (vw - 420.0).clamp(260.0, 560.0);
                 self.fleet_batch_width = (drag.start_value - dx).clamp(230.0, max_w);
+            }
+            ResizeTarget::AiAssistantCol => {
+                // AI Assistant panel is docked on the right edge, so dragging left widens it.
+                let max_w = (vw - 340.0).clamp(380.0, 860.0);
+                self.ai_panel_width = (drag.start_value - dx).clamp(290.0, max_w);
             }
         }
     }

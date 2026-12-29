@@ -2,7 +2,6 @@
 
 use std::sync::atomic::Ordering;
 
-use bayesian_ssh::services::ai::synthesis::{CommandSynthRequest, LlmBackend};
 use bayesian_ssh::services::pqc::envelope::HybridRecipientKeypair;
 use bssh_gui_core::events::{OverlayKind, ToastLevel, WorkspaceMode};
 use bssh_gui_core::pair_client::PairClientConfig;
@@ -11,7 +10,7 @@ use gpui::{Bounds, Context, Window, prelude::*, px, size};
 use uuid::Uuid;
 
 use super::BsshWorkspace;
-use super::helpers::{llm_form_from_backend, pqc_setting_from_policy};
+use super::helpers::pqc_setting_from_policy;
 use crate::components::window_chrome::client_window_options;
 use crate::views::detached_terminal::DetachedTerminalWindow;
 
@@ -250,121 +249,5 @@ impl BsshWorkspace {
     pub fn push_toast_with_level(&mut self, level: ToastLevel, message: impl Into<String>) {
         self.toasts.push(level, message);
         self.wake_animations();
-    }
-
-    /// Synchronizes the Settings LLM provider form inputs from `self.core.ai_control.llm_backend`.
-    pub fn sync_llm_form_from_core(&mut self) {
-        let (kind, fields) = llm_form_from_backend(self.core.ai_control.llm_backend.as_ref());
-        self.llm_provider_kind = kind;
-        self.llm_fields = fields;
-    }
-
-    /// Switches the selected LLM provider kind in Settings and loads sensible defaults.
-    pub fn select_llm_provider_kind(&mut self, kind: usize) {
-        self.llm_provider_kind = kind.min(3);
-        self.llm_active_field = None;
-        match self.llm_provider_kind {
-            1 => {
-                self.llm_fields[0].set_value("http://127.0.0.1:11434");
-                self.llm_fields[1].set_value("llama3.2");
-                self.llm_fields[2].clear();
-            }
-            2 => {
-                self.llm_fields[0].set_value("https://api.openai.com");
-                self.llm_fields[1].set_value("gpt-4o-mini");
-                self.llm_fields[2].set_value("OPENAI_API_KEY");
-            }
-            3 => {
-                self.llm_fields[0].set_value("https://api.anthropic.com");
-                self.llm_fields[1].set_value("claude-sonnet-4-20250514");
-                self.llm_fields[2].set_value("ANTHROPIC_API_KEY");
-            }
-            _ => {}
-        }
-    }
-
-    /// Validates and persists the Settings LLM provider form to the active workspace's `config.json`.
-    pub fn save_llm_provider_settings(&mut self) {
-        let endpoint = self.llm_fields[0].value.trim().to_string();
-        let model = self.llm_fields[1].value.trim().to_string();
-        let api_key_env = self.llm_fields[2].value.trim().to_string();
-
-        let backend = match self.llm_provider_kind {
-            0 => None,
-            1 => {
-                if endpoint.is_empty() || model.is_empty() {
-                    self.push_toast_with_level(
-                        ToastLevel::Warning,
-                        "Ollama requires both an endpoint URL and a model name",
-                    );
-                    return;
-                }
-                Some(LlmBackend::Ollama { endpoint, model })
-            }
-            2 => {
-                if endpoint.is_empty() || model.is_empty() || api_key_env.is_empty() {
-                    self.push_toast_with_level(
-                        ToastLevel::Warning,
-                        "OpenAI-Compatible requires endpoint, model, and API key env-var name",
-                    );
-                    return;
-                }
-                Some(LlmBackend::OpenAiCompatible {
-                    endpoint,
-                    model,
-                    api_key_env,
-                })
-            }
-            _ => {
-                if endpoint.is_empty() || model.is_empty() || api_key_env.is_empty() {
-                    self.push_toast_with_level(
-                        ToastLevel::Warning,
-                        "Anthropic requires endpoint, model, and API key env-var name",
-                    );
-                    return;
-                }
-                Some(LlmBackend::Anthropic {
-                    endpoint,
-                    model,
-                    api_key_env,
-                })
-            }
-        };
-
-        let ws_name = self.core.active_workspace.clone();
-        match self.core.ai_control.set_llm_backend(&ws_name, backend) {
-            Ok(()) => {
-                let label = self.core.ai_control.llm_backend_label();
-                self.push_toast_with_level(
-                    ToastLevel::Success,
-                    format!("Saved AI provider for '{ws_name}': {label}"),
-                );
-            }
-            Err(err) => {
-                self.push_toast_with_level(
-                    ToastLevel::Error,
-                    format!("Failed to save AI provider: {err}"),
-                );
-            }
-        }
-    }
-
-    /// Triggers async natural-language command synthesis from `self.ai_intent_field`.
-    pub fn trigger_command_synthesis(&mut self) {
-        let intent = self.ai_intent_field.value.trim().to_string();
-        if intent.is_empty() {
-            self.push_toast_with_level(ToastLevel::Warning, "Enter an intent to synthesize");
-            return;
-        }
-        let cwd = self
-            .active_session()
-            .and_then(|s| s.last_error_block.and_then(|b| b.cwd));
-        self.core
-            .ai_control
-            .synthesize_command_async(CommandSynthRequest {
-                intent,
-                host_os: Some("linux".to_string()),
-                cwd,
-            });
     }
 }

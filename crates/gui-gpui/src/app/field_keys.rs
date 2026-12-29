@@ -15,12 +15,6 @@ impl BsshWorkspace {
         if self.core.mode == WorkspaceMode::Fleet && self.route_fleet_field_key(ks, cx) {
             return true;
         }
-        if self.core.mode == WorkspaceMode::AiJail
-            && self.ai_jail_tab == 2
-            && self.route_ai_field_key(ks, cx)
-        {
-            return true;
-        }
         if self.core.mode == WorkspaceMode::Settings && self.route_settings_field_key(ks, cx) {
             return true;
         }
@@ -294,41 +288,6 @@ impl BsshWorkspace {
         false
     }
 
-    fn route_ai_field_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
-        if self.ai_intent_focused {
-            match ks.key.as_str() {
-                "escape" => {
-                    self.ai_intent_focused = false;
-                    cx.notify();
-                }
-                "enter" => {
-                    self.trigger_command_synthesis();
-                    cx.notify();
-                }
-                _ => {
-                    let clip = clipboard_for_paste(ks, cx);
-                    if self.ai_intent_field.handle_key(ks, clip) {
-                        cx.notify();
-                    }
-                }
-            }
-            return true;
-        }
-        if self.ai_sandbox_focused {
-            if ks.key == "escape" {
-                self.ai_sandbox_focused = false;
-                cx.notify();
-            } else {
-                let clip = clipboard_for_paste(ks, cx);
-                if self.ai_sandbox_field.handle_key(ks, clip) {
-                    cx.notify();
-                }
-            }
-            return true;
-        }
-        false
-    }
-
     fn route_settings_field_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
         if self.vault_passphrase_focused {
             match ks.key.as_str() {
@@ -410,8 +369,33 @@ impl BsshWorkspace {
             return true;
         }
 
+        if self.timezone_custom_focused {
+            match ks.key.as_str() {
+                "escape" => {
+                    self.timezone_custom_focused = false;
+                    cx.notify();
+                }
+                "enter" => {
+                    let raw = self.timezone_custom_field.value.clone();
+                    crate::views::settings::timezone::apply_timezone(self, &raw);
+                    self.timezone_custom_focused = false;
+                    cx.notify();
+                }
+                _ => {
+                    let clip = clipboard_for_paste(ks, cx);
+                    if self.timezone_custom_field.handle_key(ks, clip) {
+                        cx.notify();
+                    }
+                }
+            }
+            return true;
+        }
+
         if let Some(idx) = self.llm_active_field {
-            let max_fields = if self.llm_provider_kind == 1 { 2 } else { 3 };
+            let max_fields = bayesian_ssh::services::ai::synthesis::LlmProviderPreset::ALL
+                .get(self.llm_provider_kind)
+                .map(|p| if p.needs_api_key_field() { 4 } else { 2 })
+                .unwrap_or(4);
             match ks.key.as_str() {
                 "escape" => {
                     self.llm_active_field = None;
@@ -427,13 +411,14 @@ impl BsshWorkspace {
                     cx.notify();
                 }
                 "enter" => {
-                    self.save_llm_provider_settings();
-                    self.llm_active_field = None;
+                    if self.save_llm_provider_settings() {
+                        self.llm_active_field = None;
+                    }
                     cx.notify();
                 }
                 _ => {
                     let clip = clipboard_for_paste(ks, cx);
-                    if self.llm_fields[idx.min(2)].handle_key(ks, clip) {
+                    if self.llm_fields[idx.min(3)].handle_key(ks, clip) {
                         cx.notify();
                     }
                 }
