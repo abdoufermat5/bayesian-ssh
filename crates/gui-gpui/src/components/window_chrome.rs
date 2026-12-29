@@ -6,13 +6,36 @@
 //! - Native window drag & double-click-to-maximize support
 //! - Invisible 5px edge and 10px corner hit strips for effortless client-side window resizing.
 
+use std::rc::Rc;
+
 use gpui::{
-    AnyElement, Bounds, CursorStyle, MouseButton, MouseDownEvent, Pixels, ResizeEdge, Size,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowOptions,
-    div, prelude::*, px,
+    AnyElement, App, Bounds, CursorStyle, Global, MouseButton, MouseDownEvent, Pixels, ResizeEdge,
+    Size, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations,
+    WindowOptions, div, prelude::*, px,
 };
 
 use crate::theme_bridge::PaletteTokens;
+
+/// Application-level close interceptor invoked by the custom titlebar close (`×`) button.
+///
+/// Returning `true` allows the window to be removed immediately via `window.remove_window()`.
+/// Returning `false` cancels direct removal (when the callback already handled the close).
+/// Handlers should inspect the target `Window` (e.g. its `window_id()`) so detached popout
+/// windows close directly without affecting the main window or system tray.
+pub struct MainWindowCloseHandler {
+    handler: Rc<dyn Fn(&mut Window, &mut App) -> bool>,
+}
+
+impl Global for MainWindowCloseHandler {}
+
+impl MainWindowCloseHandler {
+    /// Creates a new custom-titlebar close interceptor.
+    pub fn new(handler: impl Fn(&mut Window, &mut App) -> bool + 'static) -> Self {
+        Self {
+            handler: Rc::new(handler),
+        }
+    }
+}
 
 /// Builds consistent client-side decorated `WindowOptions` (no ugly default Wayland header).
 pub fn client_window_options(
@@ -95,8 +118,17 @@ pub fn render_window_controls(id_prefix: &'static str, tokens: &PaletteTokens) -
                 .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
                     cx.stop_propagation();
                 })
-                .on_click(|_ev, window, _cx| {
-                    window.remove_window();
+                .on_click(|_ev, window, cx| {
+                    let handler = cx
+                        .try_global::<MainWindowCloseHandler>()
+                        .map(|h| Rc::clone(&h.handler));
+                    let should_close = match handler {
+                        Some(f) => f(window, cx),
+                        None => true,
+                    };
+                    if should_close {
+                        window.remove_window();
+                    }
                 }),
         )
         .into_any_element()

@@ -2,6 +2,7 @@
 
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, rgb};
 
+use super::render_switch_row;
 use crate::app::BsshWorkspace;
 use crate::components::badges::{ghost_button, pill_chip, sculpted_card, section_eyebrow};
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, THEME_CHOICES, icon};
@@ -155,7 +156,7 @@ pub(super) fn render_gpu_effects_card(
 ) -> AnyElement {
     let effects = &ws.core.effects;
 
-    sculpted_card(tokens)
+    let gpu_card = sculpted_card(tokens)
         .flex()
         .flex_col()
         .p(px(18.0))
@@ -250,7 +251,41 @@ pub(super) fn render_gpu_effects_card(
                 .child(
                     "Terminal font family, size, line height, and cursor settings live in Terminal & Logs.",
                 ),
+        );
+
+    let window_card = sculpted_card(tokens)
+        .flex()
+        .flex_col()
+        .p(px(18.0))
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon("columns", 14.0, tokens.accent_sage))
+                .child(section_eyebrow("WINDOW & SYSTEM TRAY", tokens)),
         )
+        .child(render_switch_row(
+            "appearance-close-to-tray-toggle",
+            "Keep running in system tray on close",
+            "Closing the window keeps SSH sessions alive in the notification area. Use Quit in the tray menu to exit.",
+            ws.core.settings.close_to_tray,
+            tokens,
+            cx,
+            |this| {
+                this.core.settings.close_to_tray = !this.core.settings.close_to_tray;
+                this.persist_settings();
+            },
+        ));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .w_full()
+        .child(gpu_card)
+        .child(window_card)
         .into_any_element()
 }
 

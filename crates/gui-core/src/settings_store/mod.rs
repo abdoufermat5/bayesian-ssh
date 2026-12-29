@@ -13,6 +13,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use bayesian_ssh::config::DisplayTimezone;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -129,6 +130,12 @@ pub struct PersistedGuiSettings {
     pub update_channel: UpdateChannelSetting,
     #[serde(default)]
     pub dismissed_update_version: Option<String>,
+    /// Global display timezone for human-facing timestamps (`"local"`, `"utc"`, IANA name, or `"±HH:MM"`).
+    #[serde(default)]
+    pub timezone: DisplayTimezone,
+    /// Keep the app running in the system tray when closing the main window.
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
 }
 
 impl Default for PersistedGuiSettings {
@@ -146,6 +153,8 @@ impl Default for PersistedGuiSettings {
             auto_check_updates: true,
             update_channel: UpdateChannelSetting::default(),
             dismissed_update_version: None,
+            timezone: DisplayTimezone::default(),
+            close_to_tray: true,
         }
     }
 }
@@ -362,3 +371,20 @@ pub fn save_to(path: &Path, settings: &PersistedGuiSettings) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod close_to_tray_tests {
+    use super::*;
+
+    #[test]
+    fn close_to_tray_defaults_true_when_missing_from_json() {
+        let parsed: PersistedGuiSettings =
+            serde_json::from_str(r#"{"sidebar_open": false}"#).expect("deserialize");
+        assert!(parsed.close_to_tray);
+        assert!(PersistedGuiSettings::default().close_to_tray);
+
+        let explicit_false: PersistedGuiSettings =
+            serde_json::from_str(r#"{"close_to_tray": false}"#).expect("deserialize");
+        assert!(!explicit_false.close_to_tray);
+    }
+}
