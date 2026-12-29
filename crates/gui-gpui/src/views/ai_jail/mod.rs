@@ -1,30 +1,25 @@
 //! Real AI Jail & MCP Control Plane (`WorkspaceMode::AiJail`).
 //!
-//! Styled in Cockpit-Amber (`#C2995E`) with 4 operational tabs backed directly by
+//! Styled in Cockpit-Amber (`#C2995E`) with 3 operational tabs backed directly by
 //! `bssh-gui-core::ai_control::AiControlPlane` and `bayesian_ssh::services::ai`:
 //! - Tab 0 (`Live Gate & Runs`): Live `bssh ai mcp` Unix control-socket runs, out-of-band
 //!   human approval/deny decisions, active grant revocation, and emergency kill switch.
 //! - Tab 1 (`MCP Clients`): Real detection and 1-click install/uninstall across 7 AI clients
 //!   (`Claude Code`, `OpenAI Codex`, `Cursor`, `VS Code`, `Claude Desktop`, `omp`, `Antigravity`).
-//! - Tab 2 (`Sandbox Tester`): Live pure in-memory `ShellAnalyzer` AST + `SecretRedactor` +
-//!   `DefaultPolicyEngine` simulator against the active workspace's policies.
-//! - Tab 3 (`Signed Audit`): Cryptographic Ed25519 + SHA-256 hash-chain verification and
+//! - Tab 2 (`Signed Audit`): Cryptographic Ed25519 + SHA-256 hash-chain verification and
 //!   recent signed audit trail inspection.
 
 mod audit;
-mod composer;
 mod detail;
 mod live;
 mod live_sections;
 mod policy;
 mod queue;
-mod sandbox_analysis;
 
 use bssh_gui_core::events::ToastLevel;
 use gpui::{AnyElement, Context, FontWeight, Rgba, div, prelude::*, px};
 
 use self::audit::render_signed_audit_tab;
-use self::composer::render_sandbox_tester_tab;
 use self::policy::render_mcp_clients_tab;
 use self::queue::render_live_gate_tab;
 use crate::app::BsshWorkspace;
@@ -197,7 +192,7 @@ pub fn render_ai_jail(
                                 .text_color(tokens.text_secondary)
                                 .truncate()
                                 .child(
-                                    "Out-of-band approval gate, MCP client installer, AST policy sandbox, and signed audit chain.",
+                                    "Out-of-band approval gate, MCP client installer, and signed audit chain.",
                                 ),
                         ),
                 ),
@@ -216,8 +211,7 @@ pub fn render_ai_jail(
 
     let body = match ws.ai_jail_tab {
         1 => render_mcp_clients_tab(ws, tokens, cx),
-        2 => render_sandbox_tester_tab(ws, tokens, cx),
-        3 => render_signed_audit_tab(ws, tokens, cx),
+        2 => render_signed_audit_tab(ws, tokens, cx),
         _ => render_live_gate_tab(ws, &snapshot, tokens, cx),
     };
 
@@ -245,7 +239,7 @@ fn render_tab_bar(
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
-    let tab_specs: [(usize, &'static str, String, Option<Rgba>); 4] = [
+    let tab_specs: [(usize, &'static str, String, Option<Rgba>); 3] = [
         (
             0,
             "shield",
@@ -266,8 +260,7 @@ fn render_tab_bar(
             format!("MCP Clients ({configured_clients}/{total_clients})"),
             None,
         ),
-        (2, "terminal", "Sandbox Tester".to_string(), None),
-        (3, "lock", format!("Signed Audit ({audit_entries})"), None),
+        (2, "lock", format!("Signed Audit ({audit_entries})"), None),
     ];
 
     let hover_wash = tokens.hover_wash();
@@ -317,10 +310,7 @@ fn render_tab_bar(
             .hover(move |s| if selected { s } else { s.bg(hover_wash) })
             .on_click(cx.listener(move |this, _ev, _window, cx| {
                 this.ai_jail_tab = idx;
-                if idx != 2 {
-                    this.ai_sandbox_focused = false;
-                }
-                if idx == 1 || idx == 3 {
+                if idx == 1 || idx == 2 {
                     let ws_name = this.core.active_workspace.clone();
                     this.core.ai_control.refresh_for_workspace(&ws_name);
                 }

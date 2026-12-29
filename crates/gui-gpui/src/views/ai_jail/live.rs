@@ -77,25 +77,13 @@ pub(super) fn render_connected_idle_detail(
                 .gap(px(6.0))
                 .child(
                     ghost_button(
-                        "ai-idle-to-sandbox",
-                        "Sandbox Tester",
-                        tokens.text_primary,
-                        tokens,
-                    )
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.ai_jail_tab = 2;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    ghost_button(
                         "ai-idle-to-audit",
                         "Signed Audit",
                         tokens.accent_sage,
                         tokens,
                     )
                     .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.ai_jail_tab = 3;
+                        this.ai_jail_tab = 2;
                         cx.notify();
                     })),
                 ),
@@ -311,19 +299,6 @@ pub(super) fn render_idle_gate(
                             this.ai_jail_tab = 1;
                             cx.notify();
                         })),
-                )
-                .child(
-                    ghost_button(
-                        "ai-empty-test-sandbox",
-                        "Test Command in Sandbox",
-                        tokens.text_primary,
-                        tokens,
-                    )
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.ai_jail_tab = 2;
-                        this.ai_sandbox_focused = true;
-                        cx.notify();
-                    })),
                 ),
         )
         .into_any_element()
