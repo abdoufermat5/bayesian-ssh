@@ -22,8 +22,10 @@ use crate::theme_bridge::PaletteTokens;
 /// Returning `false` cancels direct removal (when the callback already handled the close).
 /// Handlers should inspect the target `Window` (e.g. its `window_id()`) so detached popout
 /// windows close directly without affecting the main window or system tray.
+type CloseHandlerFn = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
+
 pub struct MainWindowCloseHandler {
-    handler: Rc<dyn Fn(&mut Window, &mut App) -> bool>,
+    handler: CloseHandlerFn,
 }
 
 impl Global for MainWindowCloseHandler {}

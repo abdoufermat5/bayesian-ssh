@@ -262,20 +262,20 @@ pub(super) fn parse_inline_markdown(input: &str) -> (String, Vec<InlineSpan>) {
         let rest = &input[i..];
 
         // Inline code: `` `...` ``
-        if rest.starts_with('`') {
-            if let Some(rel_end) = rest[1..].find('`') {
-                let code = &rest[1..1 + rel_end];
-                if !code.is_empty() {
-                    let start = out.len();
-                    out.push_str(code);
-                    let end = out.len();
-                    spans.push(InlineSpan {
-                        range: start..end,
-                        kind: InlineKind::Code,
-                    });
-                    i += rel_end + 2;
-                    continue;
-                }
+        if let Some(after_tick) = rest.strip_prefix('`')
+            && let Some(rel_end) = after_tick.find('`')
+        {
+            let code = &after_tick[..rel_end];
+            if !code.is_empty() {
+                let start = out.len();
+                out.push_str(code);
+                let end = out.len();
+                spans.push(InlineSpan {
+                    range: start..end,
+                    kind: InlineKind::Code,
+                });
+                i += rel_end + 2;
+                continue;
             }
         }
 

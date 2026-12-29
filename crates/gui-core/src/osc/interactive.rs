@@ -141,10 +141,12 @@ fn has_short_flag(args: &[String], flag: char) -> bool {
         if arg == "--" {
             break;
         }
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            if arg[1..].contains(flag) {
-                return true;
-            }
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 1
+            && arg[1..].contains(flag)
+        {
+            return true;
         }
     }
     false

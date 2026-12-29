@@ -221,17 +221,15 @@ pub(in crate::services::ai::synthesis) fn format_genai_error(
             )
         }
         genai::Error::WebStream { error, .. } => {
-            if let Some(inner) = error.downcast_ref::<genai::Error>() {
-                match inner {
-                    genai::Error::HttpError { status, body, .. }
-                    | genai::Error::StreamResponseNotSse { status, body, .. } => {
-                        return anyhow!(
-                            "{}",
-                            format_http_error(provider, status.as_u16(), body, secret)
-                        );
-                    }
-                    _ => {}
-                }
+            if let Some(
+                genai::Error::HttpError { status, body, .. }
+                | genai::Error::StreamResponseNotSse { status, body, .. },
+            ) = error.downcast_ref::<genai::Error>()
+            {
+                return anyhow!(
+                    "{}",
+                    format_http_error(provider, status.as_u16(), body, secret)
+                );
             }
             anyhow!(
                 "{provider} stream failed: {}",

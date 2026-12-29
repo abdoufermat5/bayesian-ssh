@@ -219,17 +219,17 @@ impl AiControlPlane {
         self.active_llm_profile_id = next_active_id;
         self.llm_backend = next_backend;
 
-        if reset_probe_state || backend_changed {
-            if let Ok(mut guard) = self.synthesis.lock() {
-                if backend_changed {
-                    guard.last_test = None;
-                }
-                if reset_probe_state {
-                    guard.models_gen = guard.models_gen.wrapping_add(1);
-                    guard.models_busy = false;
-                    guard.models_error = None;
-                    guard.available_models = next_models.unwrap_or_default();
-                }
+        if (reset_probe_state || backend_changed)
+            && let Ok(mut guard) = self.synthesis.lock()
+        {
+            if backend_changed {
+                guard.last_test = None;
+            }
+            if reset_probe_state {
+                guard.models_gen = guard.models_gen.wrapping_add(1);
+                guard.models_busy = false;
+                guard.models_error = None;
+                guard.available_models = next_models.unwrap_or_default();
             }
         }
 

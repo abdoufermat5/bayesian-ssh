@@ -1,0 +1,5 @@
+# False-positive synthetic test fixtures used solely to verify secret redaction.
+49bda7caf24dc1715a357a88fba958169b69db72:crates/cli/src/services/scheduler/ai/tests.rs:github-pat:176
+49bda7caf24dc1715a357a88fba958169b69db72:crates/cli/src/services/scheduler/ai/tests.rs:github-pat:194
+d467433447a36c5888dddfa0853e5a9df07e284b:crates/cli/src/services/ai/synthesis/tests.rs:jwt:8
+127014c6c6c3f002e5499fe76709e5065ca5f741:crates/cli/src/services/ai/synthesis.rs:jwt:1127

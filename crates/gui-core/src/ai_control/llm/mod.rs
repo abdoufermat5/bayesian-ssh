@@ -86,12 +86,6 @@ impl AiControlPlane {
         }
     }
 
-    /// Resolves the active BYOK API key solely for in-memory pre-dispatch redaction.
-    #[allow(dead_code)]
-    pub(super) fn resolve_active_api_key(&self) -> Option<Zeroizing<String>> {
-        self.resolve_api_key_for_backend(self.llm_backend.as_ref())
-    }
-
     /// Inspects the configured BYOK API key status (OS keyring, vault file, or env var).
     pub fn llm_api_key_status(&self) -> Option<ApiKeyStatus> {
         let store = LlmSecretStore::new();
