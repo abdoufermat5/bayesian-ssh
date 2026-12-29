@@ -39,10 +39,15 @@ pub use bayesian_ssh::services::update::{APP_INFO, AppInfo, InstallMethod, Relea
 pub use broadcast::{
     BroadcastController, BroadcastDiffEntry, BroadcastDiffSummary, BroadcastTarget,
 };
-pub use credentials_live::VaultStatusSnapshot;
+pub use credentials_live::{
+    VaultStatusSnapshot, cached_secrets_for_connection, cached_secrets_for_host,
+};
 pub use events::{CoreEvent, EventBus, OverlayKind, PqcBadge, ToastLevel, WorkspaceMode};
 pub use files::{FileEntry, LocalFileBrowser};
-pub use osc::{CommandBlock, OscEvent, OscProgress, OscTracker, ProgressState};
+pub use osc::{
+    CommandBlock, OscEvent, OscProgress, OscTracker, ProgressState, ShellRunState,
+    is_likely_interactive_command,
+};
 pub use pair_client::{PairClientConfig, PairClientHandle, PairConnectionStatus};
 pub use pair_ops::{PairOpsSession, PairOpsState, PairPeer, PeerRole};
 pub use recorder::LiveSessionRecorder;

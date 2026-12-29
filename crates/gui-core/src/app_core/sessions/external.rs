@@ -83,29 +83,27 @@ impl AppCore {
         }
     }
 
-    /// Builds an [`ErrorDiagnosisRequest`] from the session's last OSC 133 error block
-    /// (falling back to any session's latest error block).
+    /// Builds an [`ErrorDiagnosisRequest`] strictly from the specified session's last
+    /// OSC 133 error block, falling back to that session's live OSC 7 `cwd` when the
+    /// block did not record one. Never falls back to another session's error block.
     pub fn build_diagnosis_request(&self, session_id: Uuid) -> Option<ErrorDiagnosisRequest> {
         let sessions = self.sessions.list_sessions();
-        let target = sessions.iter().find(|s| s.id == session_id);
-        let block = target
-            .and_then(|s| s.last_error_block.clone())
-            .or_else(|| sessions.iter().find_map(|s| s.last_error_block.clone()))?;
-        let host_kind = target.map(|s| {
-            if s.host_uri.starts_with("k8s://") {
-                "kubernetes".to_string()
-            } else if s.host_uri.starts_with("local://") {
-                "local".to_string()
-            } else {
-                "ssh".to_string()
-            }
-        });
+        let target = sessions.into_iter().find(|s| s.id == session_id)?;
+        let block = target.last_error_block?;
+        let cwd = block.cwd.or(target.cwd);
+        let host_kind = if target.host_uri.starts_with("k8s://") {
+            "kubernetes".to_string()
+        } else if target.host_uri.starts_with("local://") {
+            "local".to_string()
+        } else {
+            "ssh".to_string()
+        };
         Some(ErrorDiagnosisRequest {
             command: block.command,
             exit_code: block.exit_code.unwrap_or(1),
-            cwd: block.cwd,
+            cwd,
             host_os: None,
-            host_kind,
+            host_kind: Some(host_kind),
             output_tail: block.output_tail,
         })
     }
@@ -224,5 +222,72 @@ fn slugify_filename(raw: &str) -> String {
         "replay".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app_core::AppCore;
+    use crate::events::PqcBadge;
+
+    #[test]
+    fn build_diagnosis_request_is_strictly_scoped_and_uses_live_cwd() {
+        let core = AppCore::with_test_fixtures();
+        let sess_a = core.sessions.open_virtual_session(
+            "host-a".into(),
+            "ssh://ops@host-a:22".into(),
+            PqcBadge::Unknown,
+            false,
+            80,
+            24,
+            "",
+        );
+        let sess_b = core.sessions.open_virtual_session(
+            "host-b".into(),
+            "local://shell".into(),
+            PqcBadge::Unknown,
+            false,
+            80,
+            24,
+            "",
+        );
+        let sess_c = core.sessions.open_virtual_session(
+            "host-c".into(),
+            "k8s://pod-0".into(),
+            PqcBadge::Unknown,
+            false,
+            80,
+            24,
+            "",
+        );
+
+        // Session A fails with explicit block cwd.
+        core.sessions.feed_output(
+            sess_a,
+            b"\x1b]7;file://host-a/etc/nginx\x07\x1b]133;B\x07nginx -t\x1b]133;C\x07syntax error\n\x1b]133;D;1\x07",
+        );
+        // Session C fails before OSC 7 arrives, then emits OSC 7 later.
+        core.sessions.feed_output(
+            sess_c,
+            b"\x1b]133;B\x07false\x1b]133;C\x07boom\n\x1b]133;D;2\x07\x1b]7;file://host-c/srv/live\x07",
+        );
+
+        // Session B has no error block — must NOT leak Session A's error.
+        assert!(core.build_diagnosis_request(sess_b).is_none());
+
+        // Session C falls back to its own live OSC 7 cwd.
+        let req_c = core
+            .build_diagnosis_request(sess_c)
+            .expect("session C diagnosis request");
+        assert_eq!(req_c.command, "false");
+        assert_eq!(req_c.exit_code, 2);
+        assert_eq!(req_c.cwd.as_deref(), Some("/srv/live"));
+        assert_eq!(req_c.host_kind.as_deref(), Some("kubernetes"));
+
+        let req_a = core
+            .build_diagnosis_request(sess_a)
+            .expect("session A diagnosis request");
+        assert_eq!(req_a.cwd.as_deref(), Some("/etc/nginx"));
+        assert_eq!(req_a.host_kind.as_deref(), Some("ssh"));
     }
 }

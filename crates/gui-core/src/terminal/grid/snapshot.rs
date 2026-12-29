@@ -6,6 +6,7 @@ use alacritty_terminal::term::cell::Flags;
 use uuid::Uuid;
 
 use super::color::{map_cursor_shape, mode_flags_from_term_mode, resolve_color};
+use crate::osc::ShellRunState;
 use crate::terminal::hyperlinks::detect_row_urls;
 use crate::terminal::{
     GridPoint, SessionManager, TerminalCellSnapshot, TerminalGridSnapshot, palette_cache_key,
@@ -63,6 +64,77 @@ impl SessionManager {
             return String::new();
         };
         extract_grid_range(session.term.grid(), start, end)
+    }
+
+    /// Reads up to `max_lines` ending at the bottom viewport line (`rows - 1`),
+    /// pulling into scrollback history when needed. Never panics on empty or missing sessions.
+    pub fn tail_lines(&self, id: Uuid, max_lines: usize) -> String {
+        if max_lines == 0 {
+            return String::new();
+        }
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(session) = guard.sessions.get(&id) else {
+            return String::new();
+        };
+        let grid = session.term.grid();
+        let cols = grid.columns();
+        let rows = grid.screen_lines();
+        if cols == 0 || rows == 0 {
+            return String::new();
+        }
+        let topmost = -(grid.history_size() as i32);
+        let bottommost = rows as i32 - 1;
+        let span = (max_lines.min(i32::MAX as usize) as i32).saturating_sub(1);
+        let start_line = bottommost.saturating_sub(span).max(topmost);
+        extract_grid_range(
+            grid,
+            GridPoint {
+                line: start_line,
+                col: 0,
+            },
+            GridPoint {
+                line: bottommost,
+                col: cols - 1,
+            },
+        )
+    }
+
+    pub fn last_cwd(&self, id: Uuid) -> Option<String> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .sessions
+            .get(&id)
+            .and_then(|s| s.osc.cwd().map(ToOwned::to_owned))
+    }
+
+    pub fn shell_state(&self, id: Uuid) -> ShellRunState {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .sessions
+            .get(&id)
+            .map(|s| s.osc.shell_state())
+            .unwrap_or_default()
+    }
+
+    pub fn block_count(&self, id: Uuid) -> usize {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .sessions
+            .get(&id)
+            .map(|s| s.osc.blocks().len())
+            .unwrap_or(0)
     }
 
     pub fn select_all_range(&self, id: Uuid) -> Option<(GridPoint, GridPoint)> {
@@ -330,4 +402,47 @@ pub(super) fn map_char_span_to_cols(
         return None;
     }
     Some((col_map[char_start], col_map[char_end - 1] + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{EventBus, PqcBadge};
+
+    #[test]
+    fn tail_lines_and_osc_getters_handle_missing_and_live_sessions() {
+        let mgr = SessionManager::new(EventBus::new());
+        let missing = Uuid::new_v4();
+        assert_eq!(mgr.tail_lines(missing, 10), "");
+        assert_eq!(mgr.last_cwd(missing), None);
+        assert_eq!(mgr.shell_state(missing), ShellRunState::Idle);
+        assert_eq!(mgr.block_count(missing), 0);
+
+        let id = mgr.open_virtual_session(
+            "ctx-test".into(),
+            "local://shell".into(),
+            PqcBadge::Unknown,
+            false,
+            40,
+            4,
+            "l1\r\nl2\r\nl3\r\nl4\r\nl5",
+        );
+        assert_eq!(mgr.tail_lines(id, 0), "");
+        assert_eq!(mgr.tail_lines(id, 2), "l4\nl5");
+        assert_eq!(mgr.tail_lines(id, 5), "l1\nl2\nl3\nl4\nl5");
+        assert_eq!(mgr.tail_lines(id, 50), "l1\nl2\nl3\nl4\nl5");
+        assert_eq!(mgr.tail_lines(id, usize::MAX), "l1\nl2\nl3\nl4\nl5");
+
+        mgr.feed_output(
+            id,
+            b"\x1b]7;file://host/srv/app\x07\x1b]133;A\x07\x1b]133;B\x07ls\x1b]133;C\x07",
+        );
+        assert_eq!(mgr.last_cwd(id).as_deref(), Some("/srv/app"));
+        assert_eq!(mgr.shell_state(id), ShellRunState::Running);
+        assert_eq!(mgr.block_count(id), 0);
+
+        mgr.feed_output(id, b"ok\n\x1b]133;D;0\x07");
+        assert_eq!(mgr.shell_state(id), ShellRunState::Idle);
+        assert_eq!(mgr.block_count(id), 1);
+    }
 }

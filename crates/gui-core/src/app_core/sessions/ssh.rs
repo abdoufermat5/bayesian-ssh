@@ -189,18 +189,126 @@ impl AppCore {
         }
     }
 
-    /// Pre-fills a single-line command into the active terminal session WITHOUT appending
-    /// a newline (never auto-executes). Returns `true` if written to a live session.
+    /// Strips ANSI/OSC escape sequences and control characters (preserving `\t`),
+    /// collapses newline runs to single spaces, and trims leading/trailing whitespace.
+    pub fn sanitize_shell_prefill(cmd: &str) -> String {
+        let mut out = String::with_capacity(cmd.len());
+        let mut chars = cmd.chars().peekable();
+        let mut pending_newline_space = false;
+
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                match chars.peek().copied() {
+                    Some('[') => {
+                        // CSI sequence: consume until final byte in 0x40..=0x7E.
+                        chars.next();
+                        for c in chars.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']' | 'P' | '^' | '_' | 'X') => {
+                        // OSC/DCS/PM/APC/SOS sequence: consume until BEL or ST (ESC \).
+                        chars.next();
+                        while let Some(c) = chars.next() {
+                            if c == '\x07' {
+                                break;
+                            }
+                            if c == '\x1b' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        // Consume intermediate bytes (0x20..=0x2F) and final byte (0x30..=0x7E).
+                        for c in chars.by_ref() {
+                            if !(' '..='/').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            if ch == '\r' || ch == '\n' {
+                pending_newline_space = true;
+                continue;
+            }
+            if ch != '\t' && (ch.is_control() || ('\u{0080}'..='\u{009f}').contains(&ch)) {
+                continue;
+            }
+            if pending_newline_space {
+                if !out.is_empty() && !out.ends_with(' ') && ch != ' ' {
+                    out.push(' ');
+                }
+                pending_newline_space = false;
+            }
+            out.push(ch);
+        }
+
+        out.trim().to_string()
+    }
+
+    /// Pre-fills a sanitized single-line command into the active terminal session WITHOUT
+    /// appending a newline (never auto-executes). Returns `true` if written to a live session.
     pub fn prefill_command_safe(&mut self, command: &str) -> bool {
-        let single_line = command.replace(['\r', '\n'], " ");
-        let trimmed = single_line.trim();
-        if trimmed.is_empty() {
+        let Some(active_id) = self.active_session else {
+            return false;
+        };
+        self.prefill_command_to_session(active_id, command)
+    }
+
+    /// Pre-fills a sanitized single-line command into the specified session's PTY WITHOUT
+    /// appending a newline (never auto-executes, never broadcasts).
+    pub fn prefill_command_to_session(&mut self, session_id: Uuid, cmd: &str) -> bool {
+        let sanitized = Self::sanitize_shell_prefill(cmd);
+        if sanitized.is_empty() {
             return false;
         }
-        if let Some(active_id) = self.active_session {
-            self.write_session_input(active_id, trimmed.as_bytes())
-        } else {
-            false
+        self.write_session_input(session_id, sanitized.as_bytes())
+    }
+
+    /// Sanitizes and sends a single-line command followed by `\n` directly to the
+    /// specified session's PTY. Never broadcasts to other sessions.
+    pub fn send_agent_command_to_session(&mut self, session_id: Uuid, cmd: &str) -> bool {
+        let sanitized = Self::sanitize_shell_prefill(cmd);
+        if sanitized.is_empty() {
+            return false;
         }
+        let mut payload = sanitized;
+        payload.push('\n');
+        self.write_session_input(session_id, payload.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppCore;
+
+    #[test]
+    fn sanitize_shell_prefill_strips_escapes_and_controls() {
+        assert_eq!(
+            AppCore::sanitize_shell_prefill("  \x1b[31mrm\x1b[0m \x1b]0;title\x07file\n  "),
+            "rm file"
+        );
+        assert_eq!(
+            AppCore::sanitize_shell_prefill("echo a\r\n\r\nb\nc"),
+            "echo a b c"
+        );
+        assert_eq!(
+            AppCore::sanitize_shell_prefill("echo\x00\x03\x07\x7f\tok\x1b]8;;url\x1b\\!"),
+            "echo\tok!"
+        );
+        assert_eq!(
+            AppCore::sanitize_shell_prefill("\x1b[200~injected\x1b[201~"),
+            "injected"
+        );
+        assert_eq!(
+            AppCore::sanitize_shell_prefill("\x1b[31m\x1b[0m\r\n\x03"),
+            ""
+        );
     }
 }

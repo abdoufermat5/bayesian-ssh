@@ -12,6 +12,7 @@
 //! - Runs pure in-memory AST command analysis + policy evaluation + secret redaction.
 //! - Verifies & reads the local Ed25519 + SHA-256 hash-chained audit log.
 
+mod agent;
 mod audit;
 mod format;
 mod ipc;
@@ -20,6 +21,8 @@ mod policy;
 #[cfg(test)]
 mod tests;
 
+pub use agent::*;
+pub use bayesian_ssh::services::ai::synthesis::LlmProfile;
 pub use policy::analyze_command_against_policy;
 
 use std::collections::HashMap;
@@ -37,6 +40,7 @@ use bayesian_ssh::services::ai::policy as ai_policy;
 use bayesian_ssh::services::ai::synthesis::{CommandSynthResult, ErrorDiagnosisResult, LlmBackend};
 use bayesian_ssh::services::ai::types::{Policy, Profile, ToolName};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::events::EventBus;
 use audit::AuditState;
@@ -190,12 +194,18 @@ pub struct CommandSandboxPreview {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AiSynthesisState {
     pub diagnosis_busy: bool,
+    pub diagnosis_gen: u64,
     pub latest_diagnosis: Option<ErrorDiagnosisResult>,
     pub synth_busy: bool,
+    pub synth_gen: u64,
     pub latest_synth: Option<CommandSynthResult>,
     pub synth_revision: u64,
     pub test_busy: bool,
     pub last_test: Option<(bool, String)>,
+    pub models_busy: bool,
+    pub models_gen: u64,
+    pub available_models: Vec<String>,
+    pub models_error: Option<String>,
 }
 
 /// Shared background control-socket subscriber + static AI/MCP state for the active workspace.
@@ -203,6 +213,7 @@ pub struct AiControlPlane {
     pub(super) live: Arc<Mutex<LiveAiSnapshot>>,
     pub(super) synthesis: Arc<Mutex<AiSynthesisState>>,
     pub(super) audit: Arc<Mutex<AuditState>>,
+    pub(super) agent_sessions: Arc<Mutex<HashMap<Uuid, agent::SessionAgentRuntime>>>,
     pub(super) bus: EventBus,
     pub(super) watched_ai_dir: Arc<Mutex<PathBuf>>,
     pub(super) stop_flag: Arc<AtomicBool>,
@@ -211,11 +222,18 @@ pub struct AiControlPlane {
     pub(super) resolved_policies: HashMap<String, Policy>,
     pub selected_policy: String,
     pub llm_backend: Option<LlmBackend>,
+    pub llm_profiles: Vec<LlmProfile>,
+    pub active_llm_profile_id: Option<String>,
 }
 
 impl Drop for AiControlPlane {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        if let Ok(guard) = self.agent_sessions.lock() {
+            for rt in guard.values() {
+                rt.cancel_flag.store(true, Ordering::SeqCst);
+            }
+        }
     }
 }
 
@@ -260,6 +278,7 @@ impl AiControlPlane {
             live,
             synthesis: Arc::new(Mutex::new(AiSynthesisState::default())),
             audit: Arc::new(Mutex::new(AuditState::default())),
+            agent_sessions: Arc::new(Mutex::new(HashMap::new())),
             bus,
             watched_ai_dir,
             stop_flag,
@@ -268,6 +287,8 @@ impl AiControlPlane {
             resolved_policies: HashMap::new(),
             selected_policy: "default".to_string(),
             llm_backend: None,
+            llm_profiles: Vec::new(),
+            active_llm_profile_id: None,
         }
     }
 
@@ -289,6 +310,7 @@ impl AiControlPlane {
                 verified_fingerprint: None,
                 generation: 0,
             })),
+            agent_sessions: Arc::new(Mutex::new(HashMap::new())),
             bus: EventBus::new(),
             watched_ai_dir: Arc::new(Mutex::new(PathBuf::from("/tmp/bssh-test-ai"))),
             stop_flag: Arc::new(AtomicBool::new(true)),
@@ -306,6 +328,8 @@ impl AiControlPlane {
             )]),
             selected_policy: "default".to_string(),
             llm_backend: None,
+            llm_profiles: Vec::new(),
+            active_llm_profile_id: None,
         }
     }
 
@@ -322,6 +346,7 @@ impl AiControlPlane {
         }
         self.refresh_mcp_clients();
         self.refresh_policies_and_audit(workspace);
+        self.refresh_llm_profiles(workspace);
     }
 
     /// Returns a cloned snapshot of all currently running MCP agents, approvals, grants, handoffs, and activity.
