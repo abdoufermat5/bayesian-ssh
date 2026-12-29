@@ -9,6 +9,7 @@ mod backup_profiles;
 mod credentials_security;
 mod llm;
 mod terminal_prefs;
+pub(crate) mod timezone;
 mod updates;
 mod workspace_deck;
 
@@ -87,6 +88,7 @@ pub fn render_settings(
                     this.vault_secret_focused = false;
                     this.llm_active_field = None;
                     this.terminal_font_focused = false;
+                    this.timezone_custom_focused = false;
                     cx.notify();
                 }))
                 .child(icon(
@@ -136,6 +138,7 @@ pub fn render_settings(
             .child(workspace_deck::render_components_card(ws, tokens, cx)),
         1 => content
             .child(appearance::render_theme_card(ws, tokens, cx))
+            .child(timezone::render_timezone_card(ws, tokens, cx))
             .child(appearance::render_gpu_effects_card(ws, tokens, cx)),
         2 => content
             .child(terminal_prefs::render_clipboard_mouse_card(ws, tokens, cx))

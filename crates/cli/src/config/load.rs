@@ -1,7 +1,7 @@
 use super::{
-    AiConfig, AppConfig, AppConfigUpdates, AuthConfig, PredictionConfig, RecordingConfig,
-    TransportConfig, UpdateConfig, atomic_write, enforce_secure_dir, enforce_secure_file,
-    ensure_secure_dir,
+    AiConfig, AppConfig, AppConfigUpdates, AuthConfig, DisplayTimezone, PredictionConfig,
+    RecordingConfig, TransportConfig, UpdateConfig, atomic_write, enforce_secure_dir,
+    enforce_secure_file, ensure_secure_dir,
 };
 use anyhow::{Context, Result};
 use std::path::{Component, PathBuf};
@@ -150,6 +150,7 @@ impl AppConfig {
             prediction: PredictionConfig::default(),
             ai: AiConfig::default(),
             updates: UpdateConfig::default(),
+            timezone: DisplayTimezone::default(),
         }
     }
 
@@ -230,6 +231,9 @@ impl AppConfig {
 
         if let Some(policy) = updates.strict_host_key_checking {
             self.transport.strict_host_key_checking = policy.as_str().to_string();
+        }
+        if let Some(timezone) = updates.timezone {
+            self.timezone = timezone;
         }
 
         self.save()

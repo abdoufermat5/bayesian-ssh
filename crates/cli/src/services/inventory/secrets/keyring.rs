@@ -6,15 +6,19 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-struct CmdOutput {
-    status: std::process::ExitStatus,
-    stdout: Zeroizing<Vec<u8>>,
-    stderr: Vec<u8>,
+pub(crate) struct CmdOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: Zeroizing<Vec<u8>>,
+    pub(crate) stderr: Vec<u8>,
 }
 
 /// Run an OS keyring helper with a strict timeout, optional stdin payload, and
 /// threaded pipe draining so locked daemons or large output never hang.
-fn run_keyring_command(bin: &str, args: &[&str], stdin_data: Option<&[u8]>) -> Result<CmdOutput> {
+pub(crate) fn run_keyring_command(
+    bin: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+) -> Result<CmdOutput> {
     let mut child = Command::new(bin)
         .args(args)
         .stdin(if stdin_data.is_some() {

@@ -334,6 +334,7 @@ async fn schedule_read_tools_list_get_history_and_redact_secrets() {
             suggested_fix: Some("update hunter2".into()),
             risk_level: "low".into(),
             redactions_applied: 0,
+            used_llm: false,
         }),
         error_message: Some("exit 1 hunter2".into()),
     };

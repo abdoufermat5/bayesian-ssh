@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, AppConfigUpdates, HostKeyPolicy};
+use crate::config::{AppConfig, AppConfigUpdates, DisplayTimezone, HostKeyPolicy};
 use anyhow::Result;
 use tracing::info;
 
@@ -20,6 +20,7 @@ pub struct ConfigArgs {
     pub capture_cwd: Option<String>,
     pub update_auto_check: Option<bool>,
     pub update_channel: Option<String>,
+    pub timezone: Option<String>,
 }
 
 pub async fn execute(args: ConfigArgs, mut config: AppConfig) -> Result<()> {
@@ -39,6 +40,7 @@ pub async fn execute(args: ConfigArgs, mut config: AppConfig) -> Result<()> {
         capture_cwd,
         update_auto_check,
         update_channel,
+        timezone,
     } = args;
     info!("Updating application configuration");
 
@@ -92,6 +94,10 @@ pub async fn execute(args: ConfigArgs, mut config: AppConfig) -> Result<()> {
         config.updates.channel = normalized;
     }
 
+    let timezone = timezone
+        .map(|raw| DisplayTimezone::parse(&raw))
+        .transpose()?;
+
     let updates = AppConfigUpdates {
         default_user,
         default_bastion: bastion_update,
@@ -107,6 +113,7 @@ pub async fn execute(args: ConfigArgs, mut config: AppConfig) -> Result<()> {
         recording_tags,
         prediction_enabled: prediction.as_deref().map(|v| v == "on"),
         capture_cwd: capture_cwd.as_deref().map(|v| v == "on"),
+        timezone,
     };
 
     config.update(updates)?;
@@ -132,6 +139,7 @@ pub async fn execute(args: ConfigArgs, mut config: AppConfig) -> Result<()> {
         }
     );
     println!("  Log level: {}", config.log_level);
+    println!("  Timezone: {}", config.timezone.label());
     println!(
         "  Strict host key checking: {}",
         config.transport.strict_host_key_checking

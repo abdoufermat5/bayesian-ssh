@@ -19,7 +19,7 @@
 //!    (dir `0700`, file `0600`), using the project's Argon2id + AES-256-GCM
 //!    helpers in [`crate::services::crypto`].
 
-mod keyring;
+pub(crate) mod keyring;
 mod migrate;
 mod vault;
 

@@ -66,7 +66,7 @@ pub(super) fn render_sources_list(
             )
         } else if let Some(ts) = src.last_sync_at {
             (
-                format!("Synced {}", ts.format("%Y-%m-%d %H:%M UTC")),
+                format!("Synced {}", ws.core.format_dt(ts)),
                 tokens.text_muted,
             )
         } else {

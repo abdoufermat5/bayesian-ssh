@@ -414,6 +414,7 @@ pub use askpass::{
     ensure_askpass_wrapper,
 };
 pub use discovery::ASKPASS_BIN_ENV;
+pub(crate) use discovery::locate_cli_binary;
 pub use vault::{
     MISSING_STORED_PASSWORD_ERROR, VAULT_LOCKED_ERROR, is_unlocked, lock, unlock, vault_is_locked,
 };

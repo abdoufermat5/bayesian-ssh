@@ -24,7 +24,7 @@ pub(super) fn render_bayesian_radar_card(
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
     let predictions = ws.core.bayesian.top_predictions(5);
-    let utc_clock = chrono::Utc::now().format("%H:%M UTC").to_string();
+    let utc_clock = ws.core.format_clock_hm(chrono::Utc::now());
 
     let rows: Vec<RadarRowData> = if !predictions.is_empty() {
         predictions

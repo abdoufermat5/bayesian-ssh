@@ -387,6 +387,7 @@ fn add_rejects_local_target_for_ssh_commands_and_render_logs_shows_ai_diagnosis(
             suggested_fix: Some("ss -tulpn".into()),
             risk_level: "medium".into(),
             redactions_applied: 1,
+            used_llm: false,
         }),
         error_message: Some("exit code 1".into()),
     };

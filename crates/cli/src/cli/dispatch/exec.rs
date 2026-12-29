@@ -156,6 +156,7 @@ impl Cli {
                     capture_cwd: a.capture_cwd,
                     update_auto_check: a.update_auto_check,
                     update_channel: a.update_channel,
+                    timezone: a.timezone,
                 };
                 commands::config::execute(args, config).await
             }

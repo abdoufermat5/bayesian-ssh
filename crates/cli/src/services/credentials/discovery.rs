@@ -149,6 +149,14 @@ pub(super) fn askpass_binary() -> Result<PathBuf> {
     )
 }
 
+/// Locate the `bssh` / `bayesian-ssh` CLI executable, even when invoked from the
+/// desktop GUI binary (`bayesian-ssh-gpui`).
+pub(crate) fn locate_cli_binary() -> Result<PathBuf> {
+    let current = std::env::current_exe().context("locate current bssh executable")?;
+    let path_env = std::env::var_os("PATH");
+    select_askpass_binary_with_fallback(&current, None, path_env.as_deref(), true)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

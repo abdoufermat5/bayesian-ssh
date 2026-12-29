@@ -137,7 +137,7 @@ fn render_updates_card(
     let (badge_label, badge_color) = panels::status_badge(&state.status, tokens);
     let last = state
         .last_checked_at
-        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+        .map(|dt| ws.core.format_dt(dt))
         .unwrap_or_else(|| "Never".into());
 
     let btn = if state.is_busy() {

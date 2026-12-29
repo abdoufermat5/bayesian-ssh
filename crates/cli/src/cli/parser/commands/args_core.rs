@@ -177,4 +177,7 @@ pub struct ConfigArgs {
     /// Release channel for updates: "stable" or "prerelease"
     #[arg(long, value_parser = ["stable", "prerelease"], value_name = "CHANNEL")]
     pub update_channel: Option<String>,
+    /// Display timezone: "local", "utc", an IANA zone (e.g. "Europe/Paris"), or offset (e.g. "+01:00")
+    #[arg(long, visible_alias = "tz", value_name = "ZONE")]
+    pub timezone: Option<String>,
 }

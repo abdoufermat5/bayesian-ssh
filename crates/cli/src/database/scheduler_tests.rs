@@ -191,6 +191,7 @@ fn run_queries_prefix_lookup_and_output_cap() {
         suggested_fix: Some("check logs".into()),
         risk_level: "low".into(),
         redactions_applied: 0,
+        used_llm: false,
     };
     let fin = now + Duration::seconds(12);
     db.finish_schedule_run(

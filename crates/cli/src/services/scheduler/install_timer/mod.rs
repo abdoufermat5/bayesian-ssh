@@ -54,7 +54,7 @@ impl TimerCommandRunner for SystemCommandRunner {
 pub fn install_os_timer(config: &AppConfig, uninstall: bool) -> Result<TimerInstallResult> {
     AppConfig::validate_env_name(&config.environment)?;
     let exe = (!uninstall)
-        .then(|| std::env::current_exe().context("locate current bssh executable"))
+        .then(crate::services::credentials::locate_cli_binary)
         .transpose()?;
     let (runner, env) = (SystemCommandRunner, &config.environment);
     if cfg!(target_os = "linux") {

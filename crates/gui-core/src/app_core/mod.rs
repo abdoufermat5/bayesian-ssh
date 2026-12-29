@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use bayesian_ssh::config::AppConfig;
+use bayesian_ssh::config::{AppConfig, DisplayTimezone};
 use bayesian_ssh::database::Database;
 use bayesian_ssh::services::inventory::discover::{DetectedSource, SourceTestResult};
 use uuid::Uuid;
@@ -357,5 +357,46 @@ pub(super) fn compute_pqc_summary(fleet: &[FleetItem]) -> PqcReadinessSummary {
         classical_hosts,
         total_hosts,
         remediation_targets,
+    }
+}
+
+impl AppCore {
+    /// Returns the active display timezone preference.
+    #[must_use]
+    pub fn display_timezone(&self) -> &DisplayTimezone {
+        &self.settings.timezone
+    }
+
+    /// Updates the global display timezone and mirrors it into the active workspace's `AppConfig`.
+    pub fn set_display_timezone(&mut self, tz: DisplayTimezone) {
+        self.settings.timezone = tz.clone();
+        if let Ok(mut cfg) = AppConfig::load(Some(self.active_workspace.clone())) {
+            cfg.timezone = tz;
+            let _ = cfg.save();
+        }
+    }
+
+    /// Formats a UTC timestamp using the configured display timezone (`YYYY-MM-DD HH:MM TZ`).
+    #[must_use]
+    pub fn format_dt(&self, ts: chrono::DateTime<chrono::Utc>) -> String {
+        self.settings.timezone.format_datetime(ts)
+    }
+
+    /// Formats a UTC timestamp with seconds using the configured display timezone.
+    #[must_use]
+    pub fn format_dt_secs(&self, ts: chrono::DateTime<chrono::Utc>) -> String {
+        self.settings.timezone.format_datetime_secs(ts)
+    }
+
+    /// Formats a UTC timestamp as `HH:MM TZ` using the configured display timezone.
+    #[must_use]
+    pub fn format_clock_hm(&self, ts: chrono::DateTime<chrono::Utc>) -> String {
+        self.settings.timezone.format_clock_hm(ts)
+    }
+
+    /// Formats a UTC timestamp as `HH:MM:SS TZ` using the configured display timezone.
+    #[must_use]
+    pub fn format_clock(&self, ts: chrono::DateTime<chrono::Utc>) -> String {
+        self.settings.timezone.format_clock(ts)
     }
 }

@@ -2,7 +2,6 @@
 
 use bayesian_ssh::models::{ScheduleRun, ScheduleRunTarget, TargetRunStatus};
 use bayesian_ssh::services::ai::synthesis::ErrorDiagnosisResult;
-use chrono::Local;
 use gpui::{AnyElement, Context, FontWeight, Rgba, div, prelude::*, px};
 
 use super::job_list::run_status_style;
@@ -85,11 +84,7 @@ pub(super) fn render_run_history(
         let is_selected = selected_run.is_some_and(|s| s.id == run_id);
         let (status_label, status_color) = run_status_style(run.status, tokens);
         let hover_wash = tokens.hover_wash();
-        let ts = run
-            .started_at
-            .with_timezone(&Local)
-            .format("%Y-%m-%d %H:%M:%S")
-            .to_string();
+        let ts = ws.core.format_dt_secs(run.started_at);
 
         list = list.child(
             div()
