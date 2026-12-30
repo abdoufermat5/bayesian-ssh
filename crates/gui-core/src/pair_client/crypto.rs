@@ -45,11 +45,17 @@ pub enum PairWireMessage {
     },
 }
 
-/// Encrypts `msg` into `[nonce: 12][aes256gcm_ciphertext_and_tag]`.
-pub fn seal_wire_message(key: &[u8; 32], msg: &PairWireMessage) -> Result<Vec<u8>> {
+/// Constructs a reusable AES-256-GCM cipher for a Pair Ops room session.
+pub(super) fn new_wire_cipher(key: &[u8; 32]) -> Result<Aes256Gcm> {
+    Aes256Gcm::new_from_slice(key).map_err(|e| anyhow!("invalid AES-256-GCM room key: {e}"))
+}
+
+/// Encrypts `msg` using a pre-constructed AES-256-GCM cipher into `[nonce: 12][ciphertext+tag]`.
+pub(super) fn seal_wire_message_with_cipher(
+    cipher: &Aes256Gcm,
+    msg: &PairWireMessage,
+) -> Result<Vec<u8>> {
     let plaintext = serde_json::to_vec(msg).context("failed to serialize PairWireMessage")?;
-    let cipher =
-        Aes256Gcm::new_from_slice(key).map_err(|e| anyhow!("invalid AES-256-GCM room key: {e}"))?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
     let ciphertext = cipher
@@ -62,19 +68,32 @@ pub fn seal_wire_message(key: &[u8; 32], msg: &PairWireMessage) -> Result<Vec<u8
     Ok(frame)
 }
 
-/// Decrypts and authenticates `[nonce: 12][aes256gcm_ciphertext_and_tag]` into a [`PairWireMessage`].
-pub fn open_wire_message(key: &[u8; 32], frame: &[u8]) -> Result<PairWireMessage> {
+/// Decrypts and authenticates `[nonce: 12][ciphertext+tag]` using a pre-constructed AES-256-GCM cipher.
+pub(super) fn open_wire_message_with_cipher(
+    cipher: &Aes256Gcm,
+    frame: &[u8],
+) -> Result<PairWireMessage> {
     ensure!(
         frame.len() >= NONCE_LEN + GCM_TAG_LEN,
         "pair wire frame too short ({} bytes)",
         frame.len()
     );
-    let cipher =
-        Aes256Gcm::new_from_slice(key).map_err(|e| anyhow!("invalid AES-256-GCM room key: {e}"))?;
     let plaintext = cipher
         .decrypt(Nonce::from_slice(&frame[..NONCE_LEN]), &frame[NONCE_LEN..])
         .map_err(|_| anyhow!("pair wire frame authentication failed"))?;
     serde_json::from_slice(&plaintext).context("failed to deserialize PairWireMessage")
+}
+
+/// Encrypts `msg` into `[nonce: 12][aes256gcm_ciphertext_and_tag]`.
+pub fn seal_wire_message(key: &[u8; 32], msg: &PairWireMessage) -> Result<Vec<u8>> {
+    let cipher = new_wire_cipher(key)?;
+    seal_wire_message_with_cipher(&cipher, msg)
+}
+
+/// Decrypts and authenticates `[nonce: 12][aes256gcm_ciphertext_and_tag]` into a [`PairWireMessage`].
+pub fn open_wire_message(key: &[u8; 32], frame: &[u8]) -> Result<PairWireMessage> {
+    let cipher = new_wire_cipher(key)?;
+    open_wire_message_with_cipher(&cipher, frame)
 }
 
 /// Wraps a 32-byte room key for `recipient` using a hybrid ML-KEM-768 + X25519 v2 envelope,

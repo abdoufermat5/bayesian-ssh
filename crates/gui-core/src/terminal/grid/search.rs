@@ -12,14 +12,12 @@ const SEARCH_REGEX_SIZE_LIMIT: usize = 1 << 20;
 
 impl SessionManager {
     pub fn last_command_block(&self, id: Uuid) -> Option<CommandBlock> {
-        let guard = self
-            .inner
+        let entry = self.get_entry(id)?;
+        let session = entry
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .sessions
-            .get(&id)
-            .and_then(|s| s.osc.blocks().last().cloned())
+        session.osc.blocks().last().cloned()
     }
 
     pub fn search_lines(&self, id: Uuid, query: &str) -> Vec<usize> {
@@ -27,13 +25,13 @@ impl SessionManager {
         if needle.is_empty() {
             return Vec::new();
         }
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(session) = guard.sessions.get(&id) else {
+        let Some(entry) = self.get_entry(id) else {
             return Vec::new();
         };
+        let session = entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let grid = session.term.grid();
         let cols = grid.columns();
         let rows = grid.screen_lines();
@@ -95,13 +93,13 @@ impl SessionManager {
             return Vec::new();
         };
 
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(session) = guard.sessions.get(&id) else {
+        let Some(entry) = self.get_entry(id) else {
             return Vec::new();
         };
+        let session = entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let grid = session.term.grid();
         let cols = grid.columns();
         let rows = grid.screen_lines();

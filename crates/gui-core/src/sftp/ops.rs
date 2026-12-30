@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use bayesian_ssh::config::AppConfig;
@@ -22,8 +22,36 @@ use super::{RemoteSftpEntry, SftpInner};
 
 const SFTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
-const STREAM_CHUNK_SIZE: usize = 128 * 1024;
-const STREAM_CHANNEL_CAP: usize = 8;
+const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+const STREAM_CHANNEL_CAP: usize = 12;
+const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(60);
+const PROGRESS_THROTTLE_BYTES: u64 = 1024 * 1024;
+
+struct ProgressThrottle {
+    last_bump: Instant,
+    last_bytes: u64,
+}
+
+impl ProgressThrottle {
+    fn new() -> Self {
+        Self {
+            last_bump: Instant::now(),
+            last_bytes: 0,
+        }
+    }
+
+    fn should_bump(&mut self, bytes_done: u64) -> bool {
+        if bytes_done.saturating_sub(self.last_bytes) >= PROGRESS_THROTTLE_BYTES
+            || self.last_bump.elapsed() >= PROGRESS_THROTTLE_INTERVAL
+        {
+            self.last_bytes = bytes_done;
+            self.last_bump = Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+}
 
 pub(super) async fn open_native_sftp(
     conn: &Connection,
@@ -161,22 +189,29 @@ pub(super) async fn stream_upload_native(
     let done = Arc::new(AtomicU64::new(0));
     let done_cb = Arc::clone(&done);
     let inner_cb = Arc::clone(&inner);
+    let throttle = Arc::new(Mutex::new(ProgressThrottle::new()));
 
     let on_chunk: Box<dyn Fn(usize) + Send + Sync> = Box::new(move |n| {
         let total = done_cb.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-        if let Ok(mut guard) = inner_cb.lock() {
+        let bump = throttle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .should_bump(total);
+        if bump && let Ok(mut guard) = inner_cb.lock() {
             guard.update_transfer(job_id, |j| j.bytes_done = total);
         }
     });
 
     let read_fut = async move {
-        let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+        let mut buf = Vec::with_capacity(STREAM_CHUNK_SIZE);
         loop {
-            let n = file.read(&mut buf).await.context("local read error")?;
+            buf.clear();
+            let n = file.read_buf(&mut buf).await.context("local read error")?;
             if n == 0 {
                 break;
             }
-            tx.send(buf[..n].to_vec())
+            let chunk = std::mem::replace(&mut buf, Vec::with_capacity(STREAM_CHUNK_SIZE));
+            tx.send(chunk)
                 .await
                 .map_err(|_| anyhow!("upload channel closed"))?;
         }
@@ -202,14 +237,28 @@ pub(super) async fn upload_fallback(
     job_id: Uuid,
 ) -> Result<u64> {
     let transfer = TransferService::new(cfg.clone())?;
+    let throttle = Arc::new(Mutex::new(ProgressThrottle::new()));
     let progress = Box::new(move |done: u64, total: Option<u64>| {
+        let bump = throttle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .should_bump(done);
         if let Ok(mut guard) = inner.lock() {
-            guard.update_transfer(job_id, |j| {
-                j.bytes_done = done;
-                if let Some(t) = total {
-                    j.bytes_total = t;
-                }
-            });
+            if bump {
+                guard.update_transfer(job_id, |j| {
+                    j.bytes_done = done;
+                    if let Some(t) = total {
+                        j.bytes_total = t;
+                    }
+                });
+            } else {
+                guard.update_transfer_silent(job_id, |j| {
+                    j.bytes_done = done;
+                    if let Some(t) = total {
+                        j.bytes_total = t;
+                    }
+                });
+            }
         }
     });
     transfer
@@ -242,10 +291,13 @@ pub(super) async fn stream_download_native(
     let read_fut = async move { sftp.read_all(remote_path, tx).await.map_err(|e| anyhow!(e)) };
     let write_fut = async move {
         let mut written = 0u64;
+        let mut throttle = ProgressThrottle::new();
         while let Some(chunk) = rx.recv().await {
             file.write_all(&chunk).await.context("local write error")?;
             written += chunk.len() as u64;
-            if let Ok(mut guard) = inner.lock() {
+            if throttle.should_bump(written)
+                && let Ok(mut guard) = inner.lock()
+            {
                 guard.update_transfer(job_id, |j| j.bytes_done = written);
             }
         }

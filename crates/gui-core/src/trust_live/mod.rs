@@ -18,7 +18,8 @@ pub use state::{
     SecurityAuditSnapshot, SshKeyDetail, TeamsPendingDevice, TeamsVaultSnapshot, TrustSnapshot,
 };
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bayesian_ssh::services::pqc::probe_host_kex;
@@ -35,29 +36,20 @@ use self::probes::{
     resolve_ssh_agent_socket, run_local_audit_verification, scan_ssh_keys_detailed,
 };
 use crate::events::{CoreEvent, EventBus, PqcBadge, ToastLevel};
+use crate::runtime::shared_runtime;
 
 const MAX_CONCURRENT_PQC_PROBES: usize = 8;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
-static TRUST_RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
-
 pub(super) fn trust_runtime() -> Option<&'static tokio::runtime::Runtime> {
-    TRUST_RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .thread_name("bssh-trust-live")
-                .build()
-                .ok()
-        })
-        .as_ref()
+    Some(shared_runtime())
 }
 
 /// Thread-safe handle driving live Trust Workbench background operations.
 #[derive(Clone)]
 pub struct TrustWorkbenchState {
     pub(super) inner: Arc<Mutex<TrustInner>>,
+    scan_running: Arc<AtomicBool>,
 }
 
 impl TrustWorkbenchState {
@@ -69,6 +61,7 @@ impl TrustWorkbenchState {
                 revision: 0,
                 unlocked_teams_key: None,
             })),
+            scan_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -79,6 +72,11 @@ impl TrustWorkbenchState {
             .unwrap_or_else(|p| p.into_inner())
             .snapshot
             .clone()
+    }
+
+    /// Lock-free check for whether a PQC fleet scan is actively running (zero snapshot clones).
+    pub fn is_scan_running(&self) -> bool {
+        self.scan_running.load(Ordering::Acquire)
     }
 
     /// Monotonic revision counter bumped on every snapshot mutation so UI can poll cleanly.
@@ -119,6 +117,7 @@ impl TrustWorkbenchState {
                 last_error: None,
                 last_completed_at: guard.snapshot.scan.last_completed_at.clone(),
             };
+            self.scan_running.store(true, Ordering::Release);
             guard.bump();
             guard.bus.clone()
         };
@@ -364,6 +363,7 @@ impl TrustWorkbenchState {
     fn finish_scan(&self, error: Option<String>) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.snapshot.scan.running = false;
+        self.scan_running.store(false, Ordering::Release);
         guard.snapshot.scan.last_error = error;
         guard.snapshot.scan.last_completed_at = Some(Utc::now().format("%H:%M:%S UTC").to_string());
         guard.bump();

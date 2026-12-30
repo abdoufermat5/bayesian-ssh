@@ -1,4 +1,5 @@
-use std::io::{Read, Write};
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -11,7 +12,8 @@ use uuid::Uuid;
 
 use super::listener::SessionEventListener;
 use super::{
-    MAX_SCROLLBACK_LINES, MIN_SCROLLBACK_LINES, PtyHandle, SessionManager, SessionState, TermSize,
+    MAX_SCROLLBACK_LINES, MIN_SCROLLBACK_LINES, SessionEntry, SessionManager, SessionState,
+    SharedPtyChild, TermSize,
 };
 use crate::events::{CoreEvent, PqcBadge};
 use crate::osc::OscTracker;
@@ -19,25 +21,58 @@ use crate::osc::OscTracker;
 impl SessionManager {
     pub fn set_scrollback_lines(&self, lines: u32) {
         let clamped = (lines as usize).clamp(MIN_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES);
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.default_scrollback = clamped;
+        self.inner
+            .default_scrollback
+            .store(clamped, Ordering::Relaxed);
     }
 
     fn current_scrollback_config(&self) -> Config {
-        let scrolling_history = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .default_scrollback;
+        let scrolling_history = self.default_scrollback_lines();
         Config {
             scrolling_history,
             // Forward OSC 52 reads as CoreEvent::TerminalClipboardReadRequest so the UI can gate them.
             osc52: Osc52::CopyPaste,
             ..Config::default()
         }
+    }
+
+    fn spawn_pty_reader_thread(
+        &self,
+        id: Uuid,
+        thread_name: String,
+        mut reader: Box<dyn Read + Send>,
+        pty_child: SharedPtyChild,
+    ) -> Result<()> {
+        let manager = self.clone();
+        let bus = self.inner.bus.clone();
+        thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => manager.feed_output(id, &buf[..n]),
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                // Wait for child exit WITHOUT holding registry or SessionState locks.
+                let child_opt = pty_child
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                let exit_code = child_opt
+                    .and_then(|mut child| child.wait().ok())
+                    .map(|status| status.exit_code() as i32);
+                let _ = manager.recorder().stop(id);
+                bus.emit(CoreEvent::SessionExited {
+                    session_id: id,
+                    exit_code,
+                });
+            })
+            .context("failed to spawn PTY reader thread")?;
+        Ok(())
     }
 
     pub fn open_local_shell(&self, title: String, cols: u16, rows: u16) -> Result<Uuid> {
@@ -70,7 +105,7 @@ impl SessionManager {
             .context("failed to spawn shell inside PTY")?;
         drop(pair.slave);
 
-        let mut reader = pair
+        let reader = pair
             .master
             .try_clone_reader()
             .context("failed to clone PTY reader")?;
@@ -86,79 +121,47 @@ impl SessionManager {
         };
         let side_effects = Arc::new(Mutex::new(Vec::new()));
         let config = self.current_scrollback_config();
-        let state = SessionState {
-            id,
-            title,
-            host_uri: "local://shell".to_string(),
-            workspace: "default".to_string(),
-            pqc: PqcBadge::PostQuantum {
-                algorithm: "local-pty".to_string(),
-            },
-            is_prod: false,
-            popped_out: false,
-            mux_attached: false,
-            term: Term::new(
-                config,
-                &size,
-                SessionEventListener::new(Arc::clone(&side_effects)),
-            ),
-            side_effects,
-            parser: Processor::new(),
-            osc: OscTracker::new(),
-            pty: Some(PtyHandle {
-                master: pair.master,
-                writer,
-                child,
+        let pty_child: SharedPtyChild = Arc::new(Mutex::new(Some(child)));
+        let entry = Arc::new(SessionEntry {
+            state: Mutex::new(SessionState {
+                id,
+                title,
+                host_uri: "local://shell".to_string(),
+                workspace: "default".to_string(),
+                pqc: PqcBadge::PostQuantum {
+                    algorithm: "local-pty".to_string(),
+                },
+                is_prod: false,
+                popped_out: false,
+                mux_attached: false,
+                term: Term::new(
+                    config,
+                    &size,
+                    SessionEventListener::new(Arc::clone(&side_effects)),
+                ),
+                side_effects,
+                parser: Processor::new(),
+                osc: OscTracker::new(),
+                generation: 1,
+                cached_snapshot: None,
             }),
-            generation: 1,
-            cached_snapshot: None,
-        };
+            pty_writer: Some(Arc::new(Mutex::new(writer))),
+            pty_master: Some(Arc::new(Mutex::new(pair.master))),
+            pty_child: Some(Arc::clone(&pty_child)),
+            output_pending: AtomicBool::new(false),
+        });
 
-        let bus = {
+        {
             let mut guard = self
                 .inner
-                .lock()
+                .registry
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.order.push(id);
-            guard.sessions.insert(id, state);
-            guard.bus.clone()
-        };
+            guard.sessions.insert(id, entry);
+        }
 
-        let manager = self.clone();
-        thread::Builder::new()
-            .name(format!("bssh-pty-{id}"))
-            .spawn(move || {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => manager.feed_output(id, &buf[..n]),
-                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-                let (exit_code, recorder) = {
-                    let mut guard = manager
-                        .inner
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let recorder = guard.recorder.clone();
-                    let exit_code = guard
-                        .sessions
-                        .get_mut(&id)
-                        .and_then(|s| s.pty.as_mut())
-                        .and_then(|pty| pty.child.wait().ok())
-                        .map(|status| status.exit_code() as i32);
-                    (exit_code, recorder)
-                };
-                let _ = recorder.stop(id);
-                bus.emit(CoreEvent::SessionExited {
-                    session_id: id,
-                    exit_code,
-                });
-            })
-            .context("failed to spawn PTY reader thread")?;
-
+        self.spawn_pty_reader_thread(id, format!("bssh-pty-{id}"), reader, pty_child)?;
         Ok(id)
     }
 
@@ -219,7 +222,7 @@ impl SessionManager {
             .context("failed to spawn ssh inside PTY")?;
         drop(pair.slave);
 
-        let mut reader = pair
+        let reader = pair
             .master
             .try_clone_reader()
             .context("failed to clone SSH PTY reader")?;
@@ -235,77 +238,46 @@ impl SessionManager {
         };
         let side_effects = Arc::new(Mutex::new(Vec::new()));
         let config = self.current_scrollback_config();
-        let state = SessionState {
-            id,
-            title,
-            host_uri,
-            workspace: "default".to_string(),
-            pqc,
-            is_prod,
-            popped_out: false,
-            mux_attached: false,
-            term: Term::new(
-                config,
-                &size,
-                SessionEventListener::new(Arc::clone(&side_effects)),
-            ),
-            side_effects,
-            parser: Processor::new(),
-            osc: OscTracker::new(),
-            pty: Some(PtyHandle {
-                master: pair.master,
-                writer,
-                child,
+        let pty_child: SharedPtyChild = Arc::new(Mutex::new(Some(child)));
+        let entry = Arc::new(SessionEntry {
+            state: Mutex::new(SessionState {
+                id,
+                title,
+                host_uri,
+                workspace: "default".to_string(),
+                pqc,
+                is_prod,
+                popped_out: false,
+                mux_attached: false,
+                term: Term::new(
+                    config,
+                    &size,
+                    SessionEventListener::new(Arc::clone(&side_effects)),
+                ),
+                side_effects,
+                parser: Processor::new(),
+                osc: OscTracker::new(),
+                generation: 1,
+                cached_snapshot: None,
             }),
-            generation: 1,
-            cached_snapshot: None,
-        };
+            pty_writer: Some(Arc::new(Mutex::new(writer))),
+            pty_master: Some(Arc::new(Mutex::new(pair.master))),
+            pty_child: Some(Arc::clone(&pty_child)),
+            output_pending: AtomicBool::new(false),
+        });
 
-        let bus = {
+        {
             let mut guard = self
                 .inner
-                .lock()
+                .registry
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.order.push(id);
-            guard.sessions.insert(id, state);
-            guard.bus.clone()
-        };
+            guard.sessions.insert(id, entry);
+        }
 
-        let manager = self.clone();
-        thread::Builder::new()
-            .name(format!("bssh-ssh-pty-{id}"))
-            .spawn(move || {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => manager.feed_output(id, &buf[..n]),
-                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-                let (exit_code, recorder) = {
-                    let mut guard = manager
-                        .inner
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let recorder = guard.recorder.clone();
-                    let exit_code = guard
-                        .sessions
-                        .get_mut(&id)
-                        .and_then(|s| s.pty.as_mut())
-                        .and_then(|pty| pty.child.wait().ok())
-                        .map(|status| status.exit_code() as i32);
-                    (exit_code, recorder)
-                };
-                let _ = recorder.stop(id);
-                bus.emit(CoreEvent::SessionExited {
-                    session_id: id,
-                    exit_code,
-                });
-            })
+        self.spawn_pty_reader_thread(id, format!("bssh-ssh-pty-{id}"), reader, pty_child)
             .context("failed to spawn SSH PTY reader thread")?;
-
         Ok(id)
     }
 
@@ -347,7 +319,6 @@ impl SessionManager {
             side_effects,
             parser: Processor::new(),
             osc: OscTracker::new(),
-            pty: None,
             generation: 1,
             cached_snapshot: None,
         };
@@ -357,54 +328,60 @@ impl SessionManager {
             state.parser.advance(&mut state.term, bytes);
         }
 
+        let entry = Arc::new(SessionEntry {
+            state: Mutex::new(state),
+            pty_writer: None,
+            pty_master: None,
+            pty_child: None,
+            output_pending: AtomicBool::new(false),
+        });
         let mut guard = self
             .inner
-            .lock()
+            .registry
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.order.push(id);
-        guard.sessions.insert(id, state);
+        guard.sessions.insert(id, entry);
         id
     }
 
     pub fn write_input(&self, id: Uuid, bytes: &[u8]) -> Result<()> {
-        let mut is_virtual = false;
-        {
-            let mut guard = self
-                .inner
+        let entry = self
+            .get_entry(id)
+            .ok_or_else(|| anyhow!("session {id} not found"))?;
+        if let Some(ref pty_writer) = entry.pty_writer {
+            // Never hold registry or SessionState locks across blocking PTY writes.
+            let mut writer = pty_writer
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let session = guard
-                .sessions
-                .get_mut(&id)
-                .ok_or_else(|| anyhow!("session {id} not found"))?;
-            if let Some(pty) = session.pty.as_mut() {
-                pty.writer.write_all(bytes)?;
-                pty.writer.flush()?;
-            } else {
-                is_virtual = true;
-            }
-        }
-        if is_virtual {
+            writer.write_all(bytes)?;
+            writer.flush()?;
+        } else {
             self.feed_output(id, bytes);
         }
         Ok(())
     }
 
     pub fn close_session(&self, id: Uuid) {
-        let (removed, recorder) = {
+        let removed = {
             let mut guard = self
                 .inner
-                .lock()
+                .registry
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.order.retain(|sid| *sid != id);
-            let recorder = guard.recorder.clone();
-            (guard.sessions.remove(&id), recorder)
+            guard.sessions.remove(&id)
         };
-        let _ = recorder.stop(id);
-        if let Some(mut session) = removed
-            && let Some(mut pty) = session.pty.take()
+        let _ = self.recorder().stop(id);
+        if let Some(entry) = removed
+            && let Some(ref pty_child) = entry.pty_child
         {
-            let _ = pty.child.kill();
+            let mut child_guard = pty_child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref mut child) = *child_guard {
+                let _ = child.kill();
+            }
         }
     }
 }

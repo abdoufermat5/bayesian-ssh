@@ -12,6 +12,7 @@ pub mod pair_client;
 pub mod pair_ops;
 pub mod recorder;
 pub mod replay_player;
+pub(crate) mod runtime;
 pub mod scheduler_live;
 pub mod settings_store;
 pub mod sftp;

@@ -29,11 +29,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use std::thread;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::services::ai::install::{self, Client, InstallOptions};
 use bayesian_ssh::services::ai::policy as ai_policy;
@@ -43,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::events::EventBus;
+use crate::runtime::shared_runtime;
 use audit::AuditState;
 use format::client_display_label;
 use ipc::run_control_supervisor;
@@ -212,6 +212,7 @@ pub struct AiSynthesisState {
 pub struct AiControlPlane {
     pub(super) live: Arc<Mutex<LiveAiSnapshot>>,
     pub(super) synthesis: Arc<Mutex<AiSynthesisState>>,
+    pub(super) synthesis_rev: Arc<AtomicU64>,
     pub(super) audit: Arc<Mutex<AuditState>>,
     pub(super) agent_sessions: Arc<Mutex<HashMap<Uuid, agent::SessionAgentRuntime>>>,
     pub(super) bus: EventBus,
@@ -262,21 +263,12 @@ impl AiControlPlane {
         let bg_stop = Arc::clone(&stop_flag);
         let bg_bus = bus.clone();
 
-        let _ = thread::Builder::new()
-            .name("bssh-ai-control-subscriber".to_string())
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                rt.block_on(run_control_supervisor(bg_dir, bg_live, bg_stop, bg_bus));
-            });
+        shared_runtime().spawn(run_control_supervisor(bg_dir, bg_live, bg_stop, bg_bus));
 
         Self {
             live,
             synthesis: Arc::new(Mutex::new(AiSynthesisState::default())),
+            synthesis_rev: Arc::new(AtomicU64::new(0)),
             audit: Arc::new(Mutex::new(AuditState::default())),
             agent_sessions: Arc::new(Mutex::new(HashMap::new())),
             bus,
@@ -298,6 +290,7 @@ impl AiControlPlane {
         Self {
             live: Arc::new(Mutex::new(LiveAiSnapshot::default())),
             synthesis: Arc::new(Mutex::new(AiSynthesisState::default())),
+            synthesis_rev: Arc::new(AtomicU64::new(0)),
             audit: Arc::new(Mutex::new(AuditState {
                 verifying: false,
                 summary: AuditChainSummary {
@@ -462,9 +455,5 @@ pub(super) fn run_control_io_value<F, T>(fut: F) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>>,
 {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("create control-socket runtime")?;
-    rt.block_on(fut)
+    shared_runtime().block_on(fut)
 }

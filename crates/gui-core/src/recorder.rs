@@ -10,13 +10,16 @@ use std::io::{BufWriter, ErrorKind, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::Serialize;
 use uuid::Uuid;
+
+const FLUSH_INTERVAL: Duration = Duration::from_millis(1_000);
+const FLUSH_BYTE_THRESHOLD: usize = 64 * 1024;
 
 #[derive(Serialize)]
 struct CastHeader<'a> {
@@ -29,14 +32,20 @@ struct CastHeader<'a> {
 
 struct ActiveCast {
     path: PathBuf,
-    started_at: Instant,
     writer: BufWriter<File>,
+    last_flush: Instant,
+    unflushed_bytes: usize,
+}
+
+struct ActiveCastEntry {
+    started_at: Instant,
+    cast: Mutex<ActiveCast>,
 }
 
 /// Thread-safe manager for live asciicast v2 terminal session recordings.
 #[derive(Clone, Default)]
 pub struct LiveSessionRecorder {
-    active: Arc<Mutex<HashMap<Uuid, ActiveCast>>>,
+    active: Arc<RwLock<HashMap<Uuid, Arc<ActiveCastEntry>>>>,
 }
 
 impl LiveSessionRecorder {
@@ -82,76 +91,107 @@ impl LiveSessionRecorder {
             .flush()
             .with_context(|| format!("failed to flush header to {}", path.display()))?;
 
-        let cast = ActiveCast {
-            path: path.clone(),
-            started_at: Instant::now(),
-            writer,
-        };
+        let now = Instant::now();
+        let entry = Arc::new(ActiveCastEntry {
+            started_at: now,
+            cast: Mutex::new(ActiveCast {
+                path: path.clone(),
+                writer,
+                last_flush: now,
+                unflushed_bytes: 0,
+            }),
+        });
 
         let previous = {
-            let mut guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
-            guard.insert(session_id, cast)
+            let mut guard = self.active.write().unwrap_or_else(|p| p.into_inner());
+            guard.insert(session_id, entry)
         };
-        if let Some(mut old) = previous {
-            let _ = old.writer.flush();
+        if let Some(old) = previous {
+            let mut old_cast = old.cast.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = old_cast.writer.flush();
         }
 
         Ok(path)
     }
 
-    /// Appends a single timed `"o"` output frame to an active recording and flushes.
+    /// Appends a single timed `"o"` output frame to an active recording using buffered I/O.
+    ///
+    /// Serializes outside the global map lock and flushes when `>= 1000ms` has elapsed,
+    /// `>= 64 KiB` of buffered frames have accumulated, or [`Self::stop`] is called.
     pub fn record_output(&self, session_id: Uuid, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        let mut guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(cast) = guard.get_mut(&session_id) else {
+        let entry = {
+            let guard = self.active.read().unwrap_or_else(|p| p.into_inner());
+            guard.get(&session_id).cloned()
+        };
+        let Some(entry) = entry else {
             return;
         };
 
-        let elapsed = (cast.started_at.elapsed().as_secs_f64() * 1_000_000.0).round() / 1_000_000.0;
+        let elapsed =
+            (entry.started_at.elapsed().as_secs_f64() * 1_000_000.0).round() / 1_000_000.0;
         let payload = String::from_utf8_lossy(bytes);
-        match serde_json::to_string(&(elapsed, "o", payload.as_ref())) {
-            Ok(line) => {
-                if let Err(err) = writeln!(cast.writer, "{line}").and_then(|()| cast.writer.flush())
-                {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %err,
-                        "failed to write asciicast output frame"
-                    );
-                }
-            }
+        let line = match serde_json::to_string(&(elapsed, "o", payload.as_ref())) {
+            Ok(line) => line,
             Err(err) => {
                 tracing::warn!(
                     session_id = %session_id,
                     error = %err,
                     "failed to encode asciicast output frame"
                 );
+                return;
+            }
+        };
+
+        let mut cast = entry.cast.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(err) = writeln!(cast.writer, "{line}") {
+            tracing::warn!(
+                session_id = %session_id,
+                error = %err,
+                "failed to write asciicast output frame"
+            );
+            return;
+        }
+        cast.unflushed_bytes = cast.unflushed_bytes.saturating_add(line.len() + 1);
+        if cast.unflushed_bytes >= FLUSH_BYTE_THRESHOLD
+            || cast.last_flush.elapsed() >= FLUSH_INTERVAL
+        {
+            if let Err(err) = cast.writer.flush() {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "failed to flush asciicast output buffer"
+                );
+            } else {
+                cast.unflushed_bytes = 0;
+                cast.last_flush = Instant::now();
             }
         }
     }
 
     /// Stops recording `session_id`, flushes buffered output, and returns the `.cast` path.
     pub fn stop(&self, session_id: Uuid) -> Option<PathBuf> {
-        let mut cast = self
+        let entry = self
             .active
-            .lock()
+            .write()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&session_id)?;
+        let mut cast = entry.cast.lock().unwrap_or_else(|p| p.into_inner());
         let _ = cast.writer.flush();
-        Some(cast.path)
+        Some(cast.path.clone())
     }
 
     pub fn is_recording(&self, session_id: Uuid) -> bool {
         self.active
-            .lock()
+            .read()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(&session_id)
     }
 
     pub fn active_count(&self) -> usize {
-        self.active.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.active.read().unwrap_or_else(|p| p.into_inner()).len()
     }
 }
 

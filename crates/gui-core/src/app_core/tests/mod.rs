@@ -293,6 +293,38 @@ impl AppCore {
             source_tx: std::sync::mpsc::channel().0,
             source_rx: Mutex::new(std::sync::mpsc::channel().1),
             last_auto_refresh_check: std::time::Instant::now(),
+            last_tunnel_revision: 0,
+            last_pair_revision: 0,
         }
     }
+}
+
+#[test]
+fn poll_background_updates_gates_tunnel_and_pair_sync_by_revision() {
+    let mut core = AppCore::with_test_fixtures();
+    let tunnel_id = core.tunnels[0].id;
+    assert!(core.tunnels[0].active);
+
+    // Idle tick: neither tunnel nor pair revisions moved.
+    assert!(!core.poll_background_updates());
+    assert_eq!(core.last_tunnel_revision, 0);
+    assert_eq!(core.last_pair_revision, 0);
+
+    // Mutate live tunnel state -> revision bumps -> poll applies inactive status once.
+    core.live_tunnels
+        .stop_tunnel(tunnel_id)
+        .expect("stop tunnel");
+    assert!(core.poll_background_updates());
+    assert!(!core.tunnels[0].active);
+    assert_eq!(core.last_tunnel_revision, core.live_tunnels.revision());
+
+    // Subsequent idle tick sees unchanged revision and returns false.
+    assert!(!core.poll_background_updates());
+
+    // Mutate pair client state -> revision bumps -> poll advances last_pair_revision.
+    let before_pair_rev = core.pair_client.revision();
+    core.pair_client.revoke_all_input();
+    assert!(core.pair_client.revision() > before_pair_rev);
+    let _ = core.poll_background_updates();
+    assert_eq!(core.last_pair_revision, core.pair_client.revision());
 }

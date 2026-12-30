@@ -1,17 +1,13 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 use bayesian_ssh::models::Connection;
-use bayesian_ssh::services::ai::synthesis::strip_ansi_escapes;
 use uuid::Uuid;
 
 use crate::app_core::topology::connection_to_fleet_item_with_sources;
 use crate::app_core::{AppCore, ConnectionInput, FleetItem};
-
-const MAX_CAST_PREVIEW_BYTES: u64 = 128 * 1024;
+use crate::replay_player::probe_cast_file;
 
 fn clean_opt(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -218,46 +214,7 @@ pub(in crate::app_core) fn normalize_user(raw: &str) -> String {
 }
 
 pub(in crate::app_core) fn read_cast_preview_lines(path: &Path, max_lines: usize) -> Vec<String> {
-    let Ok(file) = File::open(path) else {
-        return Vec::new();
-    };
-    let mut raw = String::new();
-    if file
-        .take(MAX_CAST_PREVIEW_BYTES)
-        .read_to_string(&mut raw)
-        .is_err()
-    {
-        return Vec::new();
-    }
-
-    let mut preview = Vec::new();
-    for line in raw.lines().skip(1) {
-        if preview.len() >= max_lines {
-            break;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let Some(items) = val.as_array() else {
-            continue;
-        };
-        if items.len() != 3 || items[1].as_str() != Some("o") {
-            continue;
-        }
-        let Some(data) = items[2].as_str() else {
-            continue;
-        };
-        let stripped = strip_ansi_escapes(data);
-        for chunk in stripped.lines() {
-            let trimmed = chunk.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            preview.push(trimmed.to_string());
-            if preview.len() >= max_lines {
-                break;
-            }
-        }
-    }
-    preview
+    probe_cast_file(path)
+        .map(|probe| probe.preview_lines.into_iter().take(max_lines).collect())
+        .unwrap_or_default()
 }

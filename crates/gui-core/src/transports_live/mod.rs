@@ -7,28 +7,20 @@
 mod drivers;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use bayesian_ssh::models::Connection;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use uuid::Uuid;
 
 use crate::events::{CoreEvent, EventBus, PqcBadge, ToastLevel};
+use crate::runtime::shared_runtime;
 use crate::terminal::SessionManager;
 pub use drivers::{SsmTarget, parse_ssm_target};
 
-fn transport_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("bssh-transports")
-            .build()
-            .expect("failed to initialize transport tokio runtime")
-    })
-}
+const TRANSPORT_CONTROL_CHANNEL_CAP: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportProtocol {
@@ -103,7 +95,7 @@ enum TransportControl {
 
 #[derive(Default)]
 struct RegistryInner {
-    channels: HashMap<Uuid, mpsc::UnboundedSender<TransportControl>>,
+    channels: HashMap<Uuid, mpsc::Sender<TransportControl>>,
     bus: Option<EventBus>,
     workspace: Option<String>,
 }
@@ -169,7 +161,7 @@ impl ExternalTransportRegistry {
             &banner,
         );
 
-        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(TRANSPORT_CONTROL_CHANNEL_CAP);
         let (bus, workspace) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.channels.insert(session_id, ctrl_tx);
@@ -180,7 +172,7 @@ impl ExternalTransportRegistry {
         let conn_owned = conn.cloned();
         let registry = self.clone();
 
-        transport_runtime().spawn(async move {
+        shared_runtime().spawn(async move {
             let outcome = drivers::run_protocol_stream(
                 protocol,
                 &host_uri,
@@ -237,7 +229,7 @@ impl ExternalTransportRegistry {
             .channels
             .get(&session_id)
             .cloned();
-        tx.is_some_and(|ch| ch.send(TransportControl::Input(bytes.to_vec())).is_ok())
+        tx.is_some_and(|ch| ch.try_send(TransportControl::Input(bytes.to_vec())).is_ok())
     }
 
     pub fn resize(&self, session_id: Uuid, cols: u16, rows: u16) -> bool {
@@ -248,7 +240,7 @@ impl ExternalTransportRegistry {
             .channels
             .get(&session_id)
             .cloned();
-        tx.is_some_and(|ch| ch.send(TransportControl::Resize { cols, rows }).is_ok())
+        tx.is_some_and(|ch| ch.try_send(TransportControl::Resize { cols, rows }).is_ok())
     }
 
     pub fn close(&self, session_id: Uuid) {
@@ -258,8 +250,12 @@ impl ExternalTransportRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .channels
             .remove(&session_id);
-        if let Some(tx) = removed {
-            let _ = tx.send(TransportControl::Close);
+        if let Some(tx) = removed
+            && let Err(TrySendError::Full(msg)) = tx.try_send(TransportControl::Close)
+        {
+            shared_runtime().spawn(async move {
+                let _ = tx.send(msg).await;
+            });
         }
     }
 }
@@ -442,7 +438,7 @@ mod tests {
     fn registry_lifecycle_write_resize_close() {
         let registry = ExternalTransportRegistry::new();
         let id = Uuid::new_v4();
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(TRANSPORT_CONTROL_CHANNEL_CAP);
         registry.inner.lock().unwrap().channels.insert(id, tx);
 
         assert!(registry.has_transport(id));

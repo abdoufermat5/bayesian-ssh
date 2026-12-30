@@ -64,28 +64,36 @@ impl AppCore {
             changed = true;
         }
 
-        let live_statuses = self.live_tunnels.all_statuses();
-        for tunnel in &mut self.tunnels {
-            if let Some(live) = live_statuses.get(&tunnel.id)
-                && tunnel.active != live.active
-            {
-                tunnel.active = live.active;
-                changed = true;
+        let tunnel_rev = self.live_tunnels.revision();
+        if tunnel_rev != self.last_tunnel_revision {
+            self.last_tunnel_revision = tunnel_rev;
+            let live_statuses = self.live_tunnels.all_statuses();
+            for tunnel in &mut self.tunnels {
+                if let Some(live) = live_statuses.get(&tunnel.id)
+                    && tunnel.active != live.active
+                {
+                    tunnel.active = live.active;
+                    changed = true;
+                }
             }
         }
 
-        let client_peers = self.pair_client.peers();
-        for peer in client_peers {
-            let exists = self
-                .pair_ops
-                .state()
-                .peers
-                .iter()
-                .any(|p| p.device_id == peer.device_id);
-            if !exists {
-                self.pair_ops
-                    .add_peer(peer.device_id, peer.display_name, peer.verified_pqc);
-                changed = true;
+        let pair_rev = self.pair_client.revision();
+        if pair_rev != self.last_pair_revision {
+            self.last_pair_revision = pair_rev;
+            let client_peers = self.pair_client.peers();
+            for peer in client_peers {
+                let exists = self
+                    .pair_ops
+                    .state()
+                    .peers
+                    .iter()
+                    .any(|p| p.device_id == peer.device_id);
+                if !exists {
+                    self.pair_ops
+                        .add_peer(peer.device_id, peer.display_name, peer.verified_pqc);
+                    changed = true;
+                }
             }
         }
 

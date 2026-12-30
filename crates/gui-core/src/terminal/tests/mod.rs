@@ -200,14 +200,102 @@ fn listener_handles_osc52_title_bell_and_da_pty_write() {
     assert!(saw_clip_read, "expected OSC 52 clipboard read request");
     assert!(saw_title, "expected title changed event");
     assert!(saw_bell, "expected bell event");
-    // One SessionOutput for the original feed plus one for DA1 PtyWrite echo on virtual session.
-    assert!(
-        output_events >= 2,
-        "expected DA query PtyWrite to round-trip via write_input, got {output_events} output events"
+    // Coalesced SessionOutput emits once while pending, while DA1 PtyWrite still round-trips via
+    // write_input (advancing per-session generation twice: outer feed + DA1 echo).
+    assert_eq!(
+        output_events, 1,
+        "expected back-to-back output notifications to coalesce to 1 event, got {output_events}"
+    );
+    let generation = mgr
+        .get_entry(id)
+        .expect("entry exists")
+        .state
+        .lock()
+        .expect("state lock")
+        .generation;
+    assert_eq!(
+        generation, 3,
+        "expected DA query PtyWrite to round-trip via write_input (gen 1 -> 3), got {generation}"
     );
 
     let summary = mgr.list_sessions();
     assert_eq!(summary[0].title, "prod-shell");
+}
+
+#[test]
+fn per_session_lock_coalescing_and_fast_accessors() {
+    let bus = EventBus::new();
+    let mut rx = bus.subscribe();
+    let mgr = SessionManager::new(bus);
+
+    let id_a = mgr.open_virtual_session(
+        "alpha".into(),
+        "ssh://ops@alpha:22".into(),
+        PqcBadge::Unknown,
+        false,
+        40,
+        5,
+        "a0\r\na1\r\na2\r\na3\r\na4\r\na5\r\na6\r\na7",
+    );
+    let id_b = mgr.open_virtual_session(
+        "beta".into(),
+        "ssh://ops@beta:22".into(),
+        PqcBadge::Unknown,
+        true,
+        40,
+        5,
+        "beta-ready\r\n",
+    );
+
+    // Holding session A's state lock must not block reads or writes on session B.
+    let entry_a = mgr.get_entry(id_a).expect("entry a");
+    let _hold_a = entry_a.state.lock().expect("lock a");
+    assert_eq!(mgr.display_offset(id_b), 0);
+    let summary_b = mgr.session_summary(id_b).expect("summary b");
+    assert_eq!(summary_b.title, "beta");
+    assert!(summary_b.is_prod);
+    mgr.feed_output(id_b, b"line-from-b\r\n");
+    drop(_hold_a);
+
+    assert!(mgr.session_summary(Uuid::new_v4()).is_none());
+    assert_eq!(mgr.display_offset(Uuid::new_v4()), 0);
+
+    // Verify fast display_offset tracks scrolling without grid snapshot.
+    assert_eq!(mgr.display_offset(id_a), 0);
+    mgr.scroll_display(id_a, 2);
+    assert_eq!(mgr.display_offset(id_a), 2);
+
+    // Drain any prior events, then snapshot session A to clear pending flag.
+    let palette = ThemeId::AetherNight.palette();
+    let _ = mgr.snapshot_grid_shared(id_a, &palette);
+    while rx.try_recv().is_ok() {}
+
+    // Burst of 50 chunks must coalesce into exactly 1 SessionOutput event.
+    for i in 0..50 {
+        mgr.feed_output(id_a, format!("burst-{i}\r\n").as_bytes());
+    }
+    let mut burst_events = 0usize;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, CoreEvent::SessionOutput { session_id, .. } if session_id == id_a) {
+            burst_events += 1;
+        }
+    }
+    assert_eq!(burst_events, 1, "expected 50-chunk burst to coalesce to 1");
+
+    // Snapshotting clears pending flag BEFORE reading so the next chunk emits immediately.
+    let snap = mgr.snapshot_grid_shared(id_a, &palette).expect("snap a");
+    assert!(snap.cols == 40);
+    mgr.feed_output(id_a, b"final-frame\r\n");
+    let mut post_events = 0usize;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, CoreEvent::SessionOutput { session_id, .. } if session_id == id_a) {
+            post_events += 1;
+        }
+    }
+    assert_eq!(
+        post_events, 1,
+        "expected fresh SessionOutput after snapshot_grid_shared cleared pending flag"
+    );
 }
 
 #[test]

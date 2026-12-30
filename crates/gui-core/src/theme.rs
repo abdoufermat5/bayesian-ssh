@@ -69,7 +69,7 @@ impl ThemeId {
                 border_strong: RgbaColor::from_hex(0x3B3F4A, 255),
                 text_primary: RgbaColor::from_hex(0xECEEF2, 255),
                 text_secondary: RgbaColor::from_hex(0xA7AFBC, 255),
-                text_muted: RgbaColor::from_hex(0x7E8796, 255),
+                text_muted: RgbaColor::from_hex(0x8790A0, 255),
                 cta_bg: RgbaColor::from_hex(0xE5E7EB, 255),
                 cta_fg: RgbaColor::from_hex(0x0C0D10, 255),
                 accent_sage: RgbaColor::from_hex(0x6BA396, 255),
@@ -132,14 +132,14 @@ impl ThemeId {
                 border_strong: RgbaColor::from_hex(0x3D434E, 255),
                 text_primary: RgbaColor::from_hex(0xEEEBE4, 255),
                 text_secondary: RgbaColor::from_hex(0xACA9A0, 255),
-                text_muted: RgbaColor::from_hex(0x8A8881, 255),
+                text_muted: RgbaColor::from_hex(0x94928B, 255),
                 cta_bg: RgbaColor::from_hex(0xBFA06A, 255),
                 cta_fg: RgbaColor::from_hex(0x111316, 255),
                 accent_sage: RgbaColor::from_hex(0x6D9C94, 255),
                 accent_steel: RgbaColor::from_hex(0x7F94A8, 255),
                 status_ok: RgbaColor::from_hex(0x689C83, 255),
                 status_warn: RgbaColor::from_hex(0xBFA06A, 255),
-                status_err: RgbaColor::from_hex(0xBF7474, 255),
+                status_err: RgbaColor::from_hex(0xC87D7D, 255),
                 ai_amber: RgbaColor::from_hex(0xBFA06A, 255),
                 aurora_tint: RgbaColor::from_hex(0xBFA06A, 255),
                 aurora_opacity: 0.04,
@@ -254,24 +254,33 @@ mod tests {
     fn all_themes_meet_wcag_aa_contrast() {
         for theme in ThemeId::all() {
             let p = theme.palette();
-            let checks_aa = [
-                ("text_primary/bg_base", p.text_primary, p.bg_base),
-                ("text_primary/bg_surface", p.text_primary, p.bg_surface),
-                ("text_secondary/bg_surface", p.text_secondary, p.bg_surface),
-                ("cta_fg/cta_bg", p.cta_fg, p.cta_bg),
+            let surfaces = [
+                ("bg_base", p.bg_base),
+                ("bg_surface", p.bg_surface),
+                ("bg_elevated", p.bg_elevated),
             ];
-            for (pair, fg, bg) in checks_aa {
-                let ratio = fg.contrast_ratio(&bg);
-                assert!(
-                    ratio >= 4.5,
-                    "{theme:?} {pair} contrast ratio {ratio:.2} < 4.5"
-                );
+            let foregrounds = [
+                ("text_primary", p.text_primary),
+                ("text_secondary", p.text_secondary),
+                ("text_muted", p.text_muted),
+                ("status_ok", p.status_ok),
+                ("status_warn", p.status_warn),
+                ("status_err", p.status_err),
+            ];
+            for (fg_name, fg) in foregrounds {
+                for (bg_name, bg) in surfaces {
+                    let ratio = fg.contrast_ratio(&bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{theme:?} {fg_name}/{bg_name} contrast ratio {ratio:.2} < 4.5 (WCAG 2.2 AA)"
+                    );
+                }
             }
 
-            let muted_ratio = p.text_muted.contrast_ratio(&p.bg_surface);
+            let cta_ratio = p.cta_fg.contrast_ratio(&p.cta_bg);
             assert!(
-                muted_ratio >= 3.0,
-                "{theme:?} text_muted/bg_surface contrast ratio {muted_ratio:.2} < 3.0"
+                cta_ratio >= 4.5,
+                "{theme:?} cta_fg/cta_bg contrast ratio {cta_ratio:.2} < 4.5"
             );
         }
     }

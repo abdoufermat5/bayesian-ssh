@@ -40,7 +40,7 @@ pub(super) async fn run_protocol_stream(
     rows: u16,
     sessions: &SessionManager,
     session_id: Uuid,
-    ctrl_rx: mpsc::UnboundedReceiver<TransportControl>,
+    ctrl_rx: mpsc::Receiver<TransportControl>,
 ) -> Result<()> {
     match protocol {
         TransportProtocol::Kubernetes => {
@@ -77,14 +77,26 @@ pub(super) async fn run_protocol_stream(
         }
         TransportProtocol::Proxmox => {
             let target = ProxmoxConsoleTarget::parse(host_uri)?;
-            let cfg = resolve_proxmox_config(conn, workspace)?;
+            let conn_owned = conn.cloned();
+            let ws_owned = workspace.map(str::to_string);
+            let cfg = tokio::task::spawn_blocking(move || {
+                resolve_proxmox_config(conn_owned.as_ref(), ws_owned.as_deref())
+            })
+            .await
+            .map_err(|e| anyhow!("Proxmox config worker panicked: {e}"))??;
             let (cmd_tx, mut out_rx) =
                 proxmox_termproxy::connect_termproxy(&cfg, &target, cols, rows).await?;
             pump_proxmox(sessions, session_id, cmd_tx, &mut out_rx, ctrl_rx).await
         }
         TransportProtocol::Vmware => {
             let target = VmwareConsoleTarget::parse(host_uri)?;
-            let cfg = resolve_vmware_config(conn, workspace)?;
+            let conn_owned = conn.cloned();
+            let ws_owned = workspace.map(str::to_string);
+            let cfg = tokio::task::spawn_blocking(move || {
+                resolve_vmware_config(conn_owned.as_ref(), ws_owned.as_deref())
+            })
+            .await
+            .map_err(|e| anyhow!("VMware config worker panicked: {e}"))??;
             match target.mode {
                 VmwareConsoleMode::Serial => {
                     let ports = vmware_console::discover_serial_ports(&cfg, &target.vm_id).await?;
@@ -128,7 +140,7 @@ async fn pump_channels(
     in_tx: mpsc::Sender<Vec<u8>>,
     resize_tx: Option<mpsc::Sender<(u16, u16)>>,
     mut out_rx: mpsc::Receiver<Vec<u8>>,
-    mut ctrl_rx: mpsc::UnboundedReceiver<TransportControl>,
+    mut ctrl_rx: mpsc::Receiver<TransportControl>,
 ) -> Result<()> {
     loop {
         tokio::select! {
@@ -159,7 +171,7 @@ async fn pump_proxmox(
     session_id: Uuid,
     cmd_tx: mpsc::Sender<TermproxyCommand>,
     out_rx: &mut mpsc::Receiver<Vec<u8>>,
-    mut ctrl_rx: mpsc::UnboundedReceiver<TransportControl>,
+    mut ctrl_rx: mpsc::Receiver<TransportControl>,
 ) -> Result<()> {
     loop {
         tokio::select! {
@@ -192,9 +204,11 @@ async fn drive_ssh_stream(
     rows: u16,
     sessions: &SessionManager,
     session_id: Uuid,
-    ctrl_rx: mpsc::UnboundedReceiver<TransportControl>,
+    ctrl_rx: mpsc::Receiver<TransportControl>,
 ) -> Result<()> {
-    let cfg = AppConfig::load(None).unwrap_or_default();
+    let cfg = tokio::task::spawn_blocking(|| AppConfig::load(None).unwrap_or_default())
+        .await
+        .unwrap_or_default();
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(128);
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(256);
     let (resize_tx, resize_rx) = mpsc::channel::<(u16, u16)>(32);

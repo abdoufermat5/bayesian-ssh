@@ -41,8 +41,8 @@ fn map_pending_device(p: PendingDevice) -> TeamsPendingDevice {
     }
 }
 
-/// Spawns a dedicated OS thread with a single-threaded Tokio runtime to drive `!Send`
-/// `TeamsStore` / `Session` network workflows without blocking UI or multi-thread workers.
+/// Spawns a dedicated OS thread driving `!Send` `TeamsStore` / `Session` network
+/// workflows on the shared Tokio runtime without blocking UI or multi-thread workers.
 fn spawn_teams_worker<F>(name: &'static str, work: F) -> bool
 where
     F: FnOnce(&tokio::runtime::Runtime) + Send + 'static,
@@ -50,12 +50,7 @@ where
     std::thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                work(&rt);
-            }
+            work(crate::runtime::shared_runtime());
         })
         .is_ok()
 }

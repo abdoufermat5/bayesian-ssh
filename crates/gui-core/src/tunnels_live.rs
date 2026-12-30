@@ -5,7 +5,8 @@
 //! Tokio runtime so UI threads never block or panic without a reactor.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use bayesian_ssh::config::AppConfig;
@@ -16,18 +17,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::events::{CoreEvent, EventBus, ToastLevel};
-
-fn tunnel_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("bssh-tunnels")
-            .build()
-            .expect("failed to initialize tunnel tokio runtime")
-    })
-}
+use crate::runtime::shared_runtime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveTunnelStatus {
@@ -56,22 +46,38 @@ struct ManagerInner {
     bus: EventBus,
     running: HashMap<Uuid, SupervisedTunnel>,
     statuses: HashMap<Uuid, LiveTunnelStatus>,
+    revision: Arc<AtomicU64>,
+}
+
+impl ManagerInner {
+    fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+    }
 }
 
 #[derive(Clone)]
 pub struct LiveTunnelManager {
     inner: Arc<Mutex<ManagerInner>>,
+    revision: Arc<AtomicU64>,
 }
 
 impl LiveTunnelManager {
     pub fn new(bus: EventBus) -> Self {
+        let revision = Arc::new(AtomicU64::new(0));
         Self {
             inner: Arc::new(Mutex::new(ManagerInner {
                 bus,
                 running: HashMap::new(),
                 statuses: HashMap::new(),
+                revision: Arc::clone(&revision),
             })),
+            revision,
         }
+    }
+
+    /// Lock-free monotonic revision counter bumped on every tunnel status transition.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     /// Validate `tunnel` and launch a real supervised SSH forward in the background.
@@ -91,7 +97,7 @@ impl LiveTunnelManager {
 
         let supervisor = TunnelSupervisor::new(AppConfig::load(None).unwrap_or_default());
         let (supervised, mut rx) = {
-            let _enter = tunnel_runtime().enter();
+            let _enter = shared_runtime().enter();
             let supervised = supervisor.spawn(tunnel, conn);
             let rx = supervised.subscribe();
             (supervised, rx)
@@ -102,6 +108,7 @@ impl LiveTunnelManager {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.running.insert(tunnel_id, supervised);
             guard.statuses.insert(tunnel_id, initial_status);
+            guard.bump_revision();
             guard.bus.clone()
         };
 
@@ -111,7 +118,7 @@ impl LiveTunnelManager {
         });
 
         let inner = Arc::clone(&self.inner);
-        tunnel_runtime().spawn(async move {
+        shared_runtime().spawn(async move {
             let mut last_notified = String::new();
             while rx.changed().await.is_ok() {
                 let state = rx.borrow_and_update().clone();
@@ -129,6 +136,7 @@ impl LiveTunnelManager {
                     ) {
                         guard.running.remove(&tunnel_id);
                     }
+                    guard.bump_revision();
                     (status, guard.bus.clone())
                 };
 
@@ -150,13 +158,14 @@ impl LiveTunnelManager {
             guard
                 .statuses
                 .insert(tunnel_id, LiveTunnelStatus::stopped(tunnel_id));
+            guard.bump_revision();
             (removed, guard.bus.clone())
         };
 
         if let Some(supervised) = removed {
             let name = supervised.name().to_string();
             supervised.request_stop();
-            tunnel_runtime().spawn(async move {
+            shared_runtime().spawn(async move {
                 supervised.stop().await;
             });
             bus.emit(CoreEvent::Toast {
@@ -201,6 +210,9 @@ impl LiveTunnelManager {
             for status in guard.statuses.values_mut() {
                 *status = LiveTunnelStatus::stopped(status.id);
             }
+            if !drained.is_empty() || !guard.statuses.is_empty() {
+                guard.bump_revision();
+            }
             drained
         };
 
@@ -208,7 +220,7 @@ impl LiveTunnelManager {
             t.request_stop();
         }
         if !drained.is_empty() {
-            tunnel_runtime().spawn(async move {
+            shared_runtime().spawn(async move {
                 for t in drained {
                     t.stop().await;
                 }
@@ -432,5 +444,17 @@ mod tests {
         delete_saved_tunnel(&db, created.id).expect("delete saved tunnel");
         assert!(db.tunnel(&created.id.to_string()).unwrap().is_none());
         assert!(delete_saved_tunnel(&db, created.id).is_err());
+    }
+
+    #[test]
+    fn tunnel_manager_revision_tracks_status_mutations() {
+        let manager = LiveTunnelManager::new(EventBus::new());
+        assert_eq!(manager.revision(), 0);
+        let id = Uuid::new_v4();
+        manager.stop_tunnel(id).expect("stop unknown tunnel ok");
+        let rev1 = manager.revision();
+        assert_eq!(rev1, 1);
+        manager.stop_all();
+        assert!(manager.revision() > rev1);
     }
 }

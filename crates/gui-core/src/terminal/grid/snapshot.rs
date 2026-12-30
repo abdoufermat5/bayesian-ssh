@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
@@ -15,13 +16,13 @@ use crate::theme::ThemePalette;
 
 impl SessionManager {
     pub fn extract_text(&self, id: Uuid, start: (usize, usize), end: (usize, usize)) -> String {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(session) = guard.sessions.get(&id) else {
+        let Some(entry) = self.get_entry(id) else {
             return String::new();
         };
+        let session = entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let grid = session.term.grid();
         let cols = grid.columns();
         let rows = grid.screen_lines();
@@ -56,13 +57,13 @@ impl SessionManager {
     }
 
     pub fn extract_text_grid(&self, id: Uuid, start: GridPoint, end: GridPoint) -> String {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(session) = guard.sessions.get(&id) else {
+        let Some(entry) = self.get_entry(id) else {
             return String::new();
         };
+        let session = entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         extract_grid_range(session.term.grid(), start, end)
     }
 
@@ -72,13 +73,13 @@ impl SessionManager {
         if max_lines == 0 {
             return String::new();
         }
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(session) = guard.sessions.get(&id) else {
+        let Some(entry) = self.get_entry(id) else {
             return String::new();
         };
+        let session = entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let grid = session.term.grid();
         let cols = grid.columns();
         let rows = grid.screen_lines();
@@ -103,46 +104,45 @@ impl SessionManager {
     }
 
     pub fn last_cwd(&self, id: Uuid) -> Option<String> {
-        let guard = self
-            .inner
+        let entry = self.get_entry(id)?;
+        let session = entry
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .sessions
-            .get(&id)
-            .and_then(|s| s.osc.cwd().map(ToOwned::to_owned))
+        session.osc.cwd().map(ToOwned::to_owned)
     }
 
     pub fn shell_state(&self, id: Uuid) -> ShellRunState {
-        let guard = self
-            .inner
+        let Some(entry) = self.get_entry(id) else {
+            return ShellRunState::default();
+        };
+        entry
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .sessions
-            .get(&id)
-            .map(|s| s.osc.shell_state())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .osc
+            .shell_state()
     }
 
     pub fn block_count(&self, id: Uuid) -> usize {
-        let guard = self
-            .inner
+        let Some(entry) = self.get_entry(id) else {
+            return 0;
+        };
+        entry
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .sessions
-            .get(&id)
-            .map(|s| s.osc.blocks().len())
-            .unwrap_or(0)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .osc
+            .blocks()
+            .len()
     }
 
     pub fn select_all_range(&self, id: Uuid) -> Option<(GridPoint, GridPoint)> {
-        let guard = self
-            .inner
+        let entry = self.get_entry(id)?;
+        let session = entry
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = guard.sessions.get(&id)?;
         let grid = session.term.grid();
         let cols = grid.columns();
         let rows = grid.screen_lines();
@@ -167,11 +167,14 @@ impl SessionManager {
         palette: &ThemePalette,
     ) -> Option<Arc<TerminalGridSnapshot>> {
         let palette_key = palette_cache_key(palette);
-        let mut guard = self
-            .inner
+        let entry = self.get_entry(id)?;
+        let mut session = entry
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = guard.sessions.get_mut(&id)?;
+        // Clear pending output flag BEFORE snapshotting while holding the per-session lock
+        // so any concurrent feed_output is guaranteed to emit a fresh notification.
+        entry.output_pending.store(false, Ordering::Release);
 
         if let Some((cached_gen, cached_key, ref snap)) = session.cached_snapshot
             && cached_gen == session.generation
@@ -289,11 +292,11 @@ impl SessionManager {
     }
 
     pub fn hyperlink_at(&self, id: Uuid, col: usize, row: usize) -> Option<String> {
-        let guard = self
-            .inner
+        let entry = self.get_entry(id)?;
+        let session = entry
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = guard.sessions.get(&id)?;
         let grid = session.term.grid();
         let cols = grid.columns();
         let rows = grid.screen_lines();

@@ -20,7 +20,7 @@ pub(super) async fn drive_remote_docker_pty(
     rows: u16,
     sessions: &SessionManager,
     session_id: Uuid,
-    mut ctrl_rx: mpsc::UnboundedReceiver<TransportControl>,
+    mut ctrl_rx: mpsc::Receiver<TransportControl>,
 ) -> Result<()> {
     let ssh_host = target
         .ssh_host

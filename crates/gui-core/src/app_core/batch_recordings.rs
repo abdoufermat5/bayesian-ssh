@@ -2,10 +2,11 @@
 //! plus on-disk `.cast` recording discovery for the Replay workbench.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -14,25 +15,28 @@ use bayesian_ssh::services::recording::recordings_dir;
 use chrono::DateTime;
 use uuid::Uuid;
 
-use super::connections::read_cast_preview_lines;
 use super::{AppCore, BatchHostOutput, ReplayEntry};
+use crate::replay_player::probe_cast_file;
 use crate::transports_live::{TransportProtocol, detect_protocol};
 
 const BATCH_SSH_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BATCH_OUTPUT_BYTES: usize = 4096;
+const MAX_BATCH_CONCURRENCY: usize = 8;
 
-struct SshBatchTarget<'a> {
+struct OwnedSshBatchTarget {
+    slot: usize,
     host_name: String,
-    dest: &'a str,
+    dest: String,
     port: Option<u16>,
-    bastion: Option<&'a str>,
-    key_path: Option<&'a str>,
+    bastion: Option<String>,
+    key_path: Option<String>,
     forward_agent: bool,
 }
 
 impl AppCore {
     /// Executes a command across multiple selected fleet hosts, capturing per-host
-    /// stdout/stderr in `self.last_batch_results`.
+    /// stdout/stderr in `self.last_batch_results`. SSH targets run in parallel across
+    /// up to 8 concurrent worker threads while preserving original target ordering.
     pub fn run_batch_command(&mut self, fleet_ids: &[Uuid], command: &str) -> Result<String> {
         let trimmed = command.trim();
         if fleet_ids.is_empty() {
@@ -43,12 +47,12 @@ impl AppCore {
         }
 
         let db = self.open_active_db().ok();
-        let mut results = Vec::with_capacity(fleet_ids.len());
-        let mut succeeded = 0usize;
+        let mut slots: Vec<Option<BatchHostOutput>> = vec![None; fleet_ids.len()];
+        let mut ssh_targets: Vec<OwnedSshBatchTarget> = Vec::new();
 
-        for &fleet_id in fleet_ids {
+        for (slot, &fleet_id) in fleet_ids.iter().enumerate() {
             let Some(item) = self.fleet.iter().find(|f| f.id == fleet_id).cloned() else {
-                results.push(BatchHostOutput {
+                slots[slot] = Some(BatchHostOutput {
                     host_name: fleet_id.to_string(),
                     success: false,
                     output: "Host not found in active workspace".to_string(),
@@ -57,7 +61,7 @@ impl AppCore {
             };
 
             let protocol = detect_protocol(&item.host_uri);
-            let out = if protocol == TransportProtocol::Ssh
+            if protocol == TransportProtocol::Ssh
                 && let Some(rest) = item.host_uri.strip_prefix("ssh://")
             {
                 let (dest, port) = match rest.rsplit_once(':') {
@@ -69,18 +73,20 @@ impl AppCore {
                 let conn = db
                     .as_ref()
                     .and_then(|d| d.connection(&item.id.to_string()).ok().flatten());
-                let target = SshBatchTarget {
+                let (key_path, forward_agent) =
+                    conn.map_or((None, false), |c| (c.key_path, c.forward_agent));
+                ssh_targets.push(OwnedSshBatchTarget {
+                    slot,
                     host_name: item.name,
-                    dest,
+                    dest: dest.to_string(),
                     port,
-                    bastion: item.bastion.as_deref(),
-                    key_path: conn.as_ref().and_then(|c| c.key_path.as_deref()),
-                    forward_agent: conn.as_ref().is_some_and(|c| c.forward_agent),
-                };
-                run_ssh_batch_host(target, trimmed)
+                    bastion: item.bastion,
+                    key_path,
+                    forward_agent,
+                });
             } else {
                 let payload = format!("{trimmed}\r");
-                match self.connect_fleet_item(fleet_id) {
+                let out = match self.connect_fleet_item(fleet_id) {
                     Ok(session_id) if self.write_session_input(session_id, payload.as_bytes()) => {
                         BatchHostOutput {
                             host_name: item.name,
@@ -98,15 +104,48 @@ impl AppCore {
                         success: false,
                         output: err.to_string(),
                     },
-                }
-            };
-
-            if out.success {
-                succeeded += 1;
+                };
+                slots[slot] = Some(out);
             }
-            results.push(out);
         }
 
+        if !ssh_targets.is_empty() {
+            let worker_count = ssh_targets.len().min(MAX_BATCH_CONCURRENCY);
+            let next_idx = AtomicUsize::new(0);
+            let targets_ref = &ssh_targets;
+            let cursor_ref = &next_idx;
+            let batch_outputs: Vec<(usize, BatchHostOutput)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..worker_count)
+                    .map(|_| {
+                        scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                                let Some(target) = targets_ref.get(idx) else {
+                                    break;
+                                };
+                                let out = run_ssh_batch_host(target, trimmed);
+                                local.push((target.slot, out));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                let mut merged = Vec::with_capacity(targets_ref.len());
+                for handle in handles {
+                    if let Ok(part) = handle.join() {
+                        merged.extend(part);
+                    }
+                }
+                merged
+            });
+            for (slot, out) in batch_outputs {
+                slots[slot] = Some(out);
+            }
+        }
+
+        let results: Vec<BatchHostOutput> = slots.into_iter().flatten().collect();
+        let succeeded = results.iter().filter(|r| r.success).count();
         let total = results.len();
         let failed = total.saturating_sub(succeeded);
         self.last_batch_results = results;
@@ -125,8 +164,8 @@ impl AppCore {
     }
 }
 
-fn run_ssh_batch_host(target: SshBatchTarget<'_>, command: &str) -> BatchHostOutput {
-    let host_name = target.host_name;
+fn run_ssh_batch_host(target: &OwnedSshBatchTarget, command: &str) -> BatchHostOutput {
+    let host_name = target.host_name.clone();
     if target.dest.is_empty() || target.dest.starts_with('-') {
         return BatchHostOutput {
             host_name,
@@ -154,6 +193,7 @@ fn run_ssh_batch_host(target: SshBatchTarget<'_>, command: &str) -> BatchHostOut
     }
     if let Some(jump) = target
         .bastion
+        .as_deref()
         .map(str::trim)
         .filter(|j| !j.is_empty() && !j.starts_with('-'))
     {
@@ -161,6 +201,7 @@ fn run_ssh_batch_host(target: SshBatchTarget<'_>, command: &str) -> BatchHostOut
     }
     if let Some(key) = target
         .key_path
+        .as_deref()
         .map(str::trim)
         .filter(|k| !k.is_empty() && !k.starts_with('-'))
     {
@@ -169,7 +210,7 @@ fn run_ssh_batch_host(target: SshBatchTarget<'_>, command: &str) -> BatchHostOut
     if target.forward_agent {
         cmd.arg("-A");
     }
-    cmd.arg(target.dest).arg("--").arg(command);
+    cmd.arg(&target.dest).arg("--").arg(command);
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -255,12 +296,11 @@ pub(super) fn scan_disk_recordings(
         {
             continue;
         }
-        let (host, ts, duration_secs) = read_cast_metadata(&path);
+        let (host, ts, duration_secs, preview_lines) = read_cast_metadata(&path, max_preview_lines);
         let recorded_at = DateTime::from_timestamp(ts, 0)
             .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
             .unwrap_or_else(|| "recorded".to_string());
         let pqc_signed = Path::new(&format!("{}.sig", path.display())).exists();
-        let preview_lines = read_cast_preview_lines(&path, max_preview_lines);
         found.push((
             ts,
             ReplayEntry {
@@ -278,43 +318,23 @@ pub(super) fn scan_disk_recordings(
     found.into_iter().map(|(_, entry)| entry).collect()
 }
 
-fn read_cast_metadata(path: &Path) -> (String, i64, u64) {
+fn read_cast_metadata(path: &Path, max_preview_lines: usize) -> (String, i64, u64, Vec<String>) {
     let fallback_name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("session")
         .to_string();
-    let Ok(file) = File::open(path) else {
-        return (fallback_name, 0, 0);
+    let Some(probe) = probe_cast_file(path) else {
+        return (fallback_name, 0, 0, Vec::new());
     };
-    let mut lines = BufReader::new(file).lines();
-    let mut host = fallback_name;
-    let mut ts = 0i64;
-    if let Some(Ok(header_line)) = lines.next()
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&header_line)
-    {
-        if let Some(title) = val.get("title").and_then(|v| v.as_str())
-            && !title.trim().is_empty()
-        {
-            host = title.trim().to_string();
-        }
-        if let Some(t) = val.get("timestamp").and_then(|v| v.as_i64()) {
-            ts = t;
-        }
-    }
-    let mut max_elapsed = 0.0_f64;
-    for line in lines.map_while(Result::ok) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line)
-            && let Some(elapsed) = val
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_f64())
-            && elapsed.is_finite()
-        {
-            max_elapsed = max_elapsed.max(elapsed);
-        }
-    }
-    (host, ts, max_elapsed.round().max(0.0) as u64)
+    let duration_secs = probe.duration_secs().round().max(0.0) as u64;
+    let host = probe.title.unwrap_or(fallback_name);
+    let preview_lines = probe
+        .preview_lines
+        .into_iter()
+        .take(max_preview_lines)
+        .collect();
+    (host, probe.timestamp, duration_secs, preview_lines)
 }
 
 fn truncate_utf8(raw: &str, max_bytes: usize) -> String {

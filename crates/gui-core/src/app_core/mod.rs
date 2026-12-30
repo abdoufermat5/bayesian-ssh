@@ -98,6 +98,8 @@ pub struct AppCore {
     pub(super) source_tx: mpsc::Sender<SourceAsyncUpdate>,
     pub(super) source_rx: Mutex<mpsc::Receiver<SourceAsyncUpdate>>,
     pub(super) last_auto_refresh_check: Instant,
+    pub(super) last_tunnel_revision: u64,
+    pub(super) last_pair_revision: u64,
 }
 
 impl AppCore {
@@ -174,6 +176,8 @@ impl AppCore {
             source_tx,
             source_rx: Mutex::new(source_rx),
             last_auto_refresh_check: Instant::now(),
+            last_tunnel_revision: 0,
+            last_pair_revision: 0,
         };
 
         let t_db = std::time::Instant::now();

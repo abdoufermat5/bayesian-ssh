@@ -19,14 +19,15 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::crypto::{
-    PairWireMessage, open_wire_message, seal_wire_message, unwrap_room_key_from_b64,
-    wrap_room_key_for_peer,
+    PairWireMessage, new_wire_cipher, open_wire_message_with_cipher, seal_wire_message_with_cipher,
+    unwrap_room_key_from_b64, wrap_room_key_for_peer,
 };
 use super::{PairClientConfig, PairClientHandle, PairConnectionStatus};
 use crate::events::CoreEvent;
 
 const DEFAULT_ROOM_TTL_SECS: u64 = 3600;
 const HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(15);
+const PAIR_OUTBOUND_CHANNEL_CAP: usize = 256;
 
 #[derive(Debug, Serialize)]
 struct CreateRoomRequest {
@@ -55,7 +56,7 @@ pub(super) struct HostCleanup {
 }
 
 pub(crate) struct ActiveTransport {
-    pub(super) tx: mpsc::UnboundedSender<PairWireMessage>,
+    pub(super) tx: mpsc::Sender<PairWireMessage>,
     pub(super) shutdown: Option<oneshot::Sender<()>>,
     pub(super) cleanup: Option<HostCleanup>,
 }
@@ -217,14 +218,15 @@ async fn run_ws_loop(handle: PairClientHandle, params: WsSessionParams) -> Resul
         .context("invalid bearer token header")?;
     req.headers_mut().insert("Authorization", auth_val);
 
+    let cipher = new_wire_cipher(&params.room_key)?;
     let (ws_stream, _) = connect_async(req)
         .await
         .context("failed to connect to Pair Ops relay WebSocket")?;
     let (mut ws_sink, mut ws_source) = ws_stream.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<PairWireMessage>();
+    let (tx, mut rx) = mpsc::channel::<PairWireMessage>(PAIR_OUTBOUND_CHANNEL_CAP);
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
-    let _ = tx.send(PairWireMessage::PeerJoined {
+    let _ = tx.try_send(PairWireMessage::PeerJoined {
         device_id: params.cfg.device_id,
         display_name: params.cfg.display_name.clone(),
         verified_pqc: true,
@@ -250,6 +252,7 @@ async fn run_ws_loop(handle: PairClientHandle, params: WsSessionParams) -> Resul
             "Connected to E2E room {room_str} ({})",
             if params.is_host { "host" } else { "peer" }
         ));
+        guard.bump_revision();
         guard.bus.clone()
     };
     bus.emit(CoreEvent::PairOpsUpdated);
@@ -262,7 +265,7 @@ async fn run_ws_loop(handle: PairClientHandle, params: WsSessionParams) -> Resul
             }
             outbound = rx.recv() => {
                 let Some(msg) = outbound else { break; };
-                if let Ok(frame) = seal_wire_message(&params.room_key, &msg)
+                if let Ok(frame) = seal_wire_message_with_cipher(&cipher, &msg)
                     && ws_sink.send(Message::Binary(frame.into())).await.is_err()
                 {
                     break;
@@ -271,13 +274,18 @@ async fn run_ws_loop(handle: PairClientHandle, params: WsSessionParams) -> Resul
             inbound = ws_source.next() => {
                 match inbound {
                     Some(Ok(Message::Binary(bin))) => {
-                        if let Ok(msg) = open_wire_message(&params.room_key, bin.as_ref()) {
-                            let mut guard = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
-                            if guard.generation == params.generation {
-                                let _ = guard.handle_wire_message(msg, Utc::now());
+                        if let Ok(msg) = open_wire_message_with_cipher(&cipher, bin.as_ref()) {
+                            let state_changed = {
+                                let mut guard = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+                                if guard.generation == params.generation {
+                                    guard.handle_wire_message_status(msg, Utc::now()).1
+                                } else {
+                                    false
+                                }
+                            };
+                            if state_changed {
+                                bus.emit(CoreEvent::PairOpsUpdated);
                             }
-                            drop(guard);
-                            bus.emit(CoreEvent::PairOpsUpdated);
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -296,6 +304,7 @@ async fn run_ws_loop(handle: PairClientHandle, params: WsSessionParams) -> Resul
         guard.transport = None;
         guard.room_id = None;
         guard.status = PairConnectionStatus::Disconnected;
+        guard.bump_revision();
     }
     drop(guard);
     bus.emit(CoreEvent::PairOpsUpdated);

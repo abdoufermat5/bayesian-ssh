@@ -9,7 +9,8 @@ pub use hyperlinks::detect_row_urls;
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use alacritty_terminal::Term;
 use alacritty_terminal::grid::Dimensions;
@@ -128,19 +129,17 @@ impl Dimensions for TermSize {
     }
 }
 
-pub(super) struct PtyHandle {
-    pub(super) master: Box<dyn MasterPty + Send>,
-    pub(super) writer: Box<dyn Write + Send>,
-    pub(super) child: Box<dyn Child + Send + Sync>,
-}
-
 /// Lightweight cache key distinguishing active theme palettes for snapshot reuse.
-pub(super) type ThemePaletteKey = (RgbaColor, RgbaColor, RgbaColor);
+pub(crate) type ThemePaletteKey = (RgbaColor, RgbaColor, RgbaColor);
 
 #[inline]
-pub(super) fn palette_cache_key(palette: &ThemePalette) -> ThemePaletteKey {
+pub(crate) fn palette_cache_key(palette: &ThemePalette) -> ThemePaletteKey {
     (palette.bg_base, palette.text_primary, palette.accent_sage)
 }
+
+pub(super) type SharedPtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+pub(super) type SharedPtyMaster = Arc<Mutex<Box<dyn MasterPty + Send>>>;
+pub(super) type SharedPtyChild = Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>;
 
 pub(super) struct SessionState {
     pub(super) id: Uuid,
@@ -155,42 +154,78 @@ pub(super) struct SessionState {
     pub(super) side_effects: Arc<Mutex<Vec<TermSideEffect>>>,
     pub(super) parser: Processor,
     pub(super) osc: OscTracker,
-    pub(super) pty: Option<PtyHandle>,
     pub(super) generation: u64,
     pub(super) cached_snapshot: Option<(u64, ThemePaletteKey, Arc<TerminalGridSnapshot>)>,
 }
 
-pub(super) struct ManagerInner {
-    pub(super) bus: EventBus,
+pub(super) struct SessionEntry {
+    pub(super) state: Mutex<SessionState>,
+    pub(super) pty_writer: Option<SharedPtyWriter>,
+    pub(super) pty_master: Option<SharedPtyMaster>,
+    pub(super) pty_child: Option<SharedPtyChild>,
+    pub(super) output_pending: AtomicBool,
+}
+
+pub(super) struct SessionRegistry {
     pub(super) order: Vec<Uuid>,
-    pub(super) sessions: HashMap<Uuid, SessionState>,
-    pub(super) recorder: LiveSessionRecorder,
-    pub(super) default_scrollback: usize,
+    pub(super) sessions: HashMap<Uuid, Arc<SessionEntry>>,
+}
+
+pub(super) struct ManagerShared {
+    pub(super) bus: EventBus,
+    pub(super) registry: RwLock<SessionRegistry>,
+    pub(super) recorder: RwLock<LiveSessionRecorder>,
+    pub(super) default_scrollback: AtomicUsize,
 }
 
 #[derive(Clone)]
 pub struct SessionManager {
-    pub(super) inner: Arc<Mutex<ManagerInner>>,
+    pub(super) inner: Arc<ManagerShared>,
 }
 
 impl SessionManager {
     pub fn new(bus: EventBus) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(ManagerInner {
+            inner: Arc::new(ManagerShared {
                 bus,
-                order: Vec::new(),
-                sessions: HashMap::new(),
-                recorder: LiveSessionRecorder::new(),
-                default_scrollback: DEFAULT_SCROLLBACK_LINES,
-            })),
+                registry: RwLock::new(SessionRegistry {
+                    order: Vec::new(),
+                    sessions: HashMap::new(),
+                }),
+                recorder: RwLock::new(LiveSessionRecorder::new()),
+                default_scrollback: AtomicUsize::new(DEFAULT_SCROLLBACK_LINES),
+            }),
         }
     }
 
     pub fn set_recorder(&self, recorder: LiveSessionRecorder) {
         let mut guard = self
             .inner
-            .lock()
+            .recorder
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.recorder = recorder;
+        *guard = recorder;
+    }
+
+    pub(super) fn get_entry(&self, id: Uuid) -> Option<Arc<SessionEntry>> {
+        self.inner
+            .registry
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sessions
+            .get(&id)
+            .cloned()
+    }
+
+    pub(super) fn recorder(&self) -> LiveSessionRecorder {
+        self.inner
+            .recorder
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(super) fn default_scrollback_lines(&self) -> usize {
+        self.inner.default_scrollback.load(Ordering::Relaxed)
     }
 }

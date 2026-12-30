@@ -4,15 +4,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
-use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::services::sftp_shared;
 use uuid::Uuid;
 
 use super::{
     RemoteSftpState, SftpInner, TransferDirection, TransferJob, TransferStatus, join_remote_path,
-    ops, sftp_runtime,
+    ops,
 };
 use crate::events::{CoreEvent, EventBus, ToastLevel};
+use crate::runtime::shared_runtime;
 
 impl RemoteSftpState {
     pub fn upload_file(&self, local: PathBuf, remote_dir: Option<String>) {
@@ -22,7 +22,7 @@ impl RemoteSftpState {
             .unwrap_or_else(|| "upload".to_string());
         let bytes_total = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
 
-        let (conn, session, bus, job_id, remote_path) = {
+        let (conn, cfg, session, bus, job_id, remote_path) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(conn) = guard.connection.clone() else {
                 let bus = guard.bus.clone();
@@ -36,15 +36,15 @@ impl RemoteSftpState {
             let base = remote_dir
                 .filter(|d| !d.trim().is_empty())
                 .unwrap_or_else(|| {
-                    if guard.snapshot.cwd.is_empty() {
+                    if guard.cwd.is_empty() {
                         ".".to_string()
                     } else {
-                        guard.snapshot.cwd.clone()
+                        guard.cwd.clone()
                     }
                 });
             let remote_path = join_remote_path(&base, &file_name);
             let job_id = Uuid::new_v4();
-            guard.snapshot.transfers.push(TransferJob {
+            guard.transfers.push(TransferJob {
                 id: job_id,
                 direction: TransferDirection::Upload,
                 local_path: local.clone(),
@@ -57,6 +57,7 @@ impl RemoteSftpState {
             guard.bump();
             (
                 conn,
+                Arc::clone(&guard.config),
                 guard.session.clone(),
                 guard.bus.clone(),
                 job_id,
@@ -65,14 +66,13 @@ impl RemoteSftpState {
         };
 
         let state = self.clone();
-        sftp_runtime().spawn(async move {
+        shared_runtime().spawn(async move {
             state
                 .inner
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .update_transfer(job_id, |j| j.status = TransferStatus::Running);
 
-            let cfg = AppConfig::load(None).unwrap_or_default();
             let result = if let Some(sftp) = session {
                 ops::stream_upload_native(
                     sftp,
@@ -111,7 +111,7 @@ impl RemoteSftpState {
             .to_string();
         let local_path = local_dir.join(&file_name);
 
-        let (conn, session, bus, job_id) = {
+        let (conn, cfg, session, bus, job_id) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(conn) = guard.connection.clone() else {
                 let bus = guard.bus.clone();
@@ -123,13 +123,12 @@ impl RemoteSftpState {
                 return;
             };
             let known_size = guard
-                .snapshot
                 .entries
                 .iter()
                 .find(|e| e.path == remote_path)
                 .map_or(0, |e| e.size);
             let job_id = Uuid::new_v4();
-            guard.snapshot.transfers.push(TransferJob {
+            guard.transfers.push(TransferJob {
                 id: job_id,
                 direction: TransferDirection::Download,
                 local_path: local_path.clone(),
@@ -140,17 +139,22 @@ impl RemoteSftpState {
                 status: TransferStatus::Pending,
             });
             guard.bump();
-            (conn, guard.session.clone(), guard.bus.clone(), job_id)
+            (
+                conn,
+                Arc::clone(&guard.config),
+                guard.session.clone(),
+                guard.bus.clone(),
+                job_id,
+            )
         };
 
         let inner = Arc::clone(&self.inner);
-        sftp_runtime().spawn(async move {
+        shared_runtime().spawn(async move {
             inner
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .update_transfer(job_id, |j| j.status = TransferStatus::Running);
 
-            let cfg = AppConfig::load(None).unwrap_or_default();
             let result = if let Some(sftp) = session {
                 ops::stream_download_native(
                     sftp,
@@ -172,12 +176,11 @@ impl RemoteSftpState {
 
     pub fn clear_completed_transfers(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let before = guard.snapshot.transfers.len();
+        let before = guard.transfers.len();
         guard
-            .snapshot
             .transfers
             .retain(|j| matches!(j.status, TransferStatus::Pending | TransferStatus::Running));
-        if guard.snapshot.transfers.len() != before {
+        if guard.transfers.len() != before {
             guard.bump();
         }
     }

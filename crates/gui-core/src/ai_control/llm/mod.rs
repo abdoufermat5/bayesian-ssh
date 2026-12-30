@@ -7,6 +7,8 @@ mod tests;
 
 pub(super) use profiles::format_profile_label;
 
+use std::sync::atomic::Ordering;
+
 use anyhow::Result;
 use bayesian_ssh::services::ai::synthesis::{
     ApiKeyStatus, LlmBackend, LlmSecretStore, backend_display_label, inspect_api_key_spec,
@@ -19,6 +21,15 @@ use super::{AiControlPlane, AiSynthesisState};
 use crate::events::CoreEvent;
 
 impl AiControlPlane {
+    /// Lock-free monotonic revision counter bumped on every `AiSynthesisState` mutation.
+    pub fn synthesis_revision(&self) -> u64 {
+        self.synthesis_rev.load(Ordering::Acquire)
+    }
+
+    pub(super) fn bump_synthesis_revision(&self) {
+        self.synthesis_rev.fetch_add(1, Ordering::Release);
+    }
+
     /// Returns a snapshot of async LLM synthesis / diagnosis / connectivity test state.
     pub fn synthesis_state(&self) -> AiSynthesisState {
         self.synthesis
@@ -33,6 +44,7 @@ impl AiControlPlane {
             guard.diagnosis_gen = guard.diagnosis_gen.wrapping_add(1);
             guard.latest_diagnosis = None;
             guard.diagnosis_busy = false;
+            self.bump_synthesis_revision();
         }
     }
 
@@ -41,6 +53,7 @@ impl AiControlPlane {
         if let Ok(mut guard) = self.synthesis.lock() {
             guard.synth_gen = guard.synth_gen.wrapping_add(1);
             guard.synth_busy = false;
+            self.bump_synthesis_revision();
         }
         self.bus.emit(CoreEvent::AiControlUpdated);
     }
@@ -50,6 +63,7 @@ impl AiControlPlane {
         if let Ok(mut guard) = self.synthesis.lock() {
             guard.models_gen = guard.models_gen.wrapping_add(1);
             guard.models_busy = false;
+            self.bump_synthesis_revision();
         }
         self.bus.emit(CoreEvent::AiControlUpdated);
     }

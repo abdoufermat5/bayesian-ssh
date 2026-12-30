@@ -11,6 +11,7 @@ mod tests;
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use alacritty_terminal::Term;
 use alacritty_terminal::event::VoidListener;
@@ -27,9 +28,12 @@ use serde::{Deserialize, Serialize};
 
 use self::colors::resolve_color;
 pub use self::duration::probe_cast_duration;
+pub(crate) use self::duration::probe_cast_file;
 use self::duration::{extract_header_duration, sanitize_event_timestamp};
 use crate::osc::{OscEvent, OscTracker};
-use crate::terminal::{TerminalCellSnapshot, TerminalGridSnapshot};
+use crate::terminal::{
+    TerminalCellSnapshot, TerminalGridSnapshot, ThemePaletteKey, palette_cache_key,
+};
 use crate::theme::ThemePalette;
 
 const DEFAULT_COLS: usize = 80;
@@ -84,6 +88,8 @@ pub struct ReplayPlayer {
     markers: Vec<ReplayMarker>,
     term: Term<VoidListener>,
     parser: Processor,
+    generation: u64,
+    cached_snapshot: Option<(u64, ThemePaletteKey, Arc<TerminalGridSnapshot>)>,
 }
 
 impl Default for ReplayPlayer {
@@ -110,6 +116,8 @@ impl ReplayPlayer {
             markers: Vec::new(),
             term: Term::new(Config::default(), &size, VoidListener),
             parser: Processor::new(),
+            generation: 0,
+            cached_snapshot: None,
         }
     }
 
@@ -256,6 +264,25 @@ impl ReplayPlayer {
         &self.markers
     }
 
+    /// Monotonic counter incremented on load, seek, reset, and whenever `step()` applies frames.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns a generation- and palette-cached shared grid snapshot (`O(1)` `Arc::clone` on idle ticks).
+    pub fn snapshot_grid_cached(&mut self, palette: &ThemePalette) -> Arc<TerminalGridSnapshot> {
+        let key = palette_cache_key(palette);
+        if let Some((cached_gen, cached_key, ref snap)) = self.cached_snapshot
+            && cached_gen == self.generation
+            && cached_key == key
+        {
+            return Arc::clone(snap);
+        }
+        let snap = Arc::new(self.snapshot_grid(palette));
+        self.cached_snapshot = Some((self.generation, key, Arc::clone(&snap)));
+        snap
+    }
+
     /// Resets the virtual terminal to header dimensions and replays frames up to `fraction`.
     pub fn seek(&mut self, fraction: f32) {
         if !self.loaded {
@@ -376,15 +403,22 @@ impl ReplayPlayer {
         self.parser = Processor::new();
         self.current_time_secs = 0.0;
         self.next_frame_idx = 0;
+        self.generation = self.generation.wrapping_add(1);
+        self.cached_snapshot = None;
     }
 
     fn advance_frames_up_to(&mut self, target_time: f64) {
+        let before = self.next_frame_idx;
         while self.next_frame_idx < self.frames.len()
             && self.frames[self.next_frame_idx].timestamp_secs <= target_time
         {
             let bytes = self.frames[self.next_frame_idx].data.as_bytes();
             self.parser.advance(&mut self.term, bytes);
             self.next_frame_idx += 1;
+        }
+        if self.next_frame_idx > before {
+            self.generation = self.generation.wrapping_add(1);
+            self.cached_snapshot = None;
         }
     }
 }

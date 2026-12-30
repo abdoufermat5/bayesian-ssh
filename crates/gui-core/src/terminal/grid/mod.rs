@@ -3,6 +3,7 @@ mod search;
 mod snapshot;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use anyhow::{Result, anyhow};
@@ -12,50 +13,78 @@ use uuid::Uuid;
 
 use self::color::mode_flags_from_term_mode;
 use super::listener::TermSideEffect;
-use super::{GridPoint, SessionManager, TermSize, TerminalModeFlags, TerminalSessionSummary};
+use super::{
+    GridPoint, SessionEntry, SessionManager, SessionState, TermSize, TerminalModeFlags,
+    TerminalSessionSummary,
+};
 use crate::events::CoreEvent;
 use crate::osc::OscEvent;
 
 const BRACKETED_PASTE_START: &str = "\x1b[200~";
 const BRACKETED_PASTE_END: &str = "\x1b[201~";
 
+fn summary_from_state(s: &SessionState) -> TerminalSessionSummary {
+    TerminalSessionSummary {
+        id: s.id,
+        title: s.title.clone(),
+        host_uri: s.host_uri.clone(),
+        workspace: s.workspace.clone(),
+        pqc: s.pqc.clone(),
+        cwd: s.osc.cwd().map(ToOwned::to_owned),
+        progress: *s.osc.progress(),
+        is_prod: s.is_prod,
+        popped_out: s.popped_out,
+        mux_attached: s.mux_attached,
+        last_error_block: s.osc.last_error_block().cloned(),
+    }
+}
+
 impl SessionManager {
     pub fn feed_output(&self, id: Uuid, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        let (bus, recorder, finished_blocks, side_effects_arc) = {
-            let mut guard = self
-                .inner
+        let Some(entry) = self.get_entry(id) else {
+            return;
+        };
+
+        let (finished_blocks, side_effects, should_emit_output) = {
+            let mut guard = entry
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let bus = guard.bus.clone();
-            let recorder = guard.recorder.clone();
+            let session = &mut *guard;
             let mut finished = Vec::new();
-            let side_effects_arc = if let Some(session) = guard.sessions.get_mut(&id) {
-                for ev in session.osc.feed_bytes(bytes) {
-                    if let OscEvent::CommandFinished(block) = ev {
-                        finished.push(block);
-                    }
+            for ev in session.osc.feed_bytes(bytes) {
+                if let OscEvent::CommandFinished(block) = ev {
+                    finished.push(block);
                 }
-                session.parser.advance(&mut session.term, bytes);
-                session.generation = session.generation.wrapping_add(1);
-                session.cached_snapshot = None;
-                Arc::clone(&session.side_effects)
-            } else {
-                return;
+            }
+            session.parser.advance(&mut session.term, bytes);
+            session.generation = session.generation.wrapping_add(1);
+            session.cached_snapshot = None;
+
+            let effects = {
+                let mut queue = session
+                    .side_effects
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                std::mem::take(&mut *queue)
             };
-            (bus, recorder, finished, side_effects_arc)
+            // Apply title updates within the same per-session lock acquisition.
+            for effect in &effects {
+                if let TermSideEffect::Title(title) = effect
+                    && !title.is_empty()
+                {
+                    session.title.clone_from(title);
+                }
+            }
+            let should_emit = !entry.output_pending.swap(true, Ordering::AcqRel);
+            (finished, effects, should_emit)
         };
 
-        let side_effects = {
-            let mut queue = side_effects_arc
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::mem::take(&mut *queue)
-        };
-
-        recorder.record_output(id, bytes);
+        let bus = &self.inner.bus;
+        self.recorder().record_output(id, bytes);
 
         for effect in side_effects {
             match effect {
@@ -72,15 +101,6 @@ impl SessionManager {
                     bus.emit(CoreEvent::TerminalClipboardReadRequest { session_id: id });
                 }
                 TermSideEffect::Title(title) => {
-                    if !title.is_empty() {
-                        let mut guard = self
-                            .inner
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let Some(session) = guard.sessions.get_mut(&id) {
-                            session.title = title.clone();
-                        }
-                    }
                     bus.emit(CoreEvent::TerminalTitleChanged {
                         session_id: id,
                         title,
@@ -92,11 +112,13 @@ impl SessionManager {
             }
         }
 
-        // Emit dirty-signal without cloning raw PTY byte buffers on every read chunk.
-        bus.emit(CoreEvent::SessionOutput {
-            session_id: id,
-            bytes: Vec::new(),
-        });
+        // Coalesce burst dirty-signals while a prior SessionOutput notification is still pending.
+        if should_emit_output {
+            bus.emit(CoreEvent::SessionOutput {
+                session_id: id,
+                bytes: Vec::new(),
+            });
+        }
         for block in finished_blocks {
             bus.emit(CoreEvent::CommandFinished {
                 session_id: id,
@@ -108,22 +130,27 @@ impl SessionManager {
     pub fn resize(&self, id: Uuid, cols: u16, rows: u16) -> Result<()> {
         let safe_cols = cols.max(10);
         let safe_rows = rows.max(2);
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = guard
-            .sessions
-            .get_mut(&id)
+        let entry = self
+            .get_entry(id)
             .ok_or_else(|| anyhow!("session {id} not found"))?;
-        session.term.resize(TermSize {
-            columns: safe_cols as usize,
-            screen_lines: safe_rows as usize,
-        });
-        session.generation = session.generation.wrapping_add(1);
-        session.cached_snapshot = None;
-        if let Some(pty) = session.pty.as_ref() {
-            pty.master.resize(PtySize {
+        {
+            let mut guard = entry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let session = &mut *guard;
+            session.term.resize(TermSize {
+                columns: safe_cols as usize,
+                screen_lines: safe_rows as usize,
+            });
+            session.generation = session.generation.wrapping_add(1);
+            session.cached_snapshot = None;
+        }
+        if let Some(ref pty_master) = entry.pty_master {
+            let master = pty_master
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            master.resize(PtySize {
                 rows: safe_rows,
                 cols: safe_cols,
                 pixel_width: 0,
@@ -134,15 +161,38 @@ impl SessionManager {
     }
 
     pub fn mode_flags(&self, id: Uuid) -> TerminalModeFlags {
-        let guard = self
-            .inner
+        let Some(entry) = self.get_entry(id) else {
+            return TerminalModeFlags::default();
+        };
+        let session = entry
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .sessions
-            .get(&id)
-            .map(|s| mode_flags_from_term_mode(*s.term.mode()))
-            .unwrap_or_default()
+        mode_flags_from_term_mode(*session.term.mode())
+    }
+
+    /// Reads the current scrollback display offset without cloning or snapshotting the grid.
+    pub fn display_offset(&self, id: Uuid) -> usize {
+        let Some(entry) = self.get_entry(id) else {
+            return 0;
+        };
+        entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .term
+            .grid()
+            .display_offset()
+    }
+
+    /// Returns metadata for a single session without locking or cloning all sessions.
+    pub fn session_summary(&self, id: Uuid) -> Option<TerminalSessionSummary> {
+        let entry = self.get_entry(id)?;
+        let session = entry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(summary_from_state(&session))
     }
 
     pub fn scroll_display(&self, id: Uuid, delta_lines: i32) {
@@ -158,14 +208,15 @@ impl SessionManager {
     }
 
     pub fn scroll_to_offset(&self, id: Uuid, offset: usize) {
-        let bus = {
-            let mut guard = self
-                .inner
+        let Some(entry) = self.get_entry(id) else {
+            return;
+        };
+        let should_emit = {
+            let mut guard = entry
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(session) = guard.sessions.get_mut(&id) else {
-                return;
-            };
+            let session = &mut *guard;
             let current = session.term.grid().display_offset();
             let target = offset.min(session.term.grid().history_size());
             if target == current {
@@ -175,23 +226,25 @@ impl SessionManager {
             session.term.scroll_display(Scroll::Delta(delta));
             session.generation = session.generation.wrapping_add(1);
             session.cached_snapshot = None;
-            guard.bus.clone()
+            !entry.output_pending.swap(true, Ordering::AcqRel)
         };
-        bus.emit(CoreEvent::SessionOutput {
-            session_id: id,
-            bytes: Vec::new(),
-        });
+        if should_emit {
+            self.inner.bus.emit(CoreEvent::SessionOutput {
+                session_id: id,
+                bytes: Vec::new(),
+            });
+        }
     }
 
     pub fn scroll_to_line(&self, id: Uuid, line: i32) {
+        let Some(entry) = self.get_entry(id) else {
+            return;
+        };
         let target_offset = {
-            let guard = self
-                .inner
+            let session = entry
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(session) = guard.sessions.get(&id) else {
-                return;
-            };
             let grid = session.term.grid();
             let cur_offset = grid.display_offset() as i32;
             let rows_i32 = grid.screen_lines() as i32;
@@ -206,34 +259,38 @@ impl SessionManager {
     }
 
     pub fn clear_scrollback(&self, id: Uuid) {
-        let bus = {
-            let mut guard = self
-                .inner
+        let Some(entry) = self.get_entry(id) else {
+            return;
+        };
+        let should_emit = {
+            let mut guard = entry
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(session) = guard.sessions.get_mut(&id) else {
-                return;
-            };
+            let session = &mut *guard;
             session.term.grid_mut().clear_history();
             session.generation = session.generation.wrapping_add(1);
             session.cached_snapshot = None;
-            guard.bus.clone()
+            !entry.output_pending.swap(true, Ordering::AcqRel)
         };
-        bus.emit(CoreEvent::SessionOutput {
-            session_id: id,
-            bytes: Vec::new(),
-        });
+        if should_emit {
+            self.inner.bus.emit(CoreEvent::SessionOutput {
+                session_id: id,
+                bytes: Vec::new(),
+            });
+        }
     }
 
     fn apply_scroll(&self, id: Uuid, scroll: Scroll, always_emit: bool) {
-        let bus = {
-            let mut guard = self
-                .inner
+        let Some(entry) = self.get_entry(id) else {
+            return;
+        };
+        let should_emit = {
+            let mut guard = entry
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(session) = guard.sessions.get_mut(&id) else {
-                return;
-            };
+            let session = &mut *guard;
             let prev = session.term.grid().display_offset();
             session.term.scroll_display(scroll);
             let next = session.term.grid().display_offset();
@@ -242,29 +299,31 @@ impl SessionManager {
             }
             session.generation = session.generation.wrapping_add(1);
             session.cached_snapshot = None;
-            guard.bus.clone()
+            !entry.output_pending.swap(true, Ordering::AcqRel)
         };
-        bus.emit(CoreEvent::SessionOutput {
-            session_id: id,
-            bytes: Vec::new(),
-        });
+        if should_emit {
+            self.inner.bus.emit(CoreEvent::SessionOutput {
+                session_id: id,
+                bytes: Vec::new(),
+            });
+        }
     }
 
     pub fn grid_dimensions(&self, id: Uuid) -> Option<(usize, usize)> {
-        let guard = self
-            .inner
+        let entry = self.get_entry(id)?;
+        let session = entry
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = guard.sessions.get(&id)?;
         Some((session.term.columns(), session.term.screen_lines()))
     }
 
     pub fn viewport_to_grid_point(&self, id: Uuid, col: usize, row: usize) -> Option<GridPoint> {
-        let guard = self
-            .inner
+        let entry = self.get_entry(id)?;
+        let session = entry
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = guard.sessions.get(&id)?;
         let grid = session.term.grid();
         let cols = grid.columns();
         let rows = grid.screen_lines();
@@ -281,11 +340,11 @@ impl SessionManager {
     }
 
     pub fn grid_point_to_viewport(&self, id: Uuid, point: GridPoint) -> Option<(usize, usize)> {
-        let guard = self
-            .inner
+        let entry = self.get_entry(id)?;
+        let session = entry
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = guard.sessions.get(&id)?;
         let grid = session.term.grid();
         let cols = grid.columns();
         let rows = grid.screen_lines();
@@ -326,60 +385,68 @@ impl SessionManager {
     }
 
     pub fn list_sessions(&self) -> Vec<TerminalSessionSummary> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .order
-            .iter()
-            .filter_map(|id| guard.sessions.get(id))
-            .map(|s| TerminalSessionSummary {
-                id: s.id,
-                title: s.title.clone(),
-                host_uri: s.host_uri.clone(),
-                workspace: s.workspace.clone(),
-                pqc: s.pqc.clone(),
-                cwd: s.osc.cwd().map(ToOwned::to_owned),
-                progress: *s.osc.progress(),
-                is_prod: s.is_prod,
-                popped_out: s.popped_out,
-                mux_attached: s.mux_attached,
-                last_error_block: s.osc.last_error_block().cloned(),
+        let entries: Vec<Arc<SessionEntry>> = {
+            let guard = self
+                .inner
+                .registry
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .order
+                .iter()
+                .filter_map(|id| guard.sessions.get(id).cloned())
+                .collect()
+        };
+        entries
+            .into_iter()
+            .map(|entry| {
+                let s = entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                summary_from_state(&s)
             })
             .collect()
     }
 
     /// Records which workspace environment spawned `id` so cross-workspace sessions stay identifiable.
     pub fn set_session_workspace(&self, id: Uuid, workspace: impl Into<String>) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(session) = guard.sessions.get_mut(&id) {
+        if let Some(entry) = self.get_entry(id) {
+            let mut guard = entry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let session = &mut *guard;
             session.workspace = workspace.into();
         }
     }
 
     /// Closes all sessions whose origin workspace differs from `active_workspace`, returning closed IDs.
     pub fn close_sessions_outside_workspace(&self, active_workspace: &str) -> Vec<Uuid> {
-        let foreign_ids: Vec<Uuid> = {
+        let candidates: Vec<(Uuid, Arc<SessionEntry>)> = {
             let guard = self
                 .inner
-                .lock()
+                .registry
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard
                 .order
                 .iter()
-                .copied()
-                .filter(|id| {
-                    guard
-                        .sessions
-                        .get(id)
-                        .is_some_and(|s| s.workspace != active_workspace)
-                })
+                .filter_map(|id| guard.sessions.get(id).cloned().map(|e| (*id, e)))
                 .collect()
         };
+        let foreign_ids: Vec<Uuid> = candidates
+            .into_iter()
+            .filter_map(|(id, entry)| {
+                let is_foreign = entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .workspace
+                    != active_workspace;
+                is_foreign.then_some(id)
+            })
+            .collect();
         for id in &foreign_ids {
             self.close_session(*id);
         }
@@ -387,11 +454,12 @@ impl SessionManager {
     }
 
     pub fn set_popped_out(&self, id: Uuid, popped: bool) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(session) = guard.sessions.get_mut(&id) {
+        if let Some(entry) = self.get_entry(id) {
+            let mut guard = entry
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let session = &mut *guard;
             session.popped_out = popped;
         }
     }

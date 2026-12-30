@@ -6,10 +6,13 @@
 //! Kerberos, or subprocess-only SSH hosts.
 
 mod ops;
+#[cfg(test)]
+mod tests;
 mod transfers;
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bayesian_ssh::config::AppConfig;
 use bayesian_ssh::models::Connection;
@@ -18,19 +21,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::events::{CoreEvent, EventBus, ToastLevel};
+use crate::runtime::shared_runtime;
 pub use ops::{format_unix_mode, join_remote_path, parent_remote_path};
-
-pub(super) fn sftp_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("bssh-sftp")
-            .build()
-            .expect("failed to initialize SFTP tokio runtime")
-    })
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSftpEntry {
@@ -79,60 +71,103 @@ pub struct RemoteSftpSnapshot {
     pub transfers: Vec<TransferJob>,
 }
 
-struct SftpInner {
-    bus: EventBus,
-    revision: u64,
-    generation: u64,
-    snapshot: RemoteSftpSnapshot,
-    connection: Option<Connection>,
-    session: Option<Arc<dyn SftpSession>>,
+pub(super) struct SftpInner {
+    pub(super) bus: EventBus,
+    pub(super) revision: Arc<AtomicU64>,
+    pub(super) generation: u64,
+    pub(super) connected_host_id: Option<Uuid>,
+    pub(super) connected_label: Option<String>,
+    pub(super) cwd: String,
+    pub(super) entries: Arc<Vec<RemoteSftpEntry>>,
+    pub(super) loading: bool,
+    pub(super) last_error: Option<String>,
+    pub(super) transfers: Vec<TransferJob>,
+    pub(super) connection: Option<Connection>,
+    pub(super) config: Arc<AppConfig>,
+    pub(super) session: Option<Arc<dyn SftpSession>>,
 }
 
 impl SftpInner {
-    fn bump(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
+    pub(super) fn bump(&mut self) {
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
-    fn update_transfer(&mut self, id: Uuid, f: impl FnOnce(&mut TransferJob)) {
-        if let Some(job) = self.snapshot.transfers.iter_mut().find(|j| j.id == id) {
+    pub(super) fn update_transfer(&mut self, id: Uuid, f: impl FnOnce(&mut TransferJob)) {
+        if let Some(job) = self.transfers.iter_mut().find(|j| j.id == id) {
             f(job);
             self.bump();
+        }
+    }
+
+    pub(super) fn update_transfer_silent(&mut self, id: Uuid, f: impl FnOnce(&mut TransferJob)) {
+        if let Some(job) = self.transfers.iter_mut().find(|j| j.id == id) {
+            f(job);
         }
     }
 }
 
 #[derive(Clone)]
 pub struct RemoteSftpState {
-    inner: Arc<Mutex<SftpInner>>,
+    pub(super) inner: Arc<Mutex<SftpInner>>,
+    revision: Arc<AtomicU64>,
 }
 
 impl RemoteSftpState {
     pub fn new(bus: EventBus) -> Self {
+        let revision = Arc::new(AtomicU64::new(0));
         Self {
             inner: Arc::new(Mutex::new(SftpInner {
                 bus,
-                revision: 0,
+                revision: Arc::clone(&revision),
                 generation: 0,
-                snapshot: RemoteSftpSnapshot::default(),
+                connected_host_id: None,
+                connected_label: None,
+                cwd: String::new(),
+                entries: Arc::new(Vec::new()),
+                loading: false,
+                last_error: None,
+                transfers: Vec::new(),
                 connection: None,
+                config: Arc::new(AppConfig::default()),
                 session: None,
             })),
+            revision,
         }
     }
 
     pub fn snapshot(&self) -> RemoteSftpSnapshot {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .snapshot
-            .clone()
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        RemoteSftpSnapshot {
+            connected_host_id: guard.connected_host_id,
+            connected_label: guard.connected_label.clone(),
+            cwd: guard.cwd.clone(),
+            entries: (*guard.entries).clone(),
+            loading: guard.loading,
+            last_error: guard.last_error.clone(),
+            transfers: guard.transfers.clone(),
+        }
     }
 
+    /// Returns shared read-only directory entries (`O(1)` `Arc::clone`, zero entry clones).
+    pub fn entries_shared(&self) -> Arc<Vec<RemoteSftpEntry>> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(&guard.entries)
+    }
+
+    /// Returns `true` while a directory listing or any upload/download transfer is active,
+    /// without cloning `RemoteSftpSnapshot`.
+    pub fn is_active(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.loading
+            || guard
+                .transfers
+                .iter()
+                .any(|t| matches!(t.status, TransferStatus::Pending | TransferStatus::Running))
+    }
+
+    /// Lock-free monotonic revision counter bumped on directory/status/throttled transfer updates.
     pub fn revision(&self) -> u64 {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .revision
+        self.revision.load(Ordering::Acquire)
     }
 
     pub fn connect(&self, conn: Connection) {
@@ -142,19 +177,23 @@ impl RemoteSftpState {
             guard.generation = guard.generation.wrapping_add(1);
             guard.connection = Some(conn.clone());
             guard.session = None;
-            guard.snapshot.connected_host_id = Some(conn.id);
-            guard.snapshot.connected_label = Some(label.clone());
-            guard.snapshot.cwd = "~".to_string();
-            guard.snapshot.entries.clear();
-            guard.snapshot.loading = true;
-            guard.snapshot.last_error = None;
+            guard.connected_host_id = Some(conn.id);
+            guard.connected_label = Some(label.clone());
+            guard.cwd = "~".to_string();
+            guard.entries = Arc::new(Vec::new());
+            guard.loading = true;
+            guard.last_error = None;
             guard.bump();
             (guard.generation, guard.bus.clone())
         };
 
         let inner = Arc::clone(&self.inner);
-        sftp_runtime().spawn(async move {
-            let cfg = AppConfig::load(None).unwrap_or_default();
+        shared_runtime().spawn(async move {
+            let cfg = Arc::new(
+                tokio::task::spawn_blocking(|| AppConfig::load(None).unwrap_or_default())
+                    .await
+                    .unwrap_or_default(),
+            );
             let native_session = ops::open_native_sftp(&conn, &cfg).await.ok();
             let initial_path = if native_session.is_some() { "~" } else { "." };
 
@@ -166,13 +205,14 @@ impl RemoteSftpState {
             if guard.generation != generation {
                 return;
             }
-            guard.snapshot.loading = false;
+            guard.config = cfg;
+            guard.loading = false;
             match list_result {
                 Ok(entries) => {
                     guard.session = native_session;
-                    guard.snapshot.cwd = initial_path.to_string();
-                    guard.snapshot.entries = entries;
-                    guard.snapshot.last_error = None;
+                    guard.cwd = initial_path.to_string();
+                    guard.entries = Arc::new(entries);
+                    guard.last_error = None;
                     guard.bump();
                     drop(guard);
                     bus.emit(CoreEvent::Toast {
@@ -182,7 +222,7 @@ impl RemoteSftpState {
                 }
                 Err(err) => {
                     let msg = format!("SFTP connect failed ({label}): {err}");
-                    guard.snapshot.last_error = Some(msg.clone());
+                    guard.last_error = Some(msg.clone());
                     guard.bump();
                     drop(guard);
                     bus.emit(CoreEvent::Toast {
@@ -199,12 +239,12 @@ impl RemoteSftpState {
         guard.generation = guard.generation.wrapping_add(1);
         guard.connection = None;
         guard.session = None;
-        guard.snapshot.connected_host_id = None;
-        guard.snapshot.connected_label = None;
-        guard.snapshot.cwd.clear();
-        guard.snapshot.entries.clear();
-        guard.snapshot.loading = false;
-        guard.snapshot.last_error = None;
+        guard.connected_host_id = None;
+        guard.connected_label = None;
+        guard.cwd.clear();
+        guard.entries = Arc::new(Vec::new());
+        guard.loading = false;
+        guard.last_error = None;
         guard.bump();
     }
 
@@ -216,27 +256,27 @@ impl RemoteSftpState {
             raw_path
         };
 
-        let (generation, conn, session, bus) = {
+        let (generation, conn, cfg, session, bus) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(conn) = guard.connection.clone() else {
-                guard.snapshot.last_error = Some("Not connected to a remote host".to_string());
+                guard.last_error = Some("Not connected to a remote host".to_string());
                 guard.bump();
                 return;
             };
-            guard.snapshot.loading = true;
-            guard.snapshot.last_error = None;
+            guard.loading = true;
+            guard.last_error = None;
             guard.bump();
             (
                 guard.generation,
                 conn,
+                Arc::clone(&guard.config),
                 guard.session.clone(),
                 guard.bus.clone(),
             )
         };
 
         let inner = Arc::clone(&self.inner);
-        sftp_runtime().spawn(async move {
-            let cfg = AppConfig::load(None).unwrap_or_default();
+        shared_runtime().spawn(async move {
             let result =
                 ops::list_entries_with_fallback(session.as_ref(), &cfg, &conn, &target).await;
 
@@ -244,17 +284,17 @@ impl RemoteSftpState {
             if guard.generation != generation {
                 return;
             }
-            guard.snapshot.loading = false;
+            guard.loading = false;
             match result {
                 Ok(entries) => {
-                    guard.snapshot.cwd = target;
-                    guard.snapshot.entries = entries;
-                    guard.snapshot.last_error = None;
+                    guard.cwd = target;
+                    guard.entries = Arc::new(entries);
+                    guard.last_error = None;
                     guard.bump();
                 }
                 Err(err) => {
                     let msg = format!("SFTP list failed: {err}");
-                    guard.snapshot.last_error = Some(msg.clone());
+                    guard.last_error = Some(msg.clone());
                     guard.bump();
                     drop(guard);
                     bus.emit(CoreEvent::Toast {
@@ -276,7 +316,7 @@ impl RemoteSftpState {
             if guard.connection.is_none() {
                 return;
             }
-            guard.snapshot.cwd.clone()
+            guard.cwd.clone()
         };
         self.list_dir(parent_remote_path(&current));
     }
@@ -287,33 +327,38 @@ impl RemoteSftpState {
             if guard.connection.is_none() {
                 return;
             }
-            if guard.snapshot.cwd.is_empty() {
+            if guard.cwd.is_empty() {
                 ".".to_string()
             } else {
-                guard.snapshot.cwd.clone()
+                guard.cwd.clone()
             }
         };
         self.list_dir(current);
     }
 
     pub fn mkdir(&self, name: String) {
-        let (conn, session, bus, target) = {
+        let (conn, cfg, session, bus, target) = {
             let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(conn) = guard.connection.clone() else {
                 return;
             };
-            let base = if guard.snapshot.cwd.is_empty() {
+            let base = if guard.cwd.is_empty() {
                 "."
             } else {
-                &guard.snapshot.cwd
+                &guard.cwd
             };
             let target = join_remote_path(base, name.trim());
-            (conn, guard.session.clone(), guard.bus.clone(), target)
+            (
+                conn,
+                Arc::clone(&guard.config),
+                guard.session.clone(),
+                guard.bus.clone(),
+                target,
+            )
         };
 
         let state = self.clone();
-        sftp_runtime().spawn(async move {
-            let cfg = AppConfig::load(None).unwrap_or_default();
+        shared_runtime().spawn(async move {
             match ops::mkdir_with_fallback(session.as_ref(), &cfg, &conn, &target).await {
                 Ok(()) => {
                     bus.emit(CoreEvent::Toast {
@@ -331,23 +376,27 @@ impl RemoteSftpState {
     }
 
     pub fn delete(&self, remote_path: String) {
-        let (conn, session, bus, is_dir) = {
+        let (conn, cfg, session, bus, is_dir) = {
             let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(conn) = guard.connection.clone() else {
                 return;
             };
             let is_dir = guard
-                .snapshot
                 .entries
                 .iter()
                 .find(|e| e.path == remote_path)
                 .is_some_and(|e| e.is_dir);
-            (conn, guard.session.clone(), guard.bus.clone(), is_dir)
+            (
+                conn,
+                Arc::clone(&guard.config),
+                guard.session.clone(),
+                guard.bus.clone(),
+                is_dir,
+            )
         };
 
         let state = self.clone();
-        sftp_runtime().spawn(async move {
-            let cfg = AppConfig::load(None).unwrap_or_default();
+        shared_runtime().spawn(async move {
             match ops::delete_with_fallback(session.as_ref(), &cfg, &conn, &remote_path, is_dir)
                 .await
             {
@@ -387,17 +436,21 @@ impl RemoteSftpState {
             return;
         }
 
-        let (conn, session, bus) = {
+        let (conn, cfg, session, bus) = {
             let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let Some(conn) = guard.connection.clone() else {
                 return;
             };
-            (conn, guard.session.clone(), guard.bus.clone())
+            (
+                conn,
+                Arc::clone(&guard.config),
+                guard.session.clone(),
+                guard.bus.clone(),
+            )
         };
 
         let state = self.clone();
-        sftp_runtime().spawn(async move {
-            let cfg = AppConfig::load(None).unwrap_or_default();
+        shared_runtime().spawn(async move {
             match ops::rename_with_fallback(session.as_ref(), &cfg, &conn, &valid_from, &valid_to)
                 .await
             {
@@ -414,73 +467,5 @@ impl RemoteSftpState {
                 }),
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn joins_and_normalizes_remote_paths() {
-        assert_eq!(join_remote_path("/", "etc"), "/etc");
-        assert_eq!(join_remote_path("/var/log/", "syslog"), "/var/log/syslog");
-        assert_eq!(join_remote_path("~", "notes.txt"), "~/notes.txt");
-        assert_eq!(join_remote_path(".", "file.rs"), "file.rs");
-        assert_eq!(parent_remote_path("/var/log/nginx/"), "/var/log");
-        assert_eq!(parent_remote_path("/var"), "/");
-        assert_eq!(parent_remote_path("/"), "/");
-        assert_eq!(parent_remote_path("~/app/src"), "~/app");
-        assert_eq!(parent_remote_path("~/app"), "~");
-    }
-
-    #[test]
-    fn formats_unix_permissions() {
-        assert_eq!(format_unix_mode(0o755, true, false), "drwxr-xr-x");
-        assert_eq!(format_unix_mode(0o644, false, false), "-rw-r--r--");
-        assert_eq!(format_unix_mode(0o777, false, true), "lrwxrwxrwx");
-    }
-
-    #[test]
-    fn snapshot_transitions_and_transfer_cleanup() {
-        let state = RemoteSftpState::new(EventBus::new());
-        assert_eq!(state.revision(), 0);
-        assert!(state.snapshot().connected_host_id.is_none());
-
-        let completed_id = Uuid::new_v4();
-        let running_id = Uuid::new_v4();
-        {
-            let mut guard = state.inner.lock().unwrap();
-            guard.snapshot.transfers.push(TransferJob {
-                id: completed_id,
-                direction: TransferDirection::Upload,
-                local_path: PathBuf::from("/tmp/a.txt"),
-                remote_path: "/home/u/a.txt".to_string(),
-                file_name: "a.txt".to_string(),
-                bytes_done: 100,
-                bytes_total: 100,
-                status: TransferStatus::Completed,
-            });
-            guard.snapshot.transfers.push(TransferJob {
-                id: running_id,
-                direction: TransferDirection::Download,
-                local_path: PathBuf::from("/tmp/b.txt"),
-                remote_path: "/home/u/b.txt".to_string(),
-                file_name: "b.txt".to_string(),
-                bytes_done: 40,
-                bytes_total: 100,
-                status: TransferStatus::Running,
-            });
-            guard.update_transfer(running_id, |j| j.bytes_done = 75);
-        }
-
-        assert_eq!(state.snapshot().transfers[1].bytes_done, 75);
-        state.clear_completed_transfers();
-        let snap = state.snapshot();
-        assert_eq!(snap.transfers.len(), 1);
-        assert_eq!(snap.transfers[0].id, running_id);
-
-        state.disconnect();
-        assert!(state.snapshot().cwd.is_empty());
     }
 }

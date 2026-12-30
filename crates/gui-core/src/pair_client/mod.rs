@@ -6,6 +6,8 @@
 //! wire frame is authenticated and encrypted with AES-256-GCM.
 
 mod crypto;
+#[cfg(test)]
+mod tests;
 mod transport;
 
 pub use crypto::{
@@ -13,32 +15,20 @@ pub use crypto::{
     wrap_room_key_for_peer,
 };
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bayesian_ssh::services::pqc::envelope::{HybridRecipientKeypair, HybridRecipientPublicKey};
 use chrono::{DateTime, Duration, Utc};
+use tokio::sync::mpsc::error::TrySendError;
 use uuid::Uuid;
 
 use self::transport::{ActiveTransport, delete_room_http, run_host_flow, run_join_flow};
 use crate::events::{CoreEvent, EventBus, ToastLevel};
 use crate::pair_ops::{PairPeer, PeerRole};
+use crate::runtime::shared_runtime;
 
 const MAX_AUDIT_EVENTS: usize = 200;
-
-static PAIR_RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
-
-fn pair_runtime() -> Option<&'static tokio::runtime::Runtime> {
-    PAIR_RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .thread_name("bssh-pair-client")
-                .build()
-                .ok()
-        })
-        .as_ref()
-}
 
 /// Live connection status for the Pair Ops relay client.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -71,9 +61,14 @@ pub(super) struct PairClientInner {
     pub(super) audit_events: Vec<String>,
     pub(super) transport: Option<ActiveTransport>,
     pub(super) generation: u64,
+    pub(super) revision: Arc<AtomicU64>,
 }
 
 impl PairClientInner {
+    pub(super) fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
     pub(super) fn append_audit(&mut self, msg: impl Into<String>) {
         let line = format!("[{}] {}", Utc::now().format("%H:%M:%S"), msg.into());
         self.audit_events.push(line);
@@ -88,6 +83,7 @@ impl PairClientInner {
             existing.display_name = display_name;
             existing.verified_pqc = verified_pqc;
             existing.role = PeerRole::ReadOnly;
+            self.bump_revision();
             return;
         }
         self.peers.push(PairPeer {
@@ -97,6 +93,7 @@ impl PairClientInner {
             verified_pqc,
         });
         self.append_audit(format!("Peer '{display_name}' joined as ReadOnly"));
+        self.bump_revision();
     }
 
     fn apply_grant(&mut self, device_id: Uuid, expires_at: DateTime<Utc>) -> bool {
@@ -109,6 +106,7 @@ impl PairClientInner {
             "Granted CoPilot input to '{name}' until {}",
             expires_at.format("%H:%M:%S UTC")
         ));
+        self.bump_revision();
         true
     }
 
@@ -123,6 +121,7 @@ impl PairClientInner {
         self.append_audit(format!(
             "Revoked all CoPilot input grants ({revoked} reset to ReadOnly)"
         ));
+        self.bump_revision();
         revoked
     }
 
@@ -136,13 +135,13 @@ impl PairClientInner {
             })
     }
 
-    /// Processes a decrypted wire message, enforcing ReadOnly default, timed CoPilot grants,
-    /// and instant revocation. Returns accepted peer input bytes when authorized.
-    pub(super) fn handle_wire_message(
+    /// Processes a decrypted wire message, returning `(accepted_bytes, state_changed)`.
+    /// High-frequency `TerminalOutput` frames do not flip `state_changed` or bump revision.
+    pub(super) fn handle_wire_message_status(
         &mut self,
         msg: PairWireMessage,
         now: DateTime<Utc>,
-    ) -> Option<Vec<u8>> {
+    ) -> (Option<Vec<u8>>, bool) {
         match msg {
             PairWireMessage::PeerJoined {
                 device_id,
@@ -150,31 +149,41 @@ impl PairClientInner {
                 verified_pqc,
             } => {
                 self.register_peer(device_id, display_name, verified_pqc);
-                None
+                (None, true)
             }
             PairWireMessage::GrantInput {
                 device_id,
                 expires_at,
             } => {
-                self.apply_grant(device_id, expires_at);
-                None
+                let changed = self.apply_grant(device_id, expires_at);
+                (None, changed)
             }
             PairWireMessage::RevokeAllInput => {
                 self.apply_revoke_all();
-                None
+                (None, true)
             }
             PairWireMessage::PeerInput { device_id, data } => {
                 if self.can_peer_write_at(device_id, now) {
-                    Some(data)
+                    (Some(data), false)
                 } else {
                     self.append_audit(format!(
                         "Rejected unauthorized PeerInput from {device_id} (ReadOnly or expired)"
                     ));
-                    None
+                    self.bump_revision();
+                    (None, true)
                 }
             }
-            PairWireMessage::TerminalOutput { data } => Some(data),
+            PairWireMessage::TerminalOutput { data } => (Some(data), false),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn handle_wire_message(
+        &mut self,
+        msg: PairWireMessage,
+        now: DateTime<Utc>,
+    ) -> Option<Vec<u8>> {
+        self.handle_wire_message_status(msg, now).0
     }
 }
 
@@ -182,10 +191,12 @@ impl PairClientInner {
 #[derive(Clone)]
 pub struct PairClientHandle {
     pub(super) inner: Arc<Mutex<PairClientInner>>,
+    revision: Arc<AtomicU64>,
 }
 
 impl PairClientHandle {
     pub fn new(bus: EventBus) -> Self {
+        let revision = Arc::new(AtomicU64::new(0));
         Self {
             inner: Arc::new(Mutex::new(PairClientInner {
                 bus,
@@ -195,8 +206,15 @@ impl PairClientHandle {
                 audit_events: Vec::new(),
                 transport: None,
                 generation: 0,
+                revision: Arc::clone(&revision),
             })),
+            revision,
         }
+    }
+
+    /// Lock-free monotonic revision counter bumped on status, peer, grant, or audit changes.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     pub fn status(&self) -> PairConnectionStatus {
@@ -237,13 +255,9 @@ impl PairClientHandle {
         peer_pubkeys: Vec<(Uuid, HybridRecipientPublicKey)>,
     ) {
         self.disconnect();
-        let Some(rt) = pair_runtime() else {
-            self.set_error("Failed to initialize Pair Ops async runtime");
-            return;
-        };
         let generation = self.begin_connecting("Creating encrypted Pair Ops room...");
         let handle = self.clone();
-        rt.spawn(async move {
+        shared_runtime().spawn(async move {
             if let Err(err) = run_host_flow(handle.clone(), generation, cfg, peer_pubkeys).await {
                 handle.fail_if_current(generation, format!("Host room failed: {err}"));
             }
@@ -257,13 +271,9 @@ impl PairClientHandle {
         local_keypair: HybridRecipientKeypair,
     ) {
         self.disconnect();
-        let Some(rt) = pair_runtime() else {
-            self.set_error("Failed to initialize Pair Ops async runtime");
-            return;
-        };
         let generation = self.begin_connecting(format!("Joining Pair Ops room {room_id}..."));
         let handle = self.clone();
-        rt.spawn(async move {
+        shared_runtime().spawn(async move {
             if let Err(err) =
                 run_join_flow(handle.clone(), generation, cfg, room_id, local_keypair).await
             {
@@ -280,36 +290,54 @@ impl PairClientHandle {
         if let Some(transport) = &guard.transport {
             let _ = transport
                 .tx
-                .send(PairWireMessage::TerminalOutput { data: bytes });
+                .try_send(PairWireMessage::TerminalOutput { data: bytes });
         }
     }
 
     pub fn grant_input(&self, peer_id: Uuid, duration: Duration) {
         let expires_at = Utc::now() + duration;
-        let bus = {
+        let (bus, fallback_send) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let mut fallback = None;
             if guard.apply_grant(peer_id, expires_at)
                 && let Some(transport) = &guard.transport
             {
-                let _ = transport.tx.send(PairWireMessage::GrantInput {
+                let msg = PairWireMessage::GrantInput {
                     device_id: peer_id,
                     expires_at,
-                });
+                };
+                if let Err(TrySendError::Full(msg)) = transport.tx.try_send(msg) {
+                    fallback = Some((transport.tx.clone(), msg));
+                }
             }
-            guard.bus.clone()
+            (guard.bus.clone(), fallback)
         };
+        if let Some((tx, msg)) = fallback_send {
+            shared_runtime().spawn(async move {
+                let _ = tx.send(msg).await;
+            });
+        }
         bus.emit(CoreEvent::PairOpsUpdated);
     }
 
     pub fn revoke_all_input(&self) {
-        let bus = {
+        let (bus, fallback_send) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.apply_revoke_all();
-            if let Some(transport) = &guard.transport {
-                let _ = transport.tx.send(PairWireMessage::RevokeAllInput);
+            let mut fallback = None;
+            if let Some(transport) = &guard.transport
+                && let Err(TrySendError::Full(msg)) =
+                    transport.tx.try_send(PairWireMessage::RevokeAllInput)
+            {
+                fallback = Some((transport.tx.clone(), msg));
             }
-            guard.bus.clone()
+            (guard.bus.clone(), fallback)
         };
+        if let Some((tx, msg)) = fallback_send {
+            shared_runtime().spawn(async move {
+                let _ = tx.send(msg).await;
+            });
+        }
         bus.emit(CoreEvent::PairOpsUpdated);
     }
 
@@ -332,12 +360,11 @@ impl PairClientHandle {
             for peer in &mut guard.peers {
                 peer.role = PeerRole::ReadOnly;
             }
+            guard.bump_revision();
             (cleanup, guard.bus.clone())
         };
-        if let Some(c) = cleanup
-            && let Some(rt) = pair_runtime()
-        {
-            rt.spawn(async move {
+        if let Some(c) = cleanup {
+            shared_runtime().spawn(async move {
                 let _ = delete_room_http(&c.http_base, c.team_id, c.room_id, &c.bearer_token).await;
             });
         }
@@ -351,25 +378,11 @@ impl PairClientHandle {
             guard.status = PairConnectionStatus::Connecting;
             guard.peers.clear();
             guard.append_audit(audit_msg);
+            guard.bump_revision();
             (guard.generation, guard.bus.clone())
         };
         bus.emit(CoreEvent::PairOpsUpdated);
         generation
-    }
-
-    fn set_error(&self, msg: impl Into<String>) {
-        let msg = msg.into();
-        let bus = {
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            guard.append_audit(msg.clone());
-            guard.status = PairConnectionStatus::Error(msg.clone());
-            guard.bus.clone()
-        };
-        bus.emit(CoreEvent::Toast {
-            level: ToastLevel::Error,
-            message: msg,
-        });
-        bus.emit(CoreEvent::PairOpsUpdated);
     }
 
     fn fail_if_current(&self, generation: u64, msg: String) {
@@ -382,6 +395,7 @@ impl PairClientHandle {
             guard.room_id = None;
             guard.append_audit(msg.clone());
             guard.status = PairConnectionStatus::Error(msg.clone());
+            guard.bump_revision();
             guard.bus.clone()
         };
         bus.emit(CoreEvent::Toast {
@@ -389,78 +403,5 @@ impl PairClientHandle {
             message: msg,
         });
         bus.emit(CoreEvent::PairOpsUpdated);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn readonly_default_timed_grant_and_instant_revoke_enforcement() {
-        let bus = EventBus::new();
-        let handle = PairClientHandle::new(bus);
-        let peer_id = Uuid::new_v4();
-        let now = Utc::now();
-
-        {
-            let mut inner = handle.inner.lock().expect("lock");
-            inner.handle_wire_message(
-                PairWireMessage::PeerJoined {
-                    device_id: peer_id,
-                    display_name: "oncall-sre".into(),
-                    verified_pqc: true,
-                },
-                now,
-            );
-            assert!(
-                inner
-                    .handle_wire_message(
-                        PairWireMessage::PeerInput {
-                            device_id: peer_id,
-                            data: b"ls\n".to_vec(),
-                        },
-                        now,
-                    )
-                    .is_none()
-            );
-
-            let expires = now + Duration::minutes(5);
-            inner.handle_wire_message(
-                PairWireMessage::GrantInput {
-                    device_id: peer_id,
-                    expires_at: expires,
-                },
-                now,
-            );
-            assert_eq!(
-                inner.handle_wire_message(
-                    PairWireMessage::PeerInput {
-                        device_id: peer_id,
-                        data: b"whoami\n".to_vec(),
-                    },
-                    now + Duration::seconds(10),
-                ),
-                Some(b"whoami\n".to_vec())
-            );
-            assert!(
-                inner
-                    .handle_wire_message(
-                        PairWireMessage::PeerInput {
-                            device_id: peer_id,
-                            data: b"id\n".to_vec(),
-                        },
-                        expires + Duration::seconds(1),
-                    )
-                    .is_none()
-            );
-
-            inner.handle_wire_message(PairWireMessage::RevokeAllInput, now);
-            assert!(!inner.can_peer_write_at(peer_id, now));
-        }
-
-        let peers = handle.peers();
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].role, PeerRole::ReadOnly);
     }
 }

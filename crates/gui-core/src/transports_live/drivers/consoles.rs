@@ -86,7 +86,7 @@ pub(super) async fn drive_ssm_pty(
     rows: u16,
     sessions: &SessionManager,
     session_id: Uuid,
-    mut ctrl_rx: mpsc::UnboundedReceiver<TransportControl>,
+    mut ctrl_rx: mpsc::Receiver<TransportControl>,
 ) -> Result<()> {
     let cloud = CloudTransport::AwsSsm {
         region: target.region.clone(),
