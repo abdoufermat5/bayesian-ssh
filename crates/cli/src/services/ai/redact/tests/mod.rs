@@ -256,6 +256,67 @@ fn basic_auth_is_left_alone() {
     assert_untouched("Authorization: Basic dXNlcjpwYXNz");
 }
 
+#[test]
+fn regex_set_prefilter_matches_every_rule_and_skips_clean_text() {
+    let set = super::patterns::PATTERNS
+        .post_vault_set
+        .as_ref()
+        .expect("post_vault_set compiles");
+    assert!(
+        !set.is_match("normal ssh output: up 42 days, load average: 0.12, 0.08, 0.04"),
+        "clean text should not trigger any post-vault regex"
+    );
+
+    let samples = [
+        (format!("key={}", fake_aws_key()), "aws-key"),
+        (
+            format!("aws_secret_access_key={}", fake_aws_secret()),
+            "aws-secret",
+        ),
+        (format!("gh={}", fake_github_token()), "github-token"),
+        (format!("gl={}", fake_gitlab_token()), "gitlab-token"),
+        (format!("sl={}", fake_slack_token()), "slack-token"),
+        (format!("st={}", fake_stripe_key()), "stripe-key"),
+        (format!("jwt={}", fake_jwt()), "jwt"),
+        (format!("Bearer {}", fake_bearer()), "bearer"),
+        (
+            "postgres://admin:S3cr3tPass!99@db.internal:5432/app".to_string(),
+            "url-credentials",
+        ),
+        ("db_password=SuperSecretValue99!".to_string(), "password"),
+    ];
+    for (sample, expected_kind) in samples {
+        assert!(
+            set.is_match(&sample),
+            "prefilter missed sample for {expected_kind}"
+        );
+        let (redacted, findings) = redact(&sample);
+        assert!(
+            redacted.contains(&marker(expected_kind)),
+            "expected {expected_kind} marker in {redacted}"
+        );
+        assert!(
+            findings.iter().any(|r| r.kind == expected_kind),
+            "expected finding {expected_kind} in {findings:?}"
+        );
+    }
+
+    // Single-pass vault replacement handles repeated occurrences cleanly.
+    let vault_redactor = SecretRedactor::new(
+        vec!["TopSecretToken123".to_string()],
+        &RedactRules {
+            vault_secrets: true,
+            patterns: "default".into(),
+        },
+    );
+    let (out, findings) = vault_redactor.redact("a=TopSecretToken123 b=TopSecretToken123");
+    assert_eq!(
+        out,
+        format!("a={} b={}", marker("vault-secret"), marker("vault-secret"))
+    );
+    assert_eq!(kinds(&findings), vec![("vault-secret", 2)]);
+}
+
 // ------------------------------------------------------------ urls
 
 mod patterns;

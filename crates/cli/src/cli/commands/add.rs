@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::services::{NewConnection, SshService};
+use crate::ui::{Glyph, Style};
 use anyhow::Result;
 use tracing::info;
 
@@ -52,7 +53,12 @@ pub async fn execute(args: AddArgs, config: AppConfig) -> Result<()> {
         })
         .await?;
 
-    println!("✅ Connection '{}' added successfully!", name);
+    let style = Style::terminal();
+    println!(
+        "{} Connection '{}' added successfully!",
+        style.mark(Glyph::Ok),
+        name
+    );
 
     Ok(())
 }

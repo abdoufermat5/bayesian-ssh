@@ -45,6 +45,7 @@ pub fn format_diagnosis_text(result: &ErrorDiagnosisResult, style: &Style) -> St
     let mut out = String::new();
     let source_label = if result.used_llm { "llm" } else { "offline" };
     out.push_str(&heading(style, "Command Diagnosis", Some(source_label)));
+    out.push_str("\n\n");
 
     let mut summary = KvList::new();
     summary.push("Root cause", style.paint(Tone::Strong, &result.root_cause));
@@ -55,6 +56,7 @@ pub fn format_diagnosis_text(result: &ErrorDiagnosisResult, style: &Style) -> St
         summary.push("Suggested fix", style.paint(Tone::Info, fix));
     }
     out.push_str(&summary.render(style));
+    out.push('\n');
     out
 }
 
@@ -124,6 +126,11 @@ mod tests {
         assert!(result.suggested_fix.is_some());
 
         let text = format_diagnosis_text(&result, &Style::plain());
+        assert!(
+            text.starts_with("Command Diagnosis  offline\n\n  Root cause"),
+            "{text:?}"
+        );
+        assert!(text.ends_with('\n'), "{text:?}");
         assert!(text.contains("Connection refused"));
         assert!(!text.contains("superSecretPw"));
         assert!(text.contains("Redactions"));

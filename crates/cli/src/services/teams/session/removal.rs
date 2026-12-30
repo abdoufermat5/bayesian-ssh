@@ -235,18 +235,31 @@ impl<'a> Session<'a> {
             })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        for (id, entry, kind, at) in rows {
-            if let Some(kind) = kind_from_str(&kind) {
-                let entry = entry.as_deref().map(uuid).transpose()?;
-                let at = DateTime::parse_from_rfc3339(&at)
-                    .map(|t| t.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
-                self.store
-                    .append_audit_event_at(team_id, codec, kind, entry, at)?;
+        if !rows.is_empty() {
+            let tx = self.db().conn.unchecked_transaction()?;
+            for (id, entry, kind, at) in rows {
+                if let Some(kind) = kind_from_str(&kind) {
+                    let entry = entry.as_deref().map(uuid).transpose()?;
+                    let at = DateTime::parse_from_rfc3339(&at)
+                        .map(|t| t.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    crate::services::teams::store::TeamsStore::append_audit_event_in_tx(
+                        &tx,
+                        team_id,
+                        codec,
+                        crate::services::teams::store::AuditAppend {
+                            kind,
+                            entry_id: entry,
+                            occurred_at: at,
+                            actor: None,
+                            detail: None,
+                        },
+                    )?;
+                }
+                tx.prepare_cached("DELETE FROM team_audit_pending WHERE id = ?1")?
+                    .execute([id])?;
             }
-            self.db()
-                .conn
-                .execute("DELETE FROM team_audit_pending WHERE id = ?1", [id])?;
+            tx.commit()?;
         }
         // bssh AI events queued by `ai::teams::forward_event`.
         crate::services::ai::teams::flush_pending(self.store, codec, team_id)?;

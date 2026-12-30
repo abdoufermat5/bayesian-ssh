@@ -3,8 +3,10 @@ use super::{
     VAULT_RECORD_VERSION,
 };
 use crate::config::{enforce_secure_file, ensure_secure_dir};
-use crate::services::credentials::CREDENTIAL_PASSPHRASE_ENV;
+use crate::services::credentials::{CREDENTIAL_PASSPHRASE_ENV, SECRET_CACHE_TTL, SecretFileCache};
 use crate::services::crypto;
+
+static SOURCE_SECRET_CACHE: SecretFileCache = SecretFileCache::new(SECRET_CACHE_TTL, 64);
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -55,6 +57,10 @@ impl SourceSecretStore {
         Ok(None)
     }
 
+    pub(super) fn invalidate_vault_cache(&self, source_id: Uuid) {
+        SOURCE_SECRET_CACHE.invalidate_path(&self.source_vault_path(source_id));
+    }
+
     fn load_vault_record(&self, source_id: Uuid) -> Result<Option<StoredSourceSecrets>> {
         let path = self.source_vault_path(source_id);
         if !path.is_file() {
@@ -67,16 +73,12 @@ impl SourceSecretStore {
                 self.machine_key_path().display()
             );
         };
-        let encrypted = std::fs::read(&path)
-            .with_context(|| format!("read source secret vault '{}'", path.display()))?;
-        let plaintext = Zeroizing::new(
-            crypto::decrypt_data(&encrypted, passphrase.as_str()).with_context(|| {
-                format!(
-                    "decrypt source secret vault '{}' (wrong passphrase or key?)",
-                    path.display()
-                )
-            })?,
-        );
+        let plaintext = SOURCE_SECRET_CACHE.load_or_decrypt(&path, passphrase.as_str(), || {
+            format!(
+                "decrypt source secret vault '{}' (wrong passphrase or key?)",
+                path.display()
+            )
+        })?;
         let record: StoredSourceSecrets =
             serde_json::from_slice(&plaintext).context("parse source secret vault record")?;
         if record.version != VAULT_RECORD_VERSION {
@@ -99,7 +101,10 @@ impl SourceSecretStore {
 
         let dir = self.sources_dir();
         ensure_secure_dir(&dir)?;
-        write_secure_file(&self.source_vault_path(source_id), &encrypted)
+        let path = self.source_vault_path(source_id);
+        write_secure_file(&path, &encrypted)?;
+        SOURCE_SECRET_CACHE.invalidate_path(&path);
+        Ok(())
     }
 
     pub(super) fn set_vault_field(&self, source_id: Uuid, field: &str, value: &str) -> Result<()> {
@@ -144,6 +149,7 @@ impl SourceSecretStore {
             removed.zeroize();
             if record.secrets.is_empty() {
                 let _ = std::fs::remove_file(&path);
+                SOURCE_SECRET_CACHE.invalidate_path(&path);
             } else {
                 self.save_vault_record(source_id, &record)?;
             }

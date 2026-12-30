@@ -95,24 +95,45 @@ pub async fn execute(
     println!("{}", heading(&style, "SSH Ping", Some(&meta)));
 
     let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_HOSTS));
+    let config = Arc::new(config);
+    let cred_store = crate::services::credentials::CredentialStore::new(&config);
+    if targets.iter().any(|c| cred_store.has_credential(c.id)) {
+        let _ = crate::services::credentials::ensure_askpass_wrapper();
+    }
     let mut set = JoinSet::new();
 
     for conn in targets {
         let semaphore = Arc::clone(&semaphore);
-        let agent = config.auth.agent_socket.clone();
-        let extra_env = crate::services::credentials::askpass_env(&config, &conn, false)?;
+        let config = Arc::clone(&config);
         set.spawn(async move {
             // The semaphore is never closed, so acquire cannot fail.
             let _permit = semaphore.acquire_owned().await.ok();
-            let probe = ping_single_host(&conn, timeout_secs, agent.as_deref(), &extra_env).await;
-            (conn, probe.reachable, probe.elapsed)
+            let extra_env = {
+                let cfg = Arc::clone(&config);
+                let c = conn.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::services::credentials::askpass_env(&cfg, &c, false)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("askpass task failed: {e}"))??
+            };
+            let probe = ping_single_host(
+                &conn,
+                timeout_secs,
+                config.auth.agent_socket.as_deref(),
+                &extra_env,
+            )
+            .await;
+            Ok::<_, anyhow::Error>((conn, probe.reachable, probe.elapsed))
         });
     }
 
     let mut results = Vec::with_capacity(total);
     while let Some(res) = set.join_next().await {
-        if let Ok(entry) = res {
-            results.push(entry);
+        match res {
+            Ok(Ok(entry)) => results.push(entry),
+            Ok(Err(e)) => return Err(e),
+            Err(e) => return Err(anyhow::anyhow!("ping task failed: {e}")),
         }
     }
     results.sort_by(|a, b| a.0.name.cmp(&b.0.name));

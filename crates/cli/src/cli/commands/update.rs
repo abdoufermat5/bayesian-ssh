@@ -8,6 +8,7 @@ use crate::services::update::{
     detect_install_method, fetch_release_by_tag, is_newer, perform_update_sync,
     update_check_disabled_by_env,
 };
+use crate::ui::{Glyph, Style};
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -250,7 +251,11 @@ fn print_apply_outcome(outcome: ApplyOutcome) {
             verification,
             needs_restart,
         } => {
-            println!("✓ Updated Bayesian SSH to v{version}");
+            let style = Style::terminal();
+            println!(
+                "{} Updated Bayesian SSH to v{version}",
+                style.mark(Glyph::Ok)
+            );
             println!(
                 "  SHA-256: {}",
                 if verification.sha256_verified {
@@ -292,8 +297,8 @@ fn print_apply_outcome(outcome: ApplyOutcome) {
 }
 
 fn confirm_prompt(prompt: &str) -> Result<bool> {
-    print!("{prompt}");
-    io::stdout().flush().context("failed to flush stdout")?;
+    eprint!("{prompt}");
+    io::stderr().flush().context("failed to flush stderr")?;
     let mut input = String::new();
     io::stdin()
         .read_line(&mut input)
@@ -370,9 +375,12 @@ impl ProgressReporter {
                         }
                         None => {
                             let pb = ProgressBar::new_spinner();
-                            if let Ok(style) =
+                            if let Ok(mut style) =
                                 ProgressStyle::with_template("  {spinner} {msg} {bytes}")
                             {
+                                if !Style::stderr().unicode {
+                                    style = style.tick_strings(&["-", "\\", "|", "/", "*"]);
+                                }
                                 pb.set_style(style);
                             }
                             pb

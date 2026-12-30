@@ -23,11 +23,20 @@ pub fn seal_audit_detail(
     plaintext: &[u8],
 ) -> Result<AuditDetail> {
     let ak = key.audit_key(team_id);
-    let aad = layout::audit_detail_aad(event, key.key_version);
+    seal_audit_detail_with_key(key.key_version, &ak, event, plaintext)
+}
+
+pub(crate) fn seal_audit_detail_with_key(
+    key_version: u32,
+    ak: &[u8; 32],
+    event: &AuditEvent,
+    plaintext: &[u8],
+) -> Result<AuditDetail> {
+    let aad = layout::audit_detail_aad(event, key_version);
     let nonce = random_nonce();
-    let ciphertext = aes_encrypt(&ak, &nonce, plaintext, &aad)?;
+    let ciphertext = aes_encrypt(ak, &nonce, plaintext, &aad)?;
     Ok(AuditDetail {
-        key_version: key.key_version,
+        key_version,
         nonce: Fixed(nonce),
         ciphertext: Bytes(ciphertext),
     })
@@ -39,18 +48,26 @@ pub fn open_audit_detail(
     key: &TeamKey,
     event: &AuditEvent,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    let ak = key.audit_key(team_id);
+    open_audit_detail_with_key(key.key_version, &ak, event)
+}
+
+pub(crate) fn open_audit_detail_with_key(
+    key_version: u32,
+    ak: &[u8; 32],
+    event: &AuditEvent,
+) -> Result<Zeroizing<Vec<u8>>> {
     let detail = event
         .detail
         .as_ref()
         .ok_or(TeamsCryptoError::Malformed("audit event (no detail)"))?;
-    if detail.key_version != key.key_version {
+    if detail.key_version != key_version {
         return Err(TeamsCryptoError::Malformed(
             "audit detail (key version mismatch)",
         ));
     }
-    let ak = key.audit_key(team_id);
     let aad = layout::audit_detail_aad(event, detail.key_version);
-    aes_decrypt(&ak, detail.nonce.as_bytes(), &detail.ciphertext.0, &aad)
+    aes_decrypt(ak, detail.nonce.as_bytes(), &detail.ciphertext.0, &aad)
 }
 
 /// Sign an agent policy as an admin device.

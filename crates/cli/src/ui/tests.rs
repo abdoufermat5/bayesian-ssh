@@ -162,3 +162,24 @@ fn clock_hm_formats_hours_and_minutes() {
     let ts = "2026-10-24T17:24:31Z";
     assert_eq!(&clock(ts)[..5], &clock_hm(ts));
 }
+
+#[test]
+fn truncate_for_supports_ascii_fallback() {
+    assert_eq!(truncate_for("abcdefghij", 6, true), "abcde…");
+    assert_eq!(truncate_for("abcdefghij", 6, false), "abc...");
+    assert_eq!(truncate_for("abcdefghij", 3, false), "...");
+    assert_eq!(truncate_for("abcdefghij", 2, false), "..");
+    assert_eq!(truncate_for("abcdefghij", 1, false), ".");
+    assert_eq!(truncate_for("abc", 3, false), "abc");
+    assert_eq!(truncate_for("abc", 0, false), "");
+    assert_eq!(truncate_for("服务器生产环境", 5, false), "服...");
+
+    let ascii_style = Style {
+        color: false,
+        unicode: false,
+    };
+    assert_eq!(
+        ascii_style.truncate("long-hostname.example.com", 12),
+        "long-host..."
+    );
+}

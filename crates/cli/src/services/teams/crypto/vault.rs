@@ -96,24 +96,50 @@ pub fn seal_entry(
     author: &DeviceKeys,
     payload: &VaultPayload,
 ) -> Result<EncryptedEntry> {
+    let vk = key.vault_key(team_id);
+    seal_entry_with_vault_key(
+        team_id,
+        key.key_version,
+        &vk,
+        entry_id,
+        base_revision,
+        author_device_id,
+        author,
+        payload,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors seal_entry with pre-derived vault_key to avoid repeated HKDF"
+)]
+pub(crate) fn seal_entry_with_vault_key(
+    team_id: Uuid,
+    key_version: u32,
+    vk: &[u8; 32],
+    entry_id: Uuid,
+    base_revision: u64,
+    author_device_id: Uuid,
+    author: &DeviceKeys,
+    payload: &VaultPayload,
+) -> Result<EncryptedEntry> {
     let plain = Zeroizing::new(
         serde_json::to_vec(payload).map_err(|_| TeamsCryptoError::Malformed("vault payload"))?,
     );
-    let vk = key.vault_key(team_id);
     let aad = layout::entry_aad(
         team_id,
         entry_id,
         base_revision,
-        key.key_version,
+        key_version,
         author_device_id,
     );
     let nonce = random_nonce();
-    let ciphertext = aes_encrypt(&vk, &nonce, &plain, &aad)?;
+    let ciphertext = aes_encrypt(vk, &nonce, &plain, &aad)?;
     let mut entry = EncryptedEntry {
         entry_id,
         revision: 0,
         base_revision,
-        key_version: key.key_version,
+        key_version,
         author_device_id,
         nonce: Fixed(nonce),
         ciphertext: Bytes(ciphertext),
@@ -147,11 +173,21 @@ pub fn open_entry(
     entry: &EncryptedEntry,
     author_ed25519: &PublicKey32,
 ) -> Result<VaultPayload> {
+    let vk = key.vault_key(team_id);
+    open_entry_with_vault_key(team_id, key.key_version, &vk, entry, author_ed25519)
+}
+
+pub(crate) fn open_entry_with_vault_key(
+    team_id: Uuid,
+    key_version: u32,
+    vk: &[u8; 32],
+    entry: &EncryptedEntry,
+    author_ed25519: &PublicKey32,
+) -> Result<VaultPayload> {
     verify_entry_signature(team_id, entry, author_ed25519)?;
-    if key.key_version != entry.key_version {
+    if key_version != entry.key_version {
         return Err(TeamsCryptoError::Malformed("entry (key version mismatch)"));
     }
-    let vk = key.vault_key(team_id);
     let aad = layout::entry_aad(
         team_id,
         entry.entry_id,
@@ -159,7 +195,7 @@ pub fn open_entry(
         entry.key_version,
         entry.author_device_id,
     );
-    let plain = aes_decrypt(&vk, entry.nonce.as_bytes(), &entry.ciphertext.0, &aad)?;
+    let plain = aes_decrypt(vk, entry.nonce.as_bytes(), &entry.ciphertext.0, &aad)?;
     serde_json::from_slice(&plain).map_err(|_| TeamsCryptoError::Malformed("vault payload"))
 }
 

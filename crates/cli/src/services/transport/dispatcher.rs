@@ -4,8 +4,9 @@ use super::types::{SshTransport, TransportError};
 use crate::config::AppConfig;
 use crate::models::Connection;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const SSH_CONFIG_CACHE_MAX_ENTRIES: usize = 256;
 const SSH_CONFIG_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -51,12 +52,84 @@ pub(crate) fn pick_kind_with(
     }
 }
 
+struct SshConfigScanCache {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    len: u64,
+    may_define_proxy: bool,
+}
+
+/// Fast-path scan of `~/.ssh/config` (cached by `(path, mtime, len)`).
+///
+/// Returns `false` when `~/.ssh/config` is absent or contains no `ProxyJump`,
+/// `ProxyCommand`, `Match`, or `Include` directives — avoiding an expensive
+/// `ssh -G` subprocess probe for direct hosts.
+fn user_ssh_config_may_define_proxy() -> bool {
+    static SCAN_CACHE: LazyLock<Mutex<Option<SshConfigScanCache>>> =
+        LazyLock::new(|| Mutex::new(None));
+
+    let Some(home) = dirs::home_dir() else {
+        return true;
+    };
+    let path = home.join(".ssh").join("config");
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+
+    if let Ok(guard) = SCAN_CACHE.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.path == path
+        && cached.mtime == mtime
+        && cached.len == len
+    {
+        return cached.may_define_proxy;
+    }
+
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return true;
+    };
+    let may_define_proxy = ssh_config_text_may_define_proxy(&contents);
+    if let Ok(mut guard) = SCAN_CACHE.lock() {
+        *guard = Some(SshConfigScanCache {
+            path,
+            mtime,
+            len,
+            may_define_proxy,
+        });
+    }
+    may_define_proxy
+}
+
+pub(crate) fn ssh_config_text_may_define_proxy(contents: &str) -> bool {
+    contents.lines().any(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return false;
+        }
+        let keyword = trimmed
+            .split(|c: char| c.is_ascii_whitespace() || c == '=')
+            .next()
+            .unwrap_or_default();
+        keyword.eq_ignore_ascii_case("proxyjump")
+            || keyword.eq_ignore_ascii_case("proxycommand")
+            || keyword.eq_ignore_ascii_case("match")
+            || keyword.eq_ignore_ascii_case("include")
+    })
+}
+
 /// Does `ssh -G <host>` report a `ProxyJump` or `ProxyCommand` for this host?
 ///
 /// The built-in transport dials `host:port` itself and ignores `~/.ssh/config`, so a host
 /// that is only reachable through a configured jump would time out. `ssh -G` only prints
 /// configuration: it opens nothing. Answers are cached per host with a bounded TTL cache.
 fn ssh_config_uses_proxy(host: &str) -> bool {
+    if !user_ssh_config_may_define_proxy() {
+        return false;
+    }
     static CACHE: LazyLock<Mutex<HashMap<String, (bool, Instant)>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     let now = Instant::now();
@@ -240,6 +313,25 @@ mod tests {
         // Other keys that merely contain the words do not count.
         assert!(!ssh_g_output_uses_proxy(
             "hostname proxyjump.example\nproxycommand none\n"
+        ));
+    }
+
+    #[test]
+    fn ssh_config_fast_path_detects_proxy_match_and_include_directives() {
+        assert!(!ssh_config_text_may_define_proxy(
+            "# ProxyJump commented out\nHost web\n    HostName 10.0.0.5\n    User deploy\n"
+        ));
+        assert!(ssh_config_text_may_define_proxy(
+            "Host internal\n    ProxyJump bastion\n"
+        ));
+        assert!(ssh_config_text_may_define_proxy(
+            "Host internal\n    proxycommand=ssh -W %h:%p jump\n"
+        ));
+        assert!(ssh_config_text_may_define_proxy(
+            "Include config.d/*.conf\nHost web\n    HostName 10.0.0.5\n"
+        ));
+        assert!(ssh_config_text_may_define_proxy(
+            "Match host *.corp\n    User ops\n"
         ));
     }
 }

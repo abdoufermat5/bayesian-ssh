@@ -126,6 +126,7 @@ impl CredentialStore {
     /// Delete the stored credential for a connection (no unlock needed).
     pub fn remove(&self, id: Uuid) -> Result<bool> {
         let path = self.path_for(id);
+        cache::CREDENTIAL_CACHE.invalidate_path(&path);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -200,6 +201,17 @@ impl CredentialStore {
         self.write_secret_file(&path, &encrypted)
     }
 
+    /// Look up the full route-checked credential record for a connection in a
+    /// single decrypt/cache lookup.
+    pub fn credential_for(
+        &self,
+        connection: &Connection,
+        allow_prompt: bool,
+    ) -> Result<Option<CredentialRecord>> {
+        let route = RouteValues::of(connection);
+        self.load_for_route(connection.id, &route, allow_prompt)
+    }
+
     /// Look up the stored target password for a connection, checking its route.
     ///
     /// `allow_prompt` permits prompting for the vault passphrase when stdin is
@@ -210,9 +222,8 @@ impl CredentialStore {
         connection: &Connection,
         allow_prompt: bool,
     ) -> Result<Option<Zeroizing<String>>> {
-        let route = RouteValues::of(connection);
         Ok(self
-            .load_for_route(connection.id, &route, allow_prompt)?
+            .credential_for(connection, allow_prompt)?
             .and_then(|record| record.password))
     }
 
@@ -222,9 +233,8 @@ impl CredentialStore {
         connection: &Connection,
         allow_prompt: bool,
     ) -> Result<Option<Zeroizing<String>>> {
-        let route = RouteValues::of(connection);
         Ok(self
-            .load_for_route(connection.id, &route, allow_prompt)?
+            .credential_for(connection, allow_prompt)?
             .and_then(|record| record.bastion_password))
     }
 
@@ -268,9 +278,11 @@ impl CredentialStore {
         Ok(())
     }
 
-    /// Drop the in-process passphrase cache for this credentials directory.
+    /// Drop the in-process passphrase and decrypted-record caches for this
+    /// credentials directory.
     pub fn lock(&self) {
         vault::clear_cached_passphrase(&self.dir);
+        cache::CREDENTIAL_CACHE.invalidate_dir(&self.dir);
     }
 
     /// Whether a vault passphrase is available from the environment or cache.
@@ -366,16 +378,13 @@ impl CredentialStore {
         path: &Path,
         passphrase: &Zeroizing<String>,
     ) -> Result<StoredCredential> {
-        let encrypted =
-            std::fs::read(path).with_context(|| format!("read credential '{}'", path.display()))?;
-        let plaintext = Zeroizing::new(
-            crypto::decrypt_data(&encrypted, passphrase.as_str()).with_context(|| {
+        let plaintext =
+            cache::CREDENTIAL_CACHE.load_or_decrypt(path, passphrase.as_str(), || {
                 format!(
                     "decrypt credential '{}' (wrong vault passphrase?)",
                     path.display()
                 )
-            })?,
-        );
+            })?;
         let entry: StoredCredential =
             serde_json::from_slice(&plaintext).context("parse stored credential")?;
         if entry.version != CREDENTIAL_VERSION {
@@ -401,13 +410,17 @@ impl CredentialStore {
         tmp.persist(path)
             .map_err(|e| anyhow::anyhow!("rename temp credential into place: {}", e.error))?;
         enforce_secure_file(path);
+        cache::CREDENTIAL_CACHE.invalidate_path(path);
         Ok(())
     }
 }
 
 mod askpass;
+mod cache;
 mod discovery;
 mod vault;
+
+pub(crate) use cache::{SECRET_CACHE_TTL, SecretFileCache};
 
 pub use askpass::{
     add_single_password_prompt, askpass, askpass_env, askpass_wrapper_path, data_dir,

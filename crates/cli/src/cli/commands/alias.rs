@@ -4,6 +4,7 @@ use crate::cli::utils::resolve_connection;
 use crate::config::AppConfig;
 use crate::database::Database;
 use crate::services::SshService;
+use crate::ui::{Glyph, Style};
 use anyhow::{Result, bail};
 
 /// Execute the alias command
@@ -63,7 +64,14 @@ async fn add_alias(
     // Add the alias
     db.add_alias(alias, &connection.id.to_string())?;
 
-    println!("✅ Added alias '{}' → '{}'", alias, connection.name);
+    let style = Style::terminal();
+    println!(
+        "{} Added alias '{}' {} '{}'",
+        style.mark(Glyph::Ok),
+        alias,
+        style.glyph(Glyph::Arrow),
+        connection.name
+    );
     println!("   You can now use: bssh connect {}", alias);
 
     Ok(())
@@ -73,7 +81,8 @@ fn remove_alias(db: &Database, alias: &str) -> Result<()> {
     if !db.remove_alias(alias)? {
         bail!("Alias '{}' not found", alias);
     }
-    println!("✅ Removed alias '{}'", alias);
+    let style = Style::terminal();
+    println!("{} Removed alias '{}'", style.mark(Glyph::Ok), alias);
     Ok(())
 }
 

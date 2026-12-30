@@ -195,23 +195,34 @@ impl<'a> Session<'a> {
             &incoming,
             Some(current),
         )?;
+        let mut fresh_unwrapped = Vec::with_capacity(fresh.len());
         for w in &fresh {
-            super::super::crypto::unwrap_team_key(w, &self.keys, &local.trust_root_ed25519)?;
+            fresh_unwrapped.push(super::super::crypto::unwrap_team_key(
+                w,
+                &self.keys,
+                &local.trust_root_ed25519,
+            )?);
         }
         if !fresh.is_empty() {
             self.store.save_wrapped_keys(team_id, &fresh)?;
         }
-        let wrapped = self.store.wrapped_keys(team_id)?;
-        if wrapped.is_empty() {
+        if stored.is_empty() && fresh_unwrapped.is_empty() {
             return Ok(Vec::new());
         }
-        unwrap_all(
-            team_id,
-            self.identity.device_id,
-            &wrapped,
-            &self.keys,
-            &local.trust_root_ed25519,
-        )
+        let mut keys = if stored.is_empty() {
+            Vec::with_capacity(fresh_unwrapped.len())
+        } else {
+            unwrap_all(
+                team_id,
+                self.identity.device_id,
+                &stored,
+                &self.keys,
+                &local.trust_root_ed25519,
+            )?
+        };
+        keys.extend(fresh_unwrapped);
+        keys.sort_by_key(TeamKey::key_version);
+        Ok(keys)
     }
 
     pub(super) async fn codec(&self, team_id: Uuid, current: u32) -> Result<Option<CryptoCodec>> {

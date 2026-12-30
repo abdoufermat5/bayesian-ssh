@@ -106,37 +106,53 @@ pub async fn execute(
         && let Ok(entries) = fs::read_dir(&ssh_dir)
     {
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
-            if path.is_file() {
-                let filename = path.file_name().unwrap_or_default().to_string_lossy();
-                if filename.starts_with("id_dsa") {
-                    findings.push(AuditFinding {
-                                severity: AuditSeverity::Warning,
-                                title: format!("Deprecated Weak Key Algorithm: {}", filename),
-                                description: format!("Key file {} uses DSA, which is cryptographically weak and deprecated in OpenSSH.", path.display()),
-                                remediation: "Migrate to Ed25519 or RSA-4096 using 'bssh key generate'.".into(),
-                            });
+            let meta = if ft.is_file() {
+                None
+            } else if ft.is_symlink() {
+                match fs::metadata(&path) {
+                    Ok(m) if m.is_file() => Some(m),
+                    _ => continue,
                 }
+            } else {
+                continue;
+            };
+            let filename = entry.file_name();
+            let filename = filename.to_string_lossy();
+            if filename.starts_with("id_dsa") {
+                findings.push(AuditFinding {
+                    severity: AuditSeverity::Warning,
+                    title: format!("Deprecated Weak Key Algorithm: {}", filename),
+                    description: format!(
+                        "Key file {} uses DSA, which is cryptographically weak and deprecated in OpenSSH.",
+                        path.display()
+                    ),
+                    remediation: "Migrate to Ed25519 or RSA-4096 using 'bssh key generate'."
+                        .into(),
+                });
+            }
 
-                if is_private_key_candidate(&path)
-                    && let Ok(meta) = fs::metadata(&path)
-                {
-                    let mode = meta.permissions().mode() & 0o777;
-                    if mode & 0o077 != 0 {
-                        findings.push(AuditFinding {
-                            severity: AuditSeverity::Warning,
-                            title: format!("Insecure Private Key Permissions: {}", filename),
-                            description: format!(
-                                "Key file {} mode is {:04o} (expected 0600).",
-                                path.display(),
-                                mode
-                            ),
-                            remediation: format!(
-                                "Run 'bssh audit --fix' or 'chmod 600 {}'",
-                                path.display()
-                            ),
-                        });
-                    }
+            if is_private_key_candidate(&path)
+                && let Some(meta) = meta.or_else(|| entry.metadata().ok())
+            {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    findings.push(AuditFinding {
+                        severity: AuditSeverity::Warning,
+                        title: format!("Insecure Private Key Permissions: {}", filename),
+                        description: format!(
+                            "Key file {} mode is {:04o} (expected 0600).",
+                            path.display(),
+                            mode
+                        ),
+                        remediation: format!(
+                            "Run 'bssh audit --fix' or 'chmod 600 {}'",
+                            path.display()
+                        ),
+                    });
                 }
             }
         }
@@ -449,9 +465,16 @@ pub fn fix_permissions(config: &AppConfig) -> Result<usize> {
         }
         if let Ok(entries) = fs::read_dir(&ssh_dir) {
             for entry in entries.flatten() {
-                let path = entry.path();
                 let is_regular_file = entry.file_type().is_ok_and(|t| t.is_file());
-                if is_regular_file && is_private_key_candidate(&path) && is_too_open(&path) {
+                if !is_regular_file {
+                    continue;
+                }
+                let path = entry.path();
+                if is_private_key_candidate(&path)
+                    && entry
+                        .metadata()
+                        .is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+                {
                     crate::config::enforce_secure_file(&path);
                     count += 1;
                 }

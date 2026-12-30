@@ -391,6 +391,30 @@ impl Database {
         Ok(rows_affected > 0)
     }
 
+    /// Delete multiple connections by ID in a single SQLite transaction,
+    /// preserving their session history rows.
+    pub fn remove_connections_by_ids(&self, ids: &[uuid::Uuid]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut removed = 0usize;
+        for id in ids {
+            let id_str = id.to_string();
+            tx.prepare_cached("UPDATE sessions SET connection_id = NULL WHERE connection_id = ?")?
+                .execute(params![&id_str])?;
+            tx.prepare_cached("DELETE FROM aliases WHERE connection_id = ?")?
+                .execute(params![&id_str])?;
+            tx.prepare_cached("DELETE FROM connection_tags WHERE connection_id = ?")?
+                .execute(params![&id_str])?;
+            removed += tx
+                .prepare_cached("DELETE FROM connections WHERE id = ?")?
+                .execute(params![&id_str])?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     // ──────────────────────────────────────────────────────────────────────────
     // Helper methods
     // ──────────────────────────────────────────────────────────────────────────

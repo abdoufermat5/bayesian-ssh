@@ -2,6 +2,7 @@ use crate::cli::utils::resolve_connection;
 use crate::config::AppConfig;
 use crate::models::Connection;
 use crate::services::SshService;
+use crate::ui::{Glyph, Style};
 use anyhow::Result;
 use tracing::info;
 
@@ -116,10 +117,16 @@ async fn update_connection(
     // Update in database
     ssh_service.update_connection(connection.clone()).await?;
 
-    println!("✅ Connection '{}' updated successfully!", connection.name);
+    let style = Style::terminal();
+    println!(
+        "{} Connection '{}' updated successfully!",
+        style.mark(Glyph::Ok),
+        connection.name
+    );
     if reset_overrides {
         println!(
-            "↺ Cleared previous local override markers for '{}'.",
+            "{} Cleared previous local override markers for '{}'.",
+            style.mark(Glyph::Undo),
             connection.name
         );
     }

@@ -132,7 +132,13 @@ fn progress_bar(style: BarStyle) -> ProgressBar {
         BarStyle::Throughput => "{spinner} {bytes:>10} {binary_bytes_per_sec:>12} {msg}",
     };
     let bar = ProgressBar::new(0);
-    bar.set_style(ProgressStyle::with_template(template).expect("valid indicatif template"));
+    let mut pb_style = ProgressStyle::with_template(template).expect("valid indicatif template");
+    if !Style::stderr().unicode {
+        pb_style = pb_style
+            .tick_strings(&["-", "\\", "|", "/", "*"])
+            .progress_chars("=>-");
+    }
+    bar.set_style(pb_style);
     bar.enable_steady_tick(Duration::from_millis(100));
     bar
 }

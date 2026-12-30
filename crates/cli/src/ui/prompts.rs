@@ -36,23 +36,37 @@ pub fn strip_ansi(s: &str) -> String {
 
 /// Cut plain text to `max` columns, ending with `…`.
 pub fn truncate(s: &str, max: usize) -> String {
+    truncate_for(s, max, true)
+}
+
+/// Cut plain text to `max` columns, ending with `…` when `unicode` is true or
+/// `...` (clipped to `max`) when ASCII-only.
+pub fn truncate_for(s: &str, max: usize, unicode: bool) -> String {
     if max == 0 {
         return String::new();
     }
     if s.width() <= max {
         return s.to_string();
     }
+    let (ellipsis, ell_w) = if unicode {
+        ("…", 1)
+    } else if max >= 3 {
+        ("...", 3)
+    } else {
+        (&"..."[..max], max)
+    };
+    let budget = max.saturating_sub(ell_w);
     let mut out = String::new();
     let mut w = 0;
     for c in s.chars() {
         let cw = c.width().unwrap_or(0);
-        if w + cw + 1 > max {
+        if w + cw > budget {
             break;
         }
         out.push(c);
         w += cw;
     }
-    out.push('…');
+    out.push_str(ellipsis);
     out
 }
 

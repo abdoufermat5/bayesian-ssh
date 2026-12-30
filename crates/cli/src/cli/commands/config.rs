@@ -1,4 +1,5 @@
 use crate::config::{AppConfig, AppConfigUpdates, DisplayTimezone, HostKeyPolicy};
+use crate::ui::{Glyph, Style};
 use anyhow::Result;
 use tracing::info;
 
@@ -118,7 +119,11 @@ pub async fn execute(args: ConfigArgs, mut config: AppConfig) -> Result<()> {
 
     config.update(updates)?;
 
-    println!("✅ Configuration updated successfully!");
+    let style = Style::terminal();
+    println!(
+        "{} Configuration updated successfully!",
+        style.mark(Glyph::Ok)
+    );
     println!("\nCurrent settings:");
     println!("  Default user: {}", config.default_user);
     println!(

@@ -259,34 +259,39 @@ pub(crate) fn flush_pending(
         })?;
         rows.collect::<rusqlite::Result<_>>()?
     };
-    for (id, entry, kind, at, actor, detail) in rows {
-        let kind = kind_from_str(&kind).ok_or_else(|| anyhow!("bad queued kind {kind}"))?;
-        let at = DateTime::parse_from_rfc3339(&at)
-            .map(|t| t.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now());
-        // Cap detail plaintext so sealed ciphertext stays <= 32 KiB server MAX_DETAIL_LEN.
-        const MAX_DETAIL_PLAIN_BYTES: usize = 32 * 1024 - 16;
-        let detail_bytes: Vec<u8> = if detail.len() <= MAX_DETAIL_PLAIN_BYTES {
-            detail.into_bytes()
-        } else {
-            let cut = detail.floor_char_boundary(MAX_DETAIL_PLAIN_BYTES.saturating_sub(128));
-            serde_json::to_vec(&serde_json::json!({
-                "truncated": true, "original_bytes": detail.len(), "prefix": &detail[..cut],
-            }))?
-        };
-        store.append_audit_event_with(
-            team_id,
-            codec,
-            AuditAppend {
-                kind,
-                entry_id: entry.as_deref().and_then(|e| Uuid::parse_str(e).ok()),
-                occurred_at: at,
-                actor: Some(serde_json::from_str(&actor)?),
-                detail: Some(&detail_bytes),
-            },
-        )?;
-        db.conn
-            .execute("DELETE FROM ai_audit_pending WHERE id = ?1", [id])?;
+    if !rows.is_empty() {
+        let tx = db.conn.unchecked_transaction()?;
+        for (id, entry, kind, at, actor, detail) in rows {
+            let kind = kind_from_str(&kind).ok_or_else(|| anyhow!("bad queued kind {kind}"))?;
+            let at = DateTime::parse_from_rfc3339(&at)
+                .map(|t| t.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            // Cap detail plaintext so sealed ciphertext stays <= 32 KiB server MAX_DETAIL_LEN.
+            const MAX_DETAIL_PLAIN_BYTES: usize = 32 * 1024 - 16;
+            let detail_bytes: Vec<u8> = if detail.len() <= MAX_DETAIL_PLAIN_BYTES {
+                detail.into_bytes()
+            } else {
+                let cut = detail.floor_char_boundary(MAX_DETAIL_PLAIN_BYTES.saturating_sub(128));
+                serde_json::to_vec(&serde_json::json!({
+                    "truncated": true, "original_bytes": detail.len(), "prefix": &detail[..cut],
+                }))?
+            };
+            TeamsStore::append_audit_event_in_tx(
+                &tx,
+                team_id,
+                codec,
+                AuditAppend {
+                    kind,
+                    entry_id: entry.as_deref().and_then(|e| Uuid::parse_str(e).ok()),
+                    occurred_at: at,
+                    actor: Some(serde_json::from_str(&actor)?),
+                    detail: Some(&detail_bytes),
+                },
+            )?;
+            tx.prepare_cached("DELETE FROM ai_audit_pending WHERE id = ?1")?
+                .execute([id])?;
+        }
+        tx.commit()?;
     }
     Ok(())
 }

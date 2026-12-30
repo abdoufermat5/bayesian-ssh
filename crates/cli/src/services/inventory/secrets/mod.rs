@@ -179,6 +179,14 @@ impl SourceSecretStore {
     pub fn get(&self, source_id: Uuid, field: &str) -> Result<Option<Zeroizing<String>>> {
         let field = validate_field_name(field)?;
 
+        // Check the local encrypted vault first when it exists so reads avoid
+        // spawning `secret-tool` / `security` (and its 20ms poll loop).
+        if self.source_vault_path(source_id).is_file()
+            && let Some(secret) = self.get_vault_field(source_id, field)?
+        {
+            return Ok(Some(secret));
+        }
+
         if self.use_keyring() {
             match keyring_get(source_id, field) {
                 Ok(Some(secret)) if !secret.is_empty() => return Ok(Some(secret)),
@@ -194,7 +202,7 @@ impl SourceSecretStore {
             }
         }
 
-        self.get_vault_field(source_id, field)
+        Ok(None)
     }
 
     /// Delete all secrets associated with `source_id` from both backends.
@@ -210,6 +218,7 @@ impl SourceSecretStore {
         }
 
         let path = self.source_vault_path(source_id);
+        self.invalidate_vault_cache(source_id);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),

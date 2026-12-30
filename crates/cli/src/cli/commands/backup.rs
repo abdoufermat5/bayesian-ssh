@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::database::Database;
+use crate::ui::{Glyph, Style};
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::PathBuf;
@@ -64,8 +65,10 @@ pub async fn execute(output: Option<String>, config: AppConfig) -> Result<()> {
 
     crate::config::enforce_secure_file(&backup_path);
 
+    let style = Style::terminal();
     println!(
-        "✅ Database successfully backed up to: {}",
+        "{} Database successfully backed up to: {}",
+        style.mark(Glyph::Ok),
         backup_path.display()
     );
 

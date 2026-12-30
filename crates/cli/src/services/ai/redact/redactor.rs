@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 
 use crate::services::ai::types::{RedactRules, Redaction, Redactor};
 
-use super::patterns::PATTERNS;
+use super::patterns::{
+    IDX_AWS_KEY, IDX_AWS_SECRET, IDX_BEARER, IDX_ENV_LINE, IDX_GITHUB_TOKEN, IDX_GITLAB_TOKEN,
+    IDX_JWT, IDX_KEY_VALUE, IDX_SLACK_TOKEN, IDX_STRIPE_KEY, IDX_URL_CREDENTIALS, PATTERNS,
+};
 use super::rules::{
     apply_aws_secret, apply_bearer, apply_env_secrets, apply_key_value, apply_pattern,
     apply_url_credentials, marker,
@@ -49,12 +52,22 @@ impl SecretRedactor {
         let mut out = text;
         let mut replacement: Option<String> = None;
         for secret in &self.vault_secrets {
-            if !out.contains(secret.as_str()) {
+            let mut iter = out.match_indices(secret.as_str()).peekable();
+            if iter.peek().is_none() {
                 continue;
             }
-            let hits = out.matches(secret.as_str()).count();
             let rep = replacement.get_or_insert_with(|| marker("vault-secret"));
-            out = Cow::Owned(out.replace(secret.as_str(), rep));
+            let mut replaced = String::with_capacity(out.len());
+            let mut last = 0usize;
+            let mut hits = 0usize;
+            for (idx, matched) in iter {
+                replaced.push_str(&out[last..idx]);
+                replaced.push_str(rep);
+                last = idx + matched.len();
+                hits += 1;
+            }
+            replaced.push_str(&out[last..]);
+            out = Cow::Owned(replaced);
             *counts.entry("vault-secret").or_insert(0) += hits;
         }
         out
@@ -68,7 +81,7 @@ impl Redactor for SecretRedactor {
         let mut counts = Counts::new();
         let mut out = Cow::Borrowed(text);
 
-        if enabled {
+        if enabled && out.contains("-----BEGIN ") {
             // Whole blocks first: their bodies must not be picked apart by the
             // token rules. A block with no END line is dropped to the end.
             out = apply_pattern(
@@ -77,43 +90,73 @@ impl Redactor for SecretRedactor {
                 out,
                 &mut counts,
             );
-            out = apply_pattern(
-                patterns.private_key_truncated.as_ref(),
-                "private-key",
-                out,
-                &mut counts,
-            );
+            if out.contains("-----BEGIN ") {
+                out = apply_pattern(
+                    patterns.private_key_truncated.as_ref(),
+                    "private-key",
+                    out,
+                    &mut counts,
+                );
+            }
         }
         if self.rules.vault_secrets && !self.vault_secrets.is_empty() {
             out = self.redact_vault(out, &mut counts);
         }
-        if enabled {
-            out = apply_pattern(patterns.aws_key.as_ref(), "aws-key", out, &mut counts);
-            out = apply_aws_secret(patterns.aws_secret.as_ref(), out, &mut counts);
-            out = apply_pattern(
-                patterns.github_token.as_ref(),
-                "github-token",
-                out,
-                &mut counts,
-            );
-            out = apply_pattern(
-                patterns.gitlab_token.as_ref(),
-                "gitlab-token",
-                out,
-                &mut counts,
-            );
-            out = apply_pattern(
-                patterns.slack_token.as_ref(),
-                "slack-token",
-                out,
-                &mut counts,
-            );
-            out = apply_pattern(patterns.stripe_key.as_ref(), "stripe-key", out, &mut counts);
-            out = apply_pattern(patterns.jwt.as_ref(), "jwt", out, &mut counts);
-            out = apply_bearer(patterns.bearer.as_ref(), out, &mut counts);
-            out = apply_url_credentials(patterns.url_credentials.as_ref(), out, &mut counts);
-            out = apply_key_value(patterns.key_value.as_ref(), out, &mut counts);
-            out = apply_env_secrets(patterns.env_line.as_ref(), out, &mut counts);
+        if enabled && !out.is_empty() {
+            let matched = patterns
+                .post_vault_set
+                .as_ref()
+                .map(|set| set.matches(&out));
+            let hit = |idx: usize| matched.as_ref().is_none_or(|m| m.matched(idx));
+
+            if hit(IDX_AWS_KEY) {
+                out = apply_pattern(patterns.aws_key.as_ref(), "aws-key", out, &mut counts);
+            }
+            if hit(IDX_AWS_SECRET) {
+                out = apply_aws_secret(patterns.aws_secret.as_ref(), out, &mut counts);
+            }
+            if hit(IDX_GITHUB_TOKEN) {
+                out = apply_pattern(
+                    patterns.github_token.as_ref(),
+                    "github-token",
+                    out,
+                    &mut counts,
+                );
+            }
+            if hit(IDX_GITLAB_TOKEN) {
+                out = apply_pattern(
+                    patterns.gitlab_token.as_ref(),
+                    "gitlab-token",
+                    out,
+                    &mut counts,
+                );
+            }
+            if hit(IDX_SLACK_TOKEN) {
+                out = apply_pattern(
+                    patterns.slack_token.as_ref(),
+                    "slack-token",
+                    out,
+                    &mut counts,
+                );
+            }
+            if hit(IDX_STRIPE_KEY) {
+                out = apply_pattern(patterns.stripe_key.as_ref(), "stripe-key", out, &mut counts);
+            }
+            if hit(IDX_JWT) {
+                out = apply_pattern(patterns.jwt.as_ref(), "jwt", out, &mut counts);
+            }
+            if hit(IDX_BEARER) {
+                out = apply_bearer(patterns.bearer.as_ref(), out, &mut counts);
+            }
+            if hit(IDX_URL_CREDENTIALS) {
+                out = apply_url_credentials(patterns.url_credentials.as_ref(), out, &mut counts);
+            }
+            if hit(IDX_KEY_VALUE) {
+                out = apply_key_value(patterns.key_value.as_ref(), out, &mut counts);
+            }
+            if hit(IDX_ENV_LINE) {
+                out = apply_env_secrets(patterns.env_line.as_ref(), out, &mut counts);
+            }
         }
 
         let redactions = counts

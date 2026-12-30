@@ -58,6 +58,18 @@ impl TeamsStore {
         codec: &dyn VaultCodec,
         event: AuditAppend<'_>,
     ) -> Result<AuditEvent> {
+        let tx = self.db.conn.unchecked_transaction()?;
+        let appended = Self::append_audit_event_in_tx(&tx, team_id, codec, event)?;
+        tx.commit()?;
+        Ok(appended)
+    }
+
+    pub(crate) fn append_audit_event_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        team_id: Uuid,
+        codec: &dyn VaultCodec,
+        event: AuditAppend<'_>,
+    ) -> Result<AuditEvent> {
         let AuditAppend {
             kind,
             entry_id,
@@ -66,13 +78,15 @@ impl TeamsStore {
             detail,
         } = event;
         let device_id = codec.device_id();
-        let tx = self.db.conn.unchecked_transaction()?;
+        let team_str = team_id.to_string();
+        let device_str = device_id.to_string();
         let head: Option<(i64, Vec<u8>)> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT next_seq, prev_hash FROM audit_chain WHERE team_id = ?1 AND device_id = ?2",
-                params![team_id.to_string(), device_id.to_string()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            )?
+            .query_row(params![&team_str, &device_str], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
         let (seq, prev_hash) = match head {
             Some((s, h)) => (to_u64(s), key32(h)?),
@@ -98,27 +112,26 @@ impl TeamsStore {
         }
         codec.sign_audit(&mut event);
         let hash = audit_event_hash(&event);
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO audit_outbox (team_id, device_id, seq, event_json)
              VALUES (?1, ?2, ?3, ?4)",
-            params![
-                team_id.to_string(),
-                device_id.to_string(),
-                to_i64(seq)?,
-                serde_json::to_string(&event)?
-            ],
-        )?;
-        tx.execute(
+        )?
+        .execute(params![
+            &team_str,
+            &device_str,
+            to_i64(seq)?,
+            serde_json::to_string(&event)?
+        ])?;
+        tx.prepare_cached(
             "INSERT OR REPLACE INTO audit_chain (team_id, device_id, next_seq, prev_hash)
              VALUES (?1, ?2, ?3, ?4)",
-            params![
-                team_id.to_string(),
-                device_id.to_string(),
-                to_i64(seq + 1)?,
-                hash.0.to_vec()
-            ],
-        )?;
-        tx.commit()?;
+        )?
+        .execute(params![
+            &team_str,
+            &device_str,
+            to_i64(seq + 1)?,
+            hash.0.to_vec()
+        ])?;
         Ok(event)
     }
 

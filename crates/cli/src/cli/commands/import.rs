@@ -1,9 +1,11 @@
 use crate::config::AppConfig;
 use crate::services::inventory::ssh_config::{
-    BastionRoute, ParsedHost, parse_ssh_config, resolve_bastion,
+    BastionRoute, ParsedHost, index_hosts, parse_ssh_config, resolve_bastion_with_index,
 };
 use crate::services::{NewConnection, SshService};
+use crate::ui::{Glyph, Style};
 use anyhow::{Result, anyhow, bail};
+use std::collections::HashMap;
 use tracing::info;
 
 /// How an import treats bastion routes declared in the SSH config.
@@ -53,12 +55,17 @@ pub async fn execute(
 
     let raw_bytes = std::fs::read(&target_path)?;
 
+    let style = Style::terminal();
+    let err_style = Style::stderr();
     // Check if encrypted or if passphrase is provided
     let content_bytes = if raw_bytes.starts_with(b"BSSH") || passphrase.is_some() {
         let pass = passphrase.ok_or_else(|| {
             anyhow!("File is encrypted with passphrase. Please provide --passphrase <secret>")
         })?;
-        println!("🔓 Decrypting import file with passphrase...");
+        eprintln!(
+            "{} Decrypting import file with passphrase...",
+            err_style.mark(Glyph::Running)
+        );
         crate::services::crypto::decrypt_data(&raw_bytes, &pass)?
     } else {
         raw_bytes
@@ -97,15 +104,18 @@ pub async fn execute(
             eprintln!("Warning: Failed to import connection '{}': {}", name, e);
         }
         println!(
-            "✅ Imported {} connection(s) from JSON backup ({} already existed).",
-            result.inserted, result.skipped
+            "{} Imported {} connection(s) from JSON backup ({} already existed).",
+            style.mark(Glyph::Ok),
+            result.inserted,
+            result.skipped
         );
         return Ok(());
     }
 
     let hosts = parse_ssh_config(&content);
+    let index = index_hosts(&hosts);
     let import = SshConfigImport {
-        hosts: &hosts,
+        index: &index,
         policy: BastionImport::from(no_bastion),
     };
     let new = hosts.iter().map(|host| import.host(host)).collect();
@@ -115,16 +125,18 @@ pub async fn execute(
     }
 
     println!(
-        "✅ Successfully imported {} connection(s) from SSH config ({} already existed)",
-        result.inserted, result.skipped
+        "{} Successfully imported {} connection(s) from SSH config ({} already existed)",
+        style.mark(Glyph::Ok),
+        result.inserted,
+        result.skipped
     );
 
     Ok(())
 }
 
-/// One SSH-config import run: the parsed hosts and the bastion policy.
+/// One SSH-config import run: the indexed parsed hosts and the bastion policy.
 struct SshConfigImport<'a> {
-    hosts: &'a [ParsedHost],
+    index: &'a HashMap<&'a str, &'a ParsedHost>,
     policy: BastionImport,
 }
 
@@ -138,7 +150,7 @@ impl SshConfigImport<'_> {
         let mut direct = self.policy == BastionImport::ForceDirect;
         let (mut bastion, mut bastion_user) = (None, None);
         if self.policy == BastionImport::Resolve {
-            let resolved = resolve_bastion(self.hosts, host);
+            let resolved = resolve_bastion_with_index(self.index, host);
             for message in &resolved.warnings {
                 eprintln!("Warning: host '{}': {}", host.alias, message);
             }

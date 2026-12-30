@@ -115,12 +115,13 @@ fn print_audit(team: &str, log: &TeamAudit) {
             } else {
                 format!("{} ({})", l.who, l.device_name)
             };
+            let style = crate::ui::Style::terminal();
             println!(
                 "{:<17} {:<28} {:<14} {:<22} {:<16} {}",
                 when,
-                crate::cli::utils::truncate_display(&who, 28),
+                style.truncate(&who, 28),
                 event,
-                crate::cli::utils::truncate_display(l.host.as_deref().unwrap_or("-"), 22),
+                style.truncate(l.host.as_deref().unwrap_or("-"), 22),
                 l.client_ip.as_deref().unwrap_or("-"),
                 ok
             );

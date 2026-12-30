@@ -2,6 +2,7 @@
 //! terminal by every command that opens a session.
 
 use anyhow::{Result, bail};
+use std::io::IsTerminal;
 use zeroize::Zeroizing;
 
 /// Env var read instead of prompting, for scripts.
@@ -27,6 +28,11 @@ pub(crate) fn passphrase(mode: Passphrase) -> Result<Zeroizing<String>> {
         && !p.is_empty()
     {
         return Ok(Zeroizing::new(p));
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "Teams passphrase required in non-interactive mode; set {PASSPHRASE_ENV} to unlock without a terminal"
+        );
     }
     let prompt = match mode {
         Passphrase::New => "Choose a passphrase for this device's Teams keys: ",

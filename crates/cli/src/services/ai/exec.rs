@@ -321,30 +321,6 @@ impl Executor for AiExecutor {
     }
 }
 
-/// Confirm stored passwords are usable without a TTY. Transport still performs
-/// the actual login; this only maps vault failures onto the frozen AI strings.
-/// Keys and ssh-agent stay first: a locked vault is reported only when a stored
-/// credential exists and password lookup is required to explain the failure.
-fn stored_password_ready(config: &AppConfig, conn: &Connection) -> anyhow::Result<()> {
-    let store = CredentialStore::new(config);
-    if !store.has_credential(conn.id) {
-        return Ok(());
-    }
-    match store.password_for(conn, false) {
-        Ok(_) => {
-            if conn.bastion.is_some() {
-                match store.bastion_password_for(conn, false) {
-                    Ok(_) => Ok(()),
-                    Err(e) => Err(map_vault_error(e)),
-                }
-            } else {
-                Ok(())
-            }
-        }
-        Err(e) => Err(map_vault_error(e)),
-    }
-}
-
 fn map_vault_error(err: anyhow::Error) -> anyhow::Error {
     if is_locked_vault(&format!("{err:#}")) {
         anyhow::anyhow!("{VAULT_LOCKED_ERROR}")
@@ -365,6 +341,8 @@ fn needs_password_auth(message: &str) -> bool {
     lower.contains("needs interactive auth") || lower.contains("no stored password")
 }
 
+/// Map transport password-auth failures onto the frozen AI vault messages using
+/// at most one credential lookup/decrypt.
 fn map_ai_auth_error(config: &AppConfig, conn: &Connection, err: anyhow::Error) -> anyhow::Error {
     let text = format!("{err:#}");
     if is_locked_vault(&text) {
@@ -373,16 +351,14 @@ fn map_ai_auth_error(config: &AppConfig, conn: &Connection, err: anyhow::Error) 
     if !needs_password_auth(&text) {
         return err;
     }
-    match stored_password_ready(config, conn) {
-        Err(mapped) => mapped,
-        Ok(()) => {
-            let store = CredentialStore::new(config);
-            match store.password_for(conn, false) {
-                Ok(Some(_)) => err,
-                Ok(None) => anyhow::anyhow!("{MISSING_STORED_PASSWORD_ERROR}"),
-                Err(e) => map_vault_error(e),
-            }
-        }
+    let store = CredentialStore::new(config);
+    if !store.has_credential(conn.id) {
+        return anyhow::anyhow!("{MISSING_STORED_PASSWORD_ERROR}");
+    }
+    match store.credential_for(conn, false) {
+        Ok(Some(record)) if record.password.is_some() => err,
+        Ok(_) => anyhow::anyhow!("{MISSING_STORED_PASSWORD_ERROR}"),
+        Err(e) => map_vault_error(e),
     }
 }
 

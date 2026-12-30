@@ -97,3 +97,66 @@ fn credentials_locked_vault_is_distinct_from_missing_credential() {
     assert!(store.unlock("wrong-pass").is_err());
     assert!(store.vault_is_locked());
 }
+
+#[test]
+fn credential_store_caches_decrypts_and_invalidates_on_write_lock_and_remove() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = CredentialStore {
+        dir: temp.path().join("credentials"),
+    };
+    cache_passphrase(&store.dir, "vault-pass");
+
+    let mut conn = Connection::new("app".into(), "app.example".into(), "deploy".into(), 22);
+    conn.bastion = Some("jump.example".into());
+    store
+        .set_password(&conn, Zeroizing::new("target-pw".into()))
+        .unwrap();
+    store
+        .set_bastion_password(&conn, Zeroizing::new("bastion-pw".into()))
+        .unwrap();
+
+    let path = store.path_for(conn.id);
+    let before = cache::CREDENTIAL_CACHE.decrypts_of(&path);
+
+    // Cold read decrypts once; subsequent lookups hit the in-process cache.
+    let rec = store.credential_for(&conn, false).unwrap().unwrap();
+    assert_eq!(rec.password.unwrap().as_str(), "target-pw");
+    assert_eq!(rec.bastion_password.unwrap().as_str(), "bastion-pw");
+    assert_eq!(cache::CREDENTIAL_CACHE.decrypts_of(&path), before + 1);
+
+    assert_eq!(
+        store.password_for(&conn, false).unwrap().unwrap().as_str(),
+        "target-pw"
+    );
+    assert_eq!(
+        store
+            .bastion_password_for(&conn, false)
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        "bastion-pw"
+    );
+    assert_eq!(cache::CREDENTIAL_CACHE.decrypts_of(&path), before + 1);
+
+    // Locking invalidates cached plaintext for this store directory.
+    store.lock();
+    if !env_passphrase_is_set() {
+        store.unlock("vault-pass").unwrap();
+        assert_eq!(cache::CREDENTIAL_CACHE.decrypts_of(&path), before + 2);
+    }
+
+    // Overwriting invalidates the path and serves the updated value.
+    store
+        .set_password(&conn, Zeroizing::new("rotated-pw".into()))
+        .unwrap();
+    let after_write = cache::CREDENTIAL_CACHE.decrypts_of(&path);
+    assert_eq!(
+        store.password_for(&conn, false).unwrap().unwrap().as_str(),
+        "rotated-pw"
+    );
+    assert_eq!(cache::CREDENTIAL_CACHE.decrypts_of(&path), after_write + 1);
+
+    // Removing deletes file and evicts cache entry.
+    assert!(store.remove(conn.id).unwrap());
+    assert!(store.credential_for(&conn, false).unwrap().is_none());
+}

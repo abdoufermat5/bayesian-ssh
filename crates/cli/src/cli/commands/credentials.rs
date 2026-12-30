@@ -4,11 +4,13 @@ use crate::config::AppConfig;
 use crate::models::split_bastion;
 use crate::services::SshService;
 use crate::services::credentials::CredentialStore;
+use crate::ui::{Glyph, Style};
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, IsTerminal};
 use zeroize::Zeroizing;
 
 pub async fn execute(command: CredentialsCommands, config: AppConfig) -> Result<()> {
+    let style = Style::terminal();
     let ssh_service = SshService::new(config.clone())?;
     let store = CredentialStore::new(&config);
 
@@ -76,13 +78,15 @@ pub async fn execute(command: CredentialsCommands, config: AppConfig) -> Result<
             if bastion {
                 store.set_bastion_password(&connection, password)?;
                 println!(
-                    "✅ Stored bastion password for '{}' (bound to its current route).",
+                    "{} Stored bastion password for '{}' (bound to its current route).",
+                    style.mark(Glyph::Ok),
                     connection.name
                 );
             } else {
                 store.set_password(&connection, password)?;
                 println!(
-                    "✅ Stored password for '{}' (bound to its current route).",
+                    "{} Stored password for '{}' (bound to its current route).",
+                    style.mark(Glyph::Ok),
                     connection.name
                 );
             }
@@ -97,7 +101,11 @@ pub async fn execute(command: CredentialsCommands, config: AppConfig) -> Result<
             )
             .await?;
             if store.remove(connection.id)? {
-                println!("✅ Removed stored credential for '{}'.", connection.name);
+                println!(
+                    "{} Removed stored credential for '{}'.",
+                    style.mark(Glyph::Ok),
+                    connection.name
+                );
             } else {
                 println!("No stored credential for '{}'.", connection.name);
             }
@@ -120,7 +128,10 @@ pub async fn execute(command: CredentialsCommands, config: AppConfig) -> Result<
         CredentialsCommands::Unlock => {
             let passphrase = vault_passphrase_for_unlock()?;
             store.unlock(passphrase.as_str())?;
-            println!("✅ Credential vault unlocked for this process.");
+            println!(
+                "{} Credential vault unlocked for this process.",
+                style.mark(Glyph::Ok)
+            );
         }
         CredentialsCommands::Lock => {
             store.lock();
@@ -130,7 +141,7 @@ pub async fn execute(command: CredentialsCommands, config: AppConfig) -> Result<
                     crate::services::credentials::CREDENTIAL_PASSPHRASE_ENV
                 );
             } else {
-                println!("✅ Credential vault locked.");
+                println!("{} Credential vault locked.", style.mark(Glyph::Ok));
             }
         }
     }

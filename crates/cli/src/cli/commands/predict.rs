@@ -50,15 +50,16 @@ pub async fn execute(config: AppConfig) -> Result<()> {
         return Ok(());
     }
 
-    let dot = style.glyph(Glyph::Dot);
-    let prompt = style.paint(
+    let err_style = Style::stderr();
+    let dot = err_style.glyph(Glyph::Dot);
+    let prompt = err_style.paint(
         Tone::Dim,
         &format!("Enter = 1 {dot} number {dot} text to search {dot} q to quit: "),
     );
 
     loop {
-        print!("{prompt}");
-        io::stdout().flush()?;
+        eprint!("{prompt}");
+        io::stderr().flush()?;
 
         let mut line = String::new();
         if io::stdin().read_line(&mut line)? == 0 {
@@ -106,9 +107,9 @@ pub async fn execute(config: AppConfig) -> Result<()> {
                     )
                     .await;
             }
-            println!(
+            eprintln!(
                 "{} Invalid selection. Enter 1-{}, search text, or 'q' to quit.",
-                style.mark(Glyph::Bad),
+                err_style.mark(Glyph::Bad),
                 predictions.len()
             );
             continue;

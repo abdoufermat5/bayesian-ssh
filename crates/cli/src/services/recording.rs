@@ -298,23 +298,36 @@ impl Recorder {
             return;
         };
         let elapsed = self.start.elapsed().as_secs_f64();
-        let line = match serde_json::to_string(&(elapsed, kind, payload)) {
-            Ok(mut s) => {
-                s.push('\n');
-                s
-            }
-            Err(e) => {
-                tracing::warn!("failed to serialize recording event: {e}");
-                self.writer = None;
-                return;
-            }
+        let mut cw = CountingWriter {
+            inner: writer,
+            written: 0,
         };
-        if let Err(e) = writer.write_all(line.as_bytes()) {
+        let res = serde_json::to_writer(&mut cw, &(elapsed, kind, payload))
+            .map_err(std::io::Error::other)
+            .and_then(|()| cw.write_all(b"\n"));
+        if let Err(e) = res {
             tracing::warn!("failed to write recording event, disabling recorder: {e}");
             self.writer = None;
             return;
         }
-        self.bytes = self.bytes.saturating_add(line.len() as u64);
+        self.bytes = self.bytes.saturating_add(cw.written);
+    }
+}
+
+struct CountingWriter<'a, W> {
+    inner: &'a mut W,
+    written: u64,
+}
+
+impl<W: Write> Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 

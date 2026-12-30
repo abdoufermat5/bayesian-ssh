@@ -149,9 +149,11 @@ impl TeamKey {
     }
 
     /// `VK_v = HKDF-SHA256(salt = team_id, ikm = TK_v, info = VAULT_KEY ‖ key_version)`.
-    pub(super) fn vault_key(&self, team_id: Uuid) -> Zeroizing<[u8; 32]> {
-        let mut info = layout::kdf::VAULT_KEY.to_vec();
-        info.extend_from_slice(&self.key_version.to_be_bytes());
+    pub(crate) fn vault_key(&self, team_id: Uuid) -> Zeroizing<[u8; 32]> {
+        const INFO_LEN: usize = layout::kdf::VAULT_KEY.len() + 4;
+        let mut info = [0u8; INFO_LEN];
+        info[..layout::kdf::VAULT_KEY.len()].copy_from_slice(layout::kdf::VAULT_KEY);
+        info[layout::kdf::VAULT_KEY.len()..].copy_from_slice(&self.key_version.to_be_bytes());
         let hk = Hkdf::<Sha256>::new(Some(team_id.as_bytes()), &self.bytes[..]);
         let mut out = Zeroizing::new([0u8; 32]);
         // 32 bytes is far below the HKDF-SHA256 limit; this cannot fail.
@@ -160,9 +162,11 @@ impl TeamKey {
     }
 
     /// `AK_v = HKDF-SHA256(salt = team_id, ikm = TK_v, info = AUDIT_KEY ‖ key_version)`.
-    pub(super) fn audit_key(&self, team_id: Uuid) -> Zeroizing<[u8; 32]> {
-        let mut info = layout::kdf::AUDIT_KEY.to_vec();
-        info.extend_from_slice(&self.key_version.to_be_bytes());
+    pub(crate) fn audit_key(&self, team_id: Uuid) -> Zeroizing<[u8; 32]> {
+        const INFO_LEN: usize = layout::kdf::AUDIT_KEY.len() + 4;
+        let mut info = [0u8; INFO_LEN];
+        info[..layout::kdf::AUDIT_KEY.len()].copy_from_slice(layout::kdf::AUDIT_KEY);
+        info[layout::kdf::AUDIT_KEY.len()..].copy_from_slice(&self.key_version.to_be_bytes());
         let hk = Hkdf::<Sha256>::new(Some(team_id.as_bytes()), &self.bytes[..]);
         let mut out = Zeroizing::new([0u8; 32]);
         let _ = hk.expand(&info, &mut out[..]);

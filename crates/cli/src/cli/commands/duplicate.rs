@@ -1,6 +1,7 @@
 use crate::cli::utils::resolve_connection;
 use crate::config::AppConfig;
 use crate::services::{NewConnection, SshService};
+use crate::ui::{Glyph, Style};
 use anyhow::Result;
 use tracing::info;
 
@@ -36,9 +37,12 @@ pub async fn execute(source: String, new_name: String, config: AppConfig) -> Res
         })
         .await?;
 
+    let style = Style::terminal();
     println!(
-        "✅ Successfully duplicated '{}' to '{}'",
-        original.name, new_name
+        "{} Successfully duplicated '{}' to '{}'",
+        style.mark(Glyph::Ok),
+        original.name,
+        new_name
     );
 
     Ok(())

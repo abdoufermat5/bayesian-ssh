@@ -11,7 +11,7 @@ use std::io::IsTerminal;
 mod prompts;
 mod tables;
 
-pub use prompts::{display_width, pad, strip_ansi, truncate, width, wrap};
+pub use prompts::{display_width, pad, strip_ansi, truncate, truncate_for, width, wrap};
 pub use tables::{KvList, Table};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +145,11 @@ impl Style {
     /// A section label: `WHAT THIS DOES`, dim.
     pub fn label(&self, s: &str) -> String {
         self.paint(Tone::Dim, &s.to_uppercase())
+    }
+
+    /// Cut plain text to `max` columns, matching this style's Unicode/ASCII setting.
+    pub fn truncate(&self, s: &str, max: usize) -> String {
+        truncate_for(s, max, self.unicode)
     }
 
     /// `a · b · c` with dim separators, skipping empty parts.

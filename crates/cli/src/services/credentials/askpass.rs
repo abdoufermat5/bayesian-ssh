@@ -255,6 +255,11 @@ fn set_executable_script(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path)
+            && (meta.permissions().mode() & 0o7777) == 0o700
+        {
+            return Ok(());
+        }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("chmod 700 askpass wrapper '{}'", path.display()))?;
     }

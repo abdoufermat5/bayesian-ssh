@@ -8,6 +8,7 @@ use bssh_teams_proto::wire::PublicKey32;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 /// What the sync engine and local reads need from the crypto layer.
 pub trait VaultCodec {
@@ -62,7 +63,10 @@ pub struct CryptoCodec {
     device_id: Uuid,
     /// Shared with the HTTP client, which signs auth challenges with it.
     device_keys: Arc<DeviceKeys>,
-    team_keys: BTreeMap<u32, TeamKey>,
+    /// Pre-derived HKDF vault keys keyed by `key_version` for `team_id`.
+    vault_keys: BTreeMap<u32, Zeroizing<[u8; 32]>>,
+    /// Pre-derived HKDF audit detail keys keyed by `key_version` for `team_id`.
+    audit_keys: BTreeMap<u32, Zeroizing<[u8; 32]>>,
     /// Author device id -> Ed25519 public key. Includes this device and former
     /// members' devices, so their old entries stay verifiable.
     author_keys: HashMap<Uuid, PublicKey32>,
@@ -82,13 +86,18 @@ impl CryptoCodec {
         }
         let mut author_keys = author_keys;
         author_keys.insert(device_id, device_keys.ed25519_public());
+        let mut vault_keys = BTreeMap::new();
+        let mut audit_keys = BTreeMap::new();
+        for key in team_keys {
+            let version = key.key_version();
+            vault_keys.insert(version, key.vault_key(team_id));
+            audit_keys.insert(version, key.audit_key(team_id));
+        }
         Ok(Self {
             team_id,
             device_id,
-            team_keys: team_keys
-                .into_iter()
-                .map(|k| (k.key_version(), k))
-                .collect(),
+            vault_keys,
+            audit_keys,
             device_keys,
             author_keys,
         })
@@ -99,10 +108,19 @@ impl CryptoCodec {
         self.author_keys.insert(device_id, ed25519);
     }
 
-    fn newest(&self) -> Result<&TeamKey> {
-        self.team_keys
-            .values()
+    fn newest_vault_key(&self) -> Result<(u32, &[u8; 32])> {
+        self.vault_keys
+            .iter()
             .next_back()
+            .map(|(v, k)| (*v, &**k))
+            .ok_or_else(|| anyhow!("no team key"))
+    }
+
+    fn newest_audit_key(&self) -> Result<(u32, &[u8; 32])> {
+        self.audit_keys
+            .iter()
+            .next_back()
+            .map(|(v, k)| (*v, &**k))
             .ok_or_else(|| anyhow!("no team key"))
     }
 }
@@ -211,9 +229,11 @@ impl VaultCodec for CryptoCodec {
         base_revision: u64,
         payload: &VaultPayload,
     ) -> Result<EncryptedEntry> {
-        Ok(crypto::seal_entry(
+        let (key_version, vk) = self.newest_vault_key()?;
+        Ok(crypto::seal_entry_with_vault_key(
             self.team_id,
-            self.newest()?,
+            key_version,
+            vk,
             entry_id,
             base_revision,
             self.device_id,
@@ -223,19 +243,25 @@ impl VaultCodec for CryptoCodec {
     }
 
     fn open(&self, entry: &EncryptedEntry) -> Result<VaultPayload> {
-        let key = self
-            .team_keys
+        let vk = self
+            .vault_keys
             .get(&entry.key_version)
             .ok_or_else(|| anyhow!("no team key for version {}", entry.key_version))?;
         let author = self
             .author_keys
             .get(&entry.author_device_id)
             .ok_or_else(|| anyhow!("unknown author device {}", entry.author_device_id))?;
-        Ok(crypto::open_entry(self.team_id, key, entry, author)?)
+        Ok(crypto::open_entry_with_vault_key(
+            self.team_id,
+            entry.key_version,
+            vk,
+            entry,
+            author,
+        )?)
     }
 
     fn key_version(&self) -> u32 {
-        self.team_keys.keys().next_back().copied().unwrap_or(0)
+        self.vault_keys.keys().next_back().copied().unwrap_or(0)
     }
 
     fn device_id(&self) -> Uuid {
@@ -259,9 +285,10 @@ impl VaultCodec for CryptoCodec {
     }
 
     fn seal_audit_detail(&self, event: &AuditEvent, plaintext: &[u8]) -> Result<AuditDetail> {
-        Ok(crypto::seal_audit_detail(
-            self.team_id,
-            self.newest()?,
+        let (key_version, ak) = self.newest_audit_key()?;
+        Ok(crypto::seal_audit_detail_with_key(
+            key_version,
+            ak,
             event,
             plaintext,
         )?)
@@ -273,11 +300,11 @@ impl VaultCodec for CryptoCodec {
             .as_ref()
             .map(|d| d.key_version)
             .ok_or_else(|| anyhow!("audit event has no detail"))?;
-        let key = self
-            .team_keys
+        let ak = self
+            .audit_keys
             .get(&version)
             .ok_or_else(|| anyhow!("no team key for version {version}"))?;
-        Ok(crypto::open_audit_detail(self.team_id, key, event)?.to_vec())
+        Ok(crypto::open_audit_detail_with_key(version, ak, event)?.to_vec())
     }
 }
 

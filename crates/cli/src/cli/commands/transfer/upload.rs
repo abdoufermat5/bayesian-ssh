@@ -238,13 +238,17 @@ pub async fn execute_upload(command: UploadCommand, config: AppConfig) -> Result
                     return;
                 }
                 let bar = multi.add(ProgressBar::new(0));
-                bar.set_style(
-                    ProgressStyle::with_template(
-                        "{prefix:>20} {spinner} {bar:30} {bytes:>9}/{total_bytes:<9} \
-                         {binary_bytes_per_sec:>11} ETA {eta:>5} {msg}",
-                    )
-                    .expect("valid indicatif template"),
-                );
+                let mut pb_style = ProgressStyle::with_template(
+                    "{prefix:>20} {spinner} {bar:30} {bytes:>9}/{total_bytes:<9} \
+                     {binary_bytes_per_sec:>11} ETA {eta:>5} {msg}",
+                )
+                .expect("valid indicatif template");
+                if !Style::stderr().unicode {
+                    pb_style = pb_style
+                        .tick_strings(&["-", "\\", "|", "/", "*"])
+                        .progress_chars("=>-");
+                }
+                bar.set_style(pb_style);
                 bar.set_prefix(format!("{name} ({host})"));
                 bar.enable_steady_tick(Duration::from_millis(100));
                 bars.lock()

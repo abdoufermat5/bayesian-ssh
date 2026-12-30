@@ -10,6 +10,7 @@ use crate::config::AppConfig;
 use crate::models::Connection;
 use crate::services::SshService;
 use crate::services::transport::{ExecOptions, LimitedOutput, execute_with_fallback};
+use crate::ui::{Glyph, Style};
 use std::time::Duration;
 
 /// Exit status `bssh exec --timeout` reports for a command it killed (same as timeout(1)).
@@ -87,7 +88,7 @@ pub async fn execute(
     config: AppConfig,
 ) -> Result<()> {
     if command.is_empty() {
-        bail!("no command supplied — use: bssh exec <target> -- <command...>");
+        bail!("No command supplied — use: bssh exec <target> -- <command...>");
     }
 
     let ssh_service = SshService::new(config.clone())?;
@@ -99,7 +100,7 @@ pub async fn execute(
     } else if let Some(target_str) = &target {
         vec![resolve_connection(&ssh_service, target_str, "exec", true, &config).await?]
     } else {
-        bail!("Specify a connection target, --all, or -g/--tag");
+        bail!("Specify a connection target, --all, or -t/--tag");
     };
 
     if targets.is_empty() {
@@ -110,7 +111,8 @@ pub async fn execute(
     let cmd_str = command.join(" ");
 
     if dry_run {
-        println!("🔍 [DRY-RUN PREVIEW]");
+        let style = Style::terminal();
+        println!("{} [DRY-RUN PREVIEW]", style.mark(Glyph::Running));
         println!("Command to execute: {}", cmd_str);
         println!("Target hosts ({}):", targets.len());
         for conn in &targets {
@@ -173,18 +175,23 @@ pub(crate) async fn run_command_on_targets(
         return Ok(None);
     }
 
+    let style = Style::terminal();
+    let err_style = Style::stderr();
     println!(
-        "🚀 Executing '{}' across {} host(s)...\n",
+        "{} Executing '{}' across {} host(s)...\n",
+        style.mark(Glyph::Running),
         cmd_str,
         targets.len()
     );
     let total = targets.len();
+    let config = Arc::new(config.clone());
+    let cmd: Arc<str> = Arc::from(cmd_str);
     let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_HOSTS));
     let mut set = JoinSet::new();
 
     for conn in targets {
-        let cfg = config.clone();
-        let cmd = cmd_str.to_string();
+        let cfg = Arc::clone(&config);
+        let cmd = Arc::clone(&cmd);
         let opts = limits.options();
         let semaphore = Arc::clone(&semaphore);
         set.spawn(async move {
@@ -201,7 +208,7 @@ pub(crate) async fn run_command_on_targets(
             Ok(pair) => pair,
             Err(e) => {
                 failed += 1;
-                eprintln!("❌ exec task aborted: {e}\n");
+                eprintln!("{} exec task aborted: {e}\n", err_style.mark(Glyph::Bad));
                 continue;
             }
         };
@@ -233,7 +240,12 @@ pub(crate) async fn run_command_on_targets(
             }
             Err(e) => {
                 failed += 1;
-                println!("❌ Failed to execute on {}: {}\n", conn.name, e);
+                println!(
+                    "{} Failed to execute on {}: {}\n",
+                    style.mark(Glyph::Bad),
+                    conn.name,
+                    e
+                );
             }
         }
     }

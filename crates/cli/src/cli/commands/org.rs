@@ -156,6 +156,7 @@ fn print_list(visible: &[OrgInfo], local: &[(Uuid, String)]) {
         println!("No organizations yet. Create one with `bssh org create`.");
         return;
     }
+    let style = crate::ui::Style::terminal();
     println!("👥 Organizations");
     println!(
         "{:<52} {:<7} {:>5}  TEAMS ON THIS MACHINE",
@@ -174,7 +175,7 @@ fn print_list(visible: &[OrgInfo], local: &[(Uuid, String)]) {
             .collect();
         println!(
             "{:<52} {:<7} {:>5}  {}",
-            crate::cli::utils::truncate_display(&orgs::label(org), 52),
+            style.truncate(&orgs::label(org), 52),
             role_str(org.my_role),
             org.team_ids.len(),
             if mine.is_empty() {

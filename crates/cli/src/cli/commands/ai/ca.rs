@@ -2,11 +2,14 @@
 
 use super::setup::{print_script, resolve_targets};
 use crate::cli::parser_ai::{AiArgsCa, AiCaCommands};
-use crate::cli::utils::confirm;
+use crate::cli::utils::{MAX_PARALLEL_HOSTS, confirm};
 use crate::config::AppConfig;
 use crate::services::ai::exec::AiExecutor;
 use crate::services::ai::{cert, hostsetup};
 use anyhow::{Result, bail};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 /// Run the `ai ca` subcommand.
 ///
@@ -129,43 +132,83 @@ async fn trust(config: &AppConfig, request: TrustRequest<'_>) -> Result<()> {
         TrustStep::AssumeYes => {}
     }
 
-    let exec = AiExecutor::new(config);
-    let mut failed = 0usize;
+    let exec = Arc::new(AiExecutor::new(config));
+    let script = Arc::new(script);
+    let ca_pub = Arc::new(ca_pub);
     let host_key_policy = config.transport.host_key_policy();
-    for conn in &targets {
-        println!("== {} ({}@{})", conn.name, conn.user, conn.host);
-        match hostsetup::run_root_script(conn, &exec, &script, true, host_key_policy).await {
-            Ok(run) if run.exit_code == 0 => {
-                for line in run.output.lines() {
-                    println!("   {line}");
+    let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL_HOSTS));
+    let mut set = JoinSet::new();
+
+    for (idx, conn) in targets.into_iter().enumerate() {
+        let exec = Arc::clone(&exec);
+        let script = Arc::clone(&script);
+        let ca_pub = Arc::clone(&ca_pub);
+        let semaphore = Arc::clone(&semaphore);
+        set.spawn(async move {
+            let _permit = semaphore.acquire_owned().await.ok();
+            let mut stdout_lines = Vec::new();
+            let mut stderr_lines = Vec::new();
+            match hostsetup::run_root_script(&conn, exec.as_ref(), &script, true, host_key_policy)
+                .await
+            {
+                Ok(run) if run.exit_code == 0 => {
+                    stdout_lines.extend(run.output.lines().map(str::to_owned));
+                }
+                Ok(run) => {
+                    stderr_lines.extend(run.output.lines().map(str::to_owned));
+                    stderr_lines.push(format!("trust failed (exit {})", run.exit_code));
+                    return (idx, conn, stdout_lines, stderr_lines, true);
+                }
+                Err(e) => {
+                    stderr_lines.push(format!("trust failed: {e:#}"));
+                    return (idx, conn, stdout_lines, stderr_lines, true);
                 }
             }
-            Ok(run) => {
-                failed += 1;
-                for line in run.output.lines() {
-                    eprintln!("   {line}");
+            let report = hostsetup::check_host(&conn, exec.as_ref(), Some(&ca_pub)).await;
+            let failed = match (report.ca_trusted, report.agent_user) {
+                (Some(true), true) => {
+                    stdout_lines.push("verified: CA trusted, certificates will work".to_string());
+                    false
                 }
-                eprintln!("   trust failed (exit {})", run.exit_code);
-                continue;
-            }
-            Err(e) => {
-                failed += 1;
-                eprintln!("   trust failed: {e:#}");
-                continue;
-            }
+                (Some(true), false) => {
+                    stdout_lines.push(format!(
+                        "CA trusted, but the user {} does not exist yet: run `bssh ai setup {}`",
+                        hostsetup::AGENT_USER,
+                        conn.name
+                    ));
+                    false
+                }
+                _ => {
+                    stderr_lines.push(
+                        "the script ran but sshd does not report the CA as trusted".to_string(),
+                    );
+                    true
+                }
+            };
+            (idx, conn, stdout_lines, stderr_lines, failed)
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(entry) => results.push(entry),
+            Err(e) => bail!("trust task failed: {e}"),
         }
-        let report = hostsetup::check_host(conn, &exec, Some(&ca_pub)).await;
-        match (report.ca_trusted, report.agent_user) {
-            (Some(true), true) => println!("   verified: CA trusted, certificates will work"),
-            (Some(true), false) => println!(
-                "   CA trusted, but the user {} does not exist yet: run `bssh ai setup {}`",
-                hostsetup::AGENT_USER,
-                conn.name
-            ),
-            _ => {
-                failed += 1;
-                eprintln!("   the script ran but sshd does not report the CA as trusted");
-            }
+    }
+    results.sort_by_key(|(idx, _, _, _, _)| *idx);
+
+    let mut failed = 0usize;
+    for (_, conn, stdout_lines, stderr_lines, host_failed) in results {
+        println!("== {} ({}@{})", conn.name, conn.user, conn.host);
+        for line in stdout_lines {
+            println!("   {line}");
+        }
+        for line in stderr_lines {
+            eprintln!("   {line}");
+        }
+        if host_failed {
+            failed += 1;
         }
     }
     if failed > 0 {

@@ -143,6 +143,19 @@ impl SshService {
         Ok(removed)
     }
 
+    pub async fn remove_connections_by_ids(&self, ids: &[uuid::Uuid]) -> Result<usize> {
+        let removed = self.database.remove_connections_by_ids(ids)?;
+        if removed > 0 {
+            let store = crate::services::credentials::CredentialStore::new(&self.config);
+            for &id in ids {
+                if let Err(e) = store.remove(id) {
+                    warn!("Failed to remove stored credential for connection {id}: {e}");
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     fn remove_stored_credential(&self, id: uuid::Uuid) {
         let store = crate::services::credentials::CredentialStore::new(&self.config);
         if let Err(e) = store.remove(id) {

@@ -226,12 +226,7 @@ pub(crate) fn materialize_into(
         })
         .collect();
     let existing = db.connections_for_source(source.id)?;
-    let taken: HashSet<String> = db
-        .list_connections(None, false)?
-        .into_iter()
-        .filter(|c| c.source_id != Some(source.id))
-        .map(|c| c.name)
-        .collect();
+    let taken: HashSet<String> = db.connection_names_not_in_source(source.id)?;
     let plan = inventory::plan(&discovered, &existing, &taken, &source);
     inventory::apply(db, config, &source, plan, None)
 }

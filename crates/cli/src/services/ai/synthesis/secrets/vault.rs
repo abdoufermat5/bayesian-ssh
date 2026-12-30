@@ -15,8 +15,10 @@ use super::{
     VAULT_RECORD_VERSION,
 };
 use crate::config::{enforce_secure_file, ensure_secure_dir};
-use crate::services::credentials::CREDENTIAL_PASSPHRASE_ENV;
+use crate::services::credentials::{CREDENTIAL_PASSPHRASE_ENV, SECRET_CACHE_TTL, SecretFileCache};
 use crate::services::crypto;
+
+static LLM_SECRET_CACHE: SecretFileCache = SecretFileCache::new(SECRET_CACHE_TTL, 16);
 
 impl LlmSecretStore {
     fn vault_path(&self) -> PathBuf {
@@ -66,12 +68,9 @@ impl LlmSecretStore {
                 self.machine_key_path().display()
             );
         };
-        let encrypted =
-            std::fs::read(&path).with_context(|| format!("read LLM vault '{}'", path.display()))?;
-        let plain = Zeroizing::new(
-            crypto::decrypt_data(&encrypted, pass.as_str())
-                .with_context(|| format!("decrypt LLM vault '{}'", path.display()))?,
-        );
+        let plain = LLM_SECRET_CACHE.load_or_decrypt(&path, pass.as_str(), || {
+            format!("decrypt LLM vault '{}'", path.display())
+        })?;
         let record: StoredLlmSecrets =
             serde_json::from_slice(&plain).context("parse LLM vault record")?;
         if record.version != VAULT_RECORD_VERSION {
@@ -89,7 +88,10 @@ impl LlmSecretStore {
         plain.zeroize();
         let dir = self.base_dir.join(LLM_SUBDIR);
         ensure_secure_dir(&dir)?;
-        write_secure_file(&self.vault_path(), &encrypted)
+        let path = self.vault_path();
+        write_secure_file(&path, &encrypted)?;
+        LLM_SECRET_CACHE.invalidate_path(&path);
+        Ok(())
     }
 
     pub(super) fn set_vault(&self, id: &str, value: &str) -> Result<()> {
@@ -128,6 +130,7 @@ impl LlmSecretStore {
             removed.zeroize();
             if record.secrets.is_empty() {
                 let _ = std::fs::remove_file(&path);
+                LLM_SECRET_CACHE.invalidate_path(&path);
             } else {
                 self.save_record(&record)?;
             }

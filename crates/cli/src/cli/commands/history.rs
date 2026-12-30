@@ -4,7 +4,7 @@ use crate::cli::utils::format_elapsed;
 use crate::config::AppConfig;
 use crate::database::Database;
 use crate::models::{SessionHistoryEntry, SessionStatus};
-use crate::ui::{Glyph, Style, Table, Tone, heading, truncate};
+use crate::ui::{Glyph, Style, Table, Tone, heading};
 use anyhow::Result;
 use chrono::Duration;
 
@@ -219,7 +219,7 @@ fn format_status(style: &Style, status: &SessionStatus) -> String {
         SessionStatus::Error(e) => format!(
             "{} {}",
             style.mark(Glyph::Bad),
-            style.paint(Tone::Bad, &format!("error: {}", truncate(e, 24)))
+            style.paint(Tone::Bad, &format!("error: {}", style.truncate(e, 24)))
         ),
     }
 }

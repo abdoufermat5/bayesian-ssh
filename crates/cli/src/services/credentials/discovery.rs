@@ -1,8 +1,11 @@
 //! Locate the CLI executable that implements `bssh __askpass`.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
+
+static CACHED_ASKPASS_BIN: OnceLock<PathBuf> = OnceLock::new();
 
 /// Environment variable overriding the CLI executable used by the askpass
 /// wrapper (useful for development builds and unusual GUI installs).
@@ -138,15 +141,25 @@ fn select_askpass_binary_with_fallback(
 }
 
 pub(super) fn askpass_binary() -> Result<PathBuf> {
-    let current = std::env::current_exe().context("locate current bssh executable")?;
     let override_bin = std::env::var_os(ASKPASS_BIN_ENV).map(PathBuf::from);
+    if override_bin.is_none()
+        && let Some(cached) = CACHED_ASKPASS_BIN.get()
+        && cached.is_file()
+    {
+        return Ok(cached.clone());
+    }
+    let current = std::env::current_exe().context("locate current bssh executable")?;
     let path_env = std::env::var_os("PATH");
-    select_askpass_binary_with_fallback(
+    let resolved = select_askpass_binary_with_fallback(
         &current,
         override_bin.as_deref(),
         path_env.as_deref(),
         true,
-    )
+    )?;
+    if override_bin.is_none() {
+        let _ = CACHED_ASKPASS_BIN.set(resolved.clone());
+    }
+    Ok(resolved)
 }
 
 /// Locate the `bssh` / `bayesian-ssh` CLI executable, even when invoked from the

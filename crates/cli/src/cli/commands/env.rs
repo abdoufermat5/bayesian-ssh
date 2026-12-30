@@ -1,5 +1,6 @@
 use crate::cli::EnvCommands;
 use crate::config::AppConfig;
+use crate::ui::{Glyph, Style};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use tracing::info;
@@ -88,14 +89,15 @@ fn use_environment(name: &str) -> Result<()> {
     let env_dir = environments_dir()?.join(name);
     if !env_dir.exists() {
         anyhow::bail!(
-            "Environment '{}' does not exist. Use `bayesian-ssh env create {}` to create it.",
+            "Environment '{}' does not exist. Use `bssh env create {}` to create it.",
             name,
             name
         );
     }
 
     AppConfig::set_active_env(name)?;
-    println!("✅ Now using environment '{}'", name);
+    let style = Style::terminal();
+    println!("{} Now using environment '{}'", style.mark(Glyph::Ok), name);
     Ok(())
 }
 
@@ -111,8 +113,13 @@ fn create_environment(name: &str) -> Result<()> {
     let config = AppConfig::default_for_env(name);
     config.save()?;
 
-    println!("✅ Created new environment '{}'", name);
-    println!("To start using it, run: bayesian-ssh env use {}", name);
+    let style = Style::terminal();
+    println!(
+        "{} Created new environment '{}'",
+        style.mark(Glyph::Ok),
+        name
+    );
+    println!("To start using it, run: bssh env use {}", name);
     Ok(())
 }
 
@@ -136,7 +143,8 @@ fn remove_environment(name: &str) -> Result<()> {
 
     std::fs::remove_dir_all(&env_dir).context("Failed to securely delete environment directory")?;
 
-    println!("🗑️ Removed environment '{}'", name);
+    let style = Style::terminal();
+    println!("{} Removed environment '{}'", style.mark(Glyph::Ok), name);
     info!("Removed environment {}", name);
     Ok(())
 }

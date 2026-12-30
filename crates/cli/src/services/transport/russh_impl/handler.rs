@@ -154,7 +154,18 @@ impl client::Handler for ClientHandler {
             .ok_or_else(|| anyhow!("malformed host key blob from {}", self.hostname))?;
 
         let policy = self.config.transport.host_key_policy();
-        let check = known_hosts::check(&khf, &self.hostname, self.port, key_type, &key_bytes)?;
+        let check = {
+            let khf = khf.clone();
+            let hostname = self.hostname.clone();
+            let port = self.port;
+            let key_type = key_type.to_owned();
+            let key_bytes = key_bytes.clone();
+            tokio::task::spawn_blocking(move || {
+                known_hosts::check(&khf, &hostname, port, &key_type, &key_bytes)
+            })
+            .await
+            .map_err(|e| anyhow!("known_hosts check task failed: {e}"))??
+        };
         let verdict = host_key_verdict(policy, &check);
 
         match verdict {
@@ -191,7 +202,14 @@ impl client::Handler for ClientHandler {
                         self.hostname, self.port, remote_fp
                     );
                 }
-                known_hosts::append(&khf, &self.hostname, self.port, key_type, &key_bytes)?;
+                let hostname = self.hostname.clone();
+                let port = self.port;
+                let key_type = key_type.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    known_hosts::append(&khf, &hostname, port, &key_type, &key_bytes)
+                })
+                .await
+                .map_err(|e| anyhow!("known_hosts append task failed: {e}"))??;
                 self.host_key_accepted = true;
                 Ok(true)
             }

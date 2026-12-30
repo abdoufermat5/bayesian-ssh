@@ -145,8 +145,8 @@ fn question(plan: &PrunePlan) -> String {
 }
 
 fn confirm(question: &str) -> Result<bool> {
-    print!("{question}");
-    std::io::stdout().flush()?;
+    eprint!("{question}");
+    std::io::stderr().flush()?;
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))

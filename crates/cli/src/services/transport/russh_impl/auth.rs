@@ -46,8 +46,21 @@ impl RusshTransport {
             .flatten();
         let mut tried_keys = 0usize;
         let mut encrypted_keys = Vec::new();
-        for path in auth::candidate_key_paths(conn, &self.config.auth) {
-            match auth::try_load_key_no_passphrase(&path) {
+        let candidate_paths = {
+            let conn_clone = conn.clone();
+            let auth_cfg = self.config.auth.clone();
+            tokio::task::spawn_blocking(move || auth::candidate_key_paths(&conn_clone, &auth_cfg))
+                .await
+                .map_err(|e| TransportError::Permanent(anyhow!("key discovery task: {e}")))?
+        };
+        for path in candidate_paths {
+            let path_for_load = path.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                auth::try_load_key_no_passphrase(&path_for_load)
+            })
+            .await
+            .map_err(|e| TransportError::Permanent(anyhow!("key load task: {e}")))?;
+            match loaded {
                 Ok(Some(key)) => {
                     debug!("Trying pubkey auth with {path:?}");
                     tried_keys += 1;
@@ -92,7 +105,14 @@ impl RusshTransport {
                 if pass.is_empty() {
                     continue;
                 }
-                match auth::load_key_with_passphrase(&path, &pass) {
+                let path_for_decrypt = path.clone();
+                let pass_for_decrypt = Zeroizing::new(pass.as_str().to_owned());
+                let decrypted = tokio::task::spawn_blocking(move || {
+                    auth::load_key_with_passphrase(&path_for_decrypt, &pass_for_decrypt)
+                })
+                .await
+                .map_err(|e| TransportError::Permanent(anyhow!("key decrypt task: {e}")))?;
+                match decrypted {
                     Ok(key) => {
                         debug!("Trying encrypted pubkey auth with {path:?}");
                         tried_keys += 1;

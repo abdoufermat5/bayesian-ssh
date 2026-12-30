@@ -2,9 +2,47 @@ use super::{InventoryProvider, config_str, config_strings, run_command};
 use crate::models::{DiscoveredHost, ProviderMeta, Source};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::warn;
 
+const MAX_CONCURRENT_REGIONS: usize = 8;
+
 pub struct AwsProvider;
+
+fn fetch_region(
+    region: &str,
+    profile: Option<&str>,
+    address: &str,
+    user: Option<&str>,
+    enable_ssm_console: bool,
+) -> Result<(Vec<DiscoveredHost>, usize)> {
+    let mut args = vec![
+        "ec2".to_string(),
+        "describe-instances".to_string(),
+        "--region".to_string(),
+        region.to_string(),
+        "--output".to_string(),
+        "json".to_string(),
+        "--filters".to_string(),
+        "Name=instance-state-name,Values=running".to_string(),
+    ];
+    if let Some(profile) = profile {
+        args.push("--profile".to_string());
+        args.push(profile.to_string());
+    }
+
+    let output = run_command("aws", &args, "install the AWS CLI")?;
+    let value: Value =
+        serde_json::from_str(&output).context("aws describe-instances returned invalid JSON")?;
+    Ok(parse_instances(
+        &value,
+        address,
+        user.map(str::to_owned),
+        region,
+        profile,
+        enable_ssm_console,
+    ))
+}
 
 impl InventoryProvider for AwsProvider {
     fn fetch(&self, source: &Source) -> Result<Vec<DiscoveredHost>> {
@@ -27,35 +65,58 @@ impl InventoryProvider for AwsProvider {
 
         let mut hosts = Vec::new();
         let mut skipped = 0;
-        for region in regions {
-            let mut args = vec![
-                "ec2".to_string(),
-                "describe-instances".to_string(),
-                "--region".to_string(),
-                region.clone(),
-                "--output".to_string(),
-                "json".to_string(),
-                "--filters".to_string(),
-                "Name=instance-state-name,Values=running".to_string(),
-            ];
-            if let Some(profile) = &profile {
-                args.push("--profile".to_string());
-                args.push(profile.clone());
-            }
 
-            let output = run_command("aws", &args, "install the AWS CLI")?;
-            let value: Value = serde_json::from_str(&output)
-                .context("aws describe-instances returned invalid JSON")?;
-            let (mut region_hosts, region_skipped) = parse_instances(
-                &value,
-                &address,
-                user.clone(),
-                &region,
-                profile.as_deref(),
-                enable_ssm_console,
-            );
-            hosts.append(&mut region_hosts);
-            skipped += region_skipped;
+        if regions.len() <= 1 {
+            for region in &regions {
+                let (mut region_hosts, region_skipped) = fetch_region(
+                    region,
+                    profile.as_deref(),
+                    &address,
+                    user.as_deref(),
+                    enable_ssm_console,
+                )?;
+                hosts.append(&mut region_hosts);
+                skipped += region_skipped;
+            }
+        } else {
+            let next_idx = AtomicUsize::new(0);
+            let results = std::sync::Mutex::new(Vec::with_capacity(regions.len()));
+            let workers = regions.len().min(MAX_CONCURRENT_REGIONS);
+            let regions_ref = &regions;
+            let profile_ref = profile.as_deref();
+            let address_ref = address.as_str();
+            let user_ref = user.as_deref();
+
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= regions_ref.len() {
+                                break;
+                            }
+                            let res = fetch_region(
+                                &regions_ref[idx],
+                                profile_ref,
+                                address_ref,
+                                user_ref,
+                                enable_ssm_console,
+                            );
+                            if let Ok(mut guard) = results.lock() {
+                                guard.push((idx, res));
+                            }
+                        }
+                    });
+                }
+            });
+
+            let mut collected = results.into_inner().unwrap_or_default();
+            collected.sort_by_key(|(idx, _)| *idx);
+            for (_, res) in collected {
+                let (mut region_hosts, region_skipped) = res?;
+                hosts.append(&mut region_hosts);
+                skipped += region_skipped;
+            }
         }
 
         if skipped > 0 {

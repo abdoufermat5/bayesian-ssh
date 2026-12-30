@@ -1,6 +1,7 @@
 use crate::cli::utils::confirm;
 use crate::config::AppConfig;
 use crate::database::Database;
+use crate::ui::{Glyph, Style, Tone};
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,8 +29,13 @@ pub async fn execute(file: String, force: bool, config: AppConfig) -> Result<()>
         bail!("Refusing to restore the active database onto itself");
     }
 
+    let style = Style::terminal();
     if !force {
-        println!("⚠️ WARNING: This will overwrite your current connection database!");
+        println!(
+            "{} {} This will overwrite your current connection database!",
+            style.mark(Glyph::Ask),
+            style.paint(Tone::Warn, "WARNING:")
+        );
         println!("Current database: {}", db_path.display());
         println!("Restore file:     {}", restore_path.display());
         println!();
@@ -91,7 +97,8 @@ pub async fn execute(file: String, force: bool, config: AppConfig) -> Result<()>
     Database::new(&config).context("Restored database could not be opened")?;
 
     println!(
-        "✅ Database successfully restored from {}",
+        "{} Database successfully restored from {}",
+        style.mark(Glyph::Ok),
         restore_path.display()
     );
 

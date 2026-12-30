@@ -133,7 +133,7 @@ pub enum Commands {
         #[arg(long, default_value_t = 5, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=600))]
         timeout: u64,
         /// Emit the --pqc report as JSON
-        #[arg(long)]
+        #[arg(long, requires = "pqc")]
         json: bool,
     },
 

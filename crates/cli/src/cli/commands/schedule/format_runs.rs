@@ -6,7 +6,6 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::format::{format_run_duration, format_ts_local, paint_run_status};
-use crate::cli::utils::truncate_display;
 use crate::models::{RunStatus, ScheduleRun, ScheduleRunTarget, ScheduledJob, TargetRunStatus};
 use crate::services::ai::synthesis::ErrorDiagnosisResult;
 use crate::services::scheduler::{TickOutcome, TimerInstallResult};
@@ -96,7 +95,7 @@ pub fn render_run_outcome(
                 paint_target_status(style, t.status),
                 exit,
                 format_run_duration(t.duration_ms),
-                truncate_display(preview, 48),
+                style.truncate(preview, 48),
             ]);
         }
         out.push_str(table.render(style).trim_end_matches('\n'));
@@ -149,7 +148,7 @@ pub fn render_history(
             run.attempt.to_string(),
             format_run_duration(run.duration_ms),
             format_ts_local(run.started_at),
-            truncate_display(&run.summary, 42),
+            style.truncate(&run.summary, 42),
         ]);
     }
     out.push_str(table.render(style).trim_end_matches('\n'));

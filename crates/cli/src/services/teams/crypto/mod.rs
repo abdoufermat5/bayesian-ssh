@@ -15,11 +15,13 @@ pub use ai::{
     RelayDraft, RelayTarget, open_audit_detail, open_relay, seal_audit_detail, seal_relay,
     sign_policy, verify_policy,
 };
+pub(crate) use ai::{open_audit_detail_with_key, seal_audit_detail_with_key};
 pub use keys::{DeviceKeys, TeamKey, fingerprint, sign_with, verify_with};
 pub use vault::{
     open_entry, seal_entry, sign_audit_event, unwrap_team_key, verify_audit_event,
     verify_entry_signature, wrap_team_key,
 };
+pub(crate) use vault::{open_entry_with_vault_key, seal_entry_with_vault_key};
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};

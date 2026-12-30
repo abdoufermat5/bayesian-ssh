@@ -126,9 +126,11 @@ fn maybe_notify_update(channel: update_service::UpdateChannel) {
     match update_service::cached_update_hint(channel) {
         Some((current, latest, is_stale)) => {
             if update_service::is_newer(&latest, &current) {
-                eprintln!(
-                    "\n\x1b[2mUpdate available: v{current} -> v{latest} (run 'bssh update')\x1b[0m"
-                );
+                let style = bayesian_ssh::ui::Style::stderr();
+                let arrow = style.glyph(bayesian_ssh::ui::Glyph::Arrow);
+                let msg =
+                    format!("Update available: v{current} {arrow} v{latest} (run 'bssh update')");
+                eprintln!("\n{}", style.paint(bayesian_ssh::ui::Tone::Dim, &msg));
             }
             if is_stale {
                 update_service::spawn_background_cache_refresh();

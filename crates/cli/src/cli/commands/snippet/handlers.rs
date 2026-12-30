@@ -1,5 +1,5 @@
 use crate::cli::commands::exec::run_command_on_targets;
-use crate::cli::utils::{confirm, format_duration, resolve_connection, truncate_display};
+use crate::cli::utils::{confirm, format_duration, resolve_connection};
 use crate::config::AppConfig;
 use crate::database::Database;
 use crate::models::{Connection, Snippet, SnippetRisk};
@@ -133,9 +133,13 @@ pub(super) fn execute_list(
     for (i, snippet) in snippets.iter().enumerate() {
         let single_line_body = snippet.body.lines().next().unwrap_or("").trim();
         let body_preview = if snippet.body.lines().count() > 1 {
-            format!("{} …", truncate_display(single_line_body, 40))
+            format!(
+                "{} {}",
+                style.truncate(single_line_body, 40),
+                style.glyph(Glyph::Ellipsis)
+            )
         } else {
-            truncate_display(single_line_body, 44)
+            style.truncate(single_line_body, 44)
         };
         let tags_cell = if snippet.tags.is_empty() {
             style.paint(Tone::Dim, "-")

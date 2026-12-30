@@ -6,7 +6,7 @@ use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::cli::utils::{format_duration, truncate_display};
+use crate::cli::utils::format_duration;
 use crate::models::{
     JobAction, RunStatus, ScheduleKind, ScheduleRun, ScheduledJob, TargetSelector,
 };
@@ -112,7 +112,7 @@ pub fn render_job_list(
         table.row(vec![
             style.paint(Tone::Strong, &job.name),
             state,
-            truncate_display(&sched, 28),
+            style.truncate(&sched, 28),
             job.action.kind().as_str().to_string(),
             format_target_brief(&job.target),
             next,

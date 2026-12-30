@@ -61,9 +61,11 @@ async fn execute_local(target: String, local: String, config: AppConfig) -> Resu
     );
 
     let kind = pick_kind(&connection, &config);
+    let style = Style::stderr();
+    let arrow = style.glyph(Glyph::Arrow);
 
     eprintln!(
-        "→  Forwarding {} → {} via {} ({})",
+        "{arrow}  Forwarding {} {arrow} {} via {} ({})",
         format_endpoint(&bind_host, bind_port),
         format_endpoint(&remote_host, remote_port),
         connection.name,
@@ -88,7 +90,7 @@ async fn execute_local(target: String, local: String, config: AppConfig) -> Resu
     .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     tokio::signal::ctrl_c().await.context("Ctrl+C handler")?;
-    eprintln!("\nShutting down tunnel…");
+    eprintln!("\nShutting down tunnel{}", style.glyph(Glyph::Ellipsis));
     handle.cancel().await;
     eprintln!("Done.");
     Ok(())
@@ -112,9 +114,10 @@ async fn execute_remote(target: String, remote: String, config: AppConfig) -> Re
         &connection.name,
     );
 
+    let style = Style::stderr();
+    let arrow = style.glyph(Glyph::Arrow);
     eprintln!(
-        "→  Remote forwarding {}:{} → {} via {} (subprocess)",
-        connection.name,
+        "{arrow}  Remote forwarding {} {arrow} {} via {} (subprocess)",
         format_endpoint(&remote_bind, remote_port),
         format_endpoint(&local_host, local_port),
         connection.name,
@@ -132,7 +135,7 @@ async fn execute_remote(target: String, remote: String, config: AppConfig) -> Re
     .await?;
 
     tokio::signal::ctrl_c().await.context("Ctrl+C handler")?;
-    eprintln!("\nShutting down tunnel…");
+    eprintln!("\nShutting down tunnel{}", style.glyph(Glyph::Ellipsis));
     handle.cancel().await;
     eprintln!("Done.");
     Ok(())

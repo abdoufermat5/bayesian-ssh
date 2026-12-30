@@ -23,11 +23,7 @@ pub fn report_cli_error(error: &anyhow::Error) {
 }
 
 fn format_cli_error(error: &anyhow::Error, style: &Style) -> String {
-    let error_label = if style.color {
-        "\x1b[1;31merror:\x1b[0m"
-    } else {
-        "error:"
-    };
+    let error_label = style.paint(Tone::Bad, "error:");
 
     let mut lines = vec![format!("{error_label} {error}")];
 
@@ -66,6 +62,14 @@ fn suggestion_for(error: &anyhow::Error) -> Option<&'static str> {
         );
     }
 
+    if (error_contains(error, "permission denied (") && !error_contains(error, "(os error"))
+        || error_contains(error, "authentication failed")
+    {
+        return Some(
+            "verify your SSH key (`bssh key list`), ssh-agent (`ssh-add -l`), or stored credentials (`bssh credentials set <host>`)",
+        );
+    }
+
     if error_contains(error, "permission denied") {
         return Some("check file permissions and ownership for the path shown above");
     }
@@ -93,11 +97,31 @@ fn suggestion_for(error: &anyhow::Error) -> Option<&'static str> {
         );
     }
 
+    if error_contains(error, "timed out") {
+        return Some(
+            "check network or VPN reachability and firewall rules, or increase `--timeout`",
+        );
+    }
+
     if error_contains(error, "no route to host")
         || error_contains(error, "failed to lookup address")
     {
         return Some(
             "check your network or VPN connection and inspect the host with `bssh show <name>`",
+        );
+    }
+
+    if error_contains(error, "revoked host key") {
+        return Some(
+            "this host key is marked `@revoked` in `~/.ssh/known_hosts`; verify with the host administrator before connecting",
+        );
+    }
+
+    if error_contains(error, "refusing under strict_host_key_checking=strict")
+        || error_contains(error, "unknown host")
+    {
+        return Some(
+            "verify the host key fingerprint and add it to `~/.ssh/known_hosts`, or set `strict_host_key_checking = \"accept-new\"`",
         );
     }
 
@@ -178,7 +202,7 @@ mod tests {
                 unicode: true,
             },
         );
-        assert!(colored.starts_with("\x1b[1;31merror:\x1b[0m "));
+        assert!(colored.starts_with("\x1b[31merror:\x1b[0m "));
         assert_eq!(strip_ansi(&colored), rendered);
     }
 
@@ -197,5 +221,42 @@ mod tests {
                 .unwrap()
                 .contains("bssh credentials unlock")
         );
+    }
+
+    #[test]
+    fn ssh_auth_host_key_and_timeout_errors_get_targeted_hints() {
+        let ssh_denied = anyhow::anyhow!("Permission denied (publickey,keyboard-interactive).");
+        let hint = suggestion_for(&ssh_denied).unwrap();
+        assert!(hint.contains("bssh key list"), "{hint}");
+        assert!(!hint.contains("file permissions"), "{hint}");
+
+        let auth_failed = anyhow::anyhow!("SSH authentication failed for alice@web");
+        assert!(
+            suggestion_for(&auth_failed)
+                .unwrap()
+                .contains("bssh credentials set")
+        );
+
+        let fs_denied = anyhow::anyhow!("Permission denied (os error 13)");
+        assert!(
+            suggestion_for(&fs_denied)
+                .unwrap()
+                .contains("file permissions")
+        );
+
+        let strict_unknown = anyhow::anyhow!(
+            "Unknown host web:22 (fingerprint: SHA256:abc)\nRefusing under strict_host_key_checking=strict."
+        );
+        assert!(
+            suggestion_for(&strict_unknown)
+                .unwrap()
+                .contains("accept-new")
+        );
+
+        let revoked = anyhow::anyhow!("REVOKED host key presented by web:22");
+        assert!(suggestion_for(&revoked).unwrap().contains("@revoked"));
+
+        let timeout = anyhow::anyhow!("Connection timed out after 5s");
+        assert!(suggestion_for(&timeout).unwrap().contains("--timeout"));
     }
 }

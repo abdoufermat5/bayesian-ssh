@@ -3,6 +3,7 @@ use crate::config::AppConfig;
 use crate::models::{Connection, validation};
 use crate::services::transport::cli_console;
 use crate::services::{ConnectOverrides, SshService};
+use crate::ui::{Glyph, Style};
 use anyhow::{Result, anyhow};
 use tracing::info;
 
@@ -86,8 +87,10 @@ pub async fn execute(args: ConnectArgs, config: AppConfig) -> Result<()> {
             .find(|summary| Some(summary.source.id) == connection.source_id)
             .map(|summary| summary.source.name)
             .unwrap_or_else(|| "its source".to_string());
+        let err_style = Style::stderr();
         eprintln!(
-            "⚠️  not seen in the last sync of {} (since {})",
+            "{} not seen in the last sync of {} (since {})",
+            err_style.mark(Glyph::Ask),
             source_name,
             stale_since.format("%Y-%m-%d")
         );
