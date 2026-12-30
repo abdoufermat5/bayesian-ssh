@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0-rc.2] - 2026-12-30
+
+### Changed
+- **Desktop rendering & concurrency performance (`bayesian-ssh-gpui`, `bssh-gui-core`).** Eliminated 60Hz idle/hidden/toast repaint storms, switched system tray updates to event-driven sync, split `SessionManager` into per-session + dedicated PTY writer locks, added LRU + per-row hashing to `TERMINAL_ROW_CACHE`, virtualized long lists (`Files`, `Replay`, `History`, `Trust Audit`, `AI Jail Audit`, `Scheduler History`) with `gpui::uniform_list`, memoized `TopologyMeshElement` and AI markdown parsing, replaced full-file `.cast` scanning with seek-tail probing, consolidated Tokio runtimes, throttled SFTP snapshot clones, buffered live recorder flushes, and parallelized batch commands.
+- **CLI, `bssh-mux`, `teams-proto`, and `ai-jail` performance.** Added `Zeroizing` in-process decryption caches for credential, source, and LLM vaults, parallelized AWS region/source sync/`ai ca trust`/tunnel health loops, offloaded blocking `known_hosts` and key loading off Tokio workers, added `RegexSet` prefiltering to AI redaction, fixed 4 MiB `bssh-mux` scrollback reattach & `RecvError::Lagged` resync, eliminated `teams-proto` base64/hash heap churn, and enabled `ai-jail` Landlock ABI `< 6.12` compatibility with `close_range`.
+- **Desktop & CLI UI/UX and accessibility polish.** Fixed WCAG 2.2 AA contrast in `NordicBrass`, `TactileCarbon`, and `AtelierPorcelain` Light Mode, added full keyboard navigation in Spotlight and Replay transport controls, fixed pinned dock occlusion, unified English UI copy in AI Assistant, added theme-aware tooltips, platform-aware shortcut labels (`⌘K`/`^⇧P`, `⌘B`/`^⇧B`, `⌘T`/`^⇧T`), larger window control hit targets, `NO_COLOR`/ASCII fallback fixes, empty `bssh export` JSON purity, and targeted SSH auth/host-key/timeout error hints.
+
+### Security
+- **Upgraded `zbus` (`5.19.0 → 5.19.2`, `6.9.0 → 6.10.0`) and `zvariant` (`5.15.1 → 5.15.2`)**, resolving `RUSTSEC-2026-0740`, `RUSTSEC-2026-0741`, and removing the legacy `RUSTSEC-2026-0724` ignore entry from `deny.toml`.
+
 ## [3.0.0-rc.1] - 2026-12-27
 
 ### Added

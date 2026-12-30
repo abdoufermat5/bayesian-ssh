@@ -1,6 +1,6 @@
 [package]
 name = "bssh-mux"
-version = "3.0.0-rc.1"
+version = "3.0.0-rc.2"
 edition = "2024"
 authors = ["Abdoufermat5"]
 description = "Lightweight static remote session multiplexer for Bayesian SSH v3 resilient reconnects"

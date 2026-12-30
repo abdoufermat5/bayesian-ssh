@@ -26,12 +26,6 @@ ignore = [
     # false "invalid signature", not a forgery. Removed once russh and
     # ed25519-dalek move to curve25519-dalek >= 5.1.
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not compiled: stable builds only" },
-    # zbus 5.19.0 (via accesskit_unix 0.22.1 and ashpd 0.13.13 inside
-    # gpui_platform_linux 0.3.0): zbus 6.x is already upgraded to 6.9.0; the
-    # remaining 5.x tree is only used on the user's session D-Bus by the
-    # unprivileged desktop GUI (never as a system-bus service). Remove once
-    # gpui_platform_linux migrates off zbus 5.x.
-    { id = "RUSTSEC-2026-0724", reason = "zbus 6.x patched to 6.9.0; remaining zbus 5.19.0 is session-bus desktop client only via gpui_platform_linux 0.3.0" },
 ]
 
 [licenses]
