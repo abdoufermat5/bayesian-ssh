@@ -2,7 +2,7 @@
 
 use crate::protocol::{
     MuxClientMsg, MuxServerMsg, MuxSessionInfo, ReplayChunk, compute_auth_hmac, generate_nonce,
-    read_frame, write_frame,
+    read_frame_with_buf, write_frame_with_buf,
 };
 use crate::server::token_path_for_socket;
 use anyhow::{Context, Result, bail};
@@ -10,6 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use std::path::Path;
 use std::sync::Arc;
+use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -17,6 +18,29 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const EVENT_CHANNEL_CAPACITY: usize = 512;
+const SOCKET_READ_BUF_BYTES: usize = 64 * 1024;
+const SOCKET_WRITE_SCRATCH_INIT: usize = 8 * 1024;
+
+struct FramedWriter {
+    half: OwnedWriteHalf,
+    scratch: Vec<u8>,
+}
+
+impl FramedWriter {
+    fn new(half: OwnedWriteHalf) -> Self {
+        Self {
+            half,
+            scratch: Vec::with_capacity(SOCKET_WRITE_SCRATCH_INIT),
+        }
+    }
+
+    async fn write_frame(
+        &mut self,
+        msg: &MuxClientMsg,
+    ) -> Result<(), crate::protocol::ProtocolError> {
+        write_frame_with_buf(&mut self.half, msg, &mut self.scratch).await
+    }
+}
 
 /// Snapshot returned after attaching to a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,11 +65,16 @@ pub enum MuxEvent {
     },
 }
 
+struct PendingReply {
+    expects_exited: bool,
+    tx: oneshot::Sender<MuxServerMsg>,
+}
+
 /// Authenticated client connection to a local `bssh-mux` daemon.
 pub struct MuxClient {
-    writer: Mutex<OwnedWriteHalf>,
+    writer: Mutex<FramedWriter>,
     rpc_lock: Mutex<()>,
-    pending_reply: Arc<Mutex<Option<oneshot::Sender<MuxServerMsg>>>>,
+    pending_reply: Arc<Mutex<Option<PendingReply>>>,
     event_rx: Mutex<Option<mpsc::Receiver<MuxEvent>>>,
     reader_task: JoinHandle<()>,
 }
@@ -64,27 +93,32 @@ impl MuxClient {
         let stream = UnixStream::connect(socket_path)
             .await
             .with_context(|| format!("connecting to bssh-mux socket {}", socket_path.display()))?;
-        let (mut reader, mut writer) = stream.into_split();
+        let (raw_reader, raw_writer) = stream.into_split();
+        let mut reader = BufReader::with_capacity(SOCKET_READ_BUF_BYTES, raw_reader);
+        let mut read_buf = Vec::with_capacity(SOCKET_WRITE_SCRATCH_INIT);
+        let mut writer = FramedWriter::new(raw_writer);
 
         let nonce = generate_nonce();
         let token_hmac = compute_auth_hmac(token.as_bytes(), &nonce);
-        write_frame(&mut writer, &MuxClientMsg::Auth { token_hmac, nonce }).await?;
+        writer
+            .write_frame(&MuxClientMsg::Auth { token_hmac, nonce })
+            .await?;
 
-        match read_frame::<_, MuxServerMsg>(&mut reader).await? {
+        match read_frame_with_buf::<_, MuxServerMsg>(&mut reader, &mut read_buf).await? {
             Some(MuxServerMsg::AuthOk) => {}
             Some(MuxServerMsg::AuthErr { reason }) => bail!("mux auth rejected: {reason}"),
             Some(other) => bail!("unexpected handshake response: {other:?}"),
             None => bail!("mux daemon closed connection during auth handshake"),
         }
 
-        let pending_reply: Arc<Mutex<Option<oneshot::Sender<MuxServerMsg>>>> =
-            Arc::new(Mutex::new(None));
+        let pending_reply: Arc<Mutex<Option<PendingReply>>> = Arc::new(Mutex::new(None));
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
 
         let reader_pending = Arc::clone(&pending_reply);
         let reader_task = tokio::spawn(async move {
+            let mut pending_replay: Vec<ReplayChunk> = Vec::new();
             loop {
-                match read_frame::<_, MuxServerMsg>(&mut reader).await {
+                match read_frame_with_buf::<_, MuxServerMsg>(&mut reader, &mut read_buf).await {
                     Ok(Some(MuxServerMsg::Output {
                         session_id,
                         seq,
@@ -104,15 +138,53 @@ impl MuxClient {
                         }
                     }
                     Ok(Some(MuxServerMsg::Exited { session_id, code })) => {
-                        let _ = event_tx.send(MuxEvent::Exited { session_id, code }).await;
+                        let delivered_to_rpc = {
+                            let mut guard = reader_pending.lock().await;
+                            if guard.as_ref().is_some_and(|p| p.expects_exited) {
+                                if let Some(pending) = guard.take() {
+                                    let _ =
+                                        pending.tx.send(MuxServerMsg::Exited { session_id, code });
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if !delivered_to_rpc {
+                            let _ = event_tx.send(MuxEvent::Exited { session_id, code }).await;
+                        }
+                    }
+                    Ok(Some(MuxServerMsg::ReplayBatch { chunks, .. })) => {
+                        pending_replay.extend(chunks);
+                    }
+                    Ok(Some(MuxServerMsg::Attached {
+                        session_id,
+                        mut replay_chunks,
+                        cols,
+                        rows,
+                    })) => {
+                        if !pending_replay.is_empty() {
+                            pending_replay.append(&mut replay_chunks);
+                            replay_chunks = std::mem::take(&mut pending_replay);
+                        }
+                        if let Some(pending) = reader_pending.lock().await.take() {
+                            let _ = pending.tx.send(MuxServerMsg::Attached {
+                                session_id,
+                                replay_chunks,
+                                cols,
+                                rows,
+                            });
+                        }
                     }
                     Ok(Some(reply)) => {
-                        if let Some(tx) = reader_pending.lock().await.take() {
-                            let _ = tx.send(reply);
+                        pending_replay.clear();
+                        if let Some(pending) = reader_pending.lock().await.take() {
+                            let _ = pending.tx.send(reply);
                         }
                     }
                     Ok(None) | Err(_) => {
                         // Drop any waiting RPC sender so callers unblock immediately.
+                        pending_replay.clear();
                         let _ = reader_pending.lock().await.take();
                         break;
                     }
@@ -237,17 +309,18 @@ impl MuxClient {
 
     async fn send_only(&self, msg: MuxClientMsg) -> Result<()> {
         let mut writer = self.writer.lock().await;
-        write_frame(&mut *writer, &msg).await?;
+        writer.write_frame(&msg).await?;
         Ok(())
     }
 
     async fn rpc(&self, msg: MuxClientMsg) -> Result<MuxServerMsg> {
         let _guard = self.rpc_lock.lock().await;
+        let expects_exited = matches!(msg, MuxClientMsg::KillSession { .. });
         let (tx, rx) = oneshot::channel();
-        *self.pending_reply.lock().await = Some(tx);
+        *self.pending_reply.lock().await = Some(PendingReply { expects_exited, tx });
         {
             let mut writer = self.writer.lock().await;
-            if let Err(err) = write_frame(&mut *writer, &msg).await {
+            if let Err(err) = writer.write_frame(&msg).await {
                 let _ = self.pending_reply.lock().await.take();
                 return Err(err.into());
             }

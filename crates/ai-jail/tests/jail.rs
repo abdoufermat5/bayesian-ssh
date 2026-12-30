@@ -209,3 +209,42 @@ fn closes_inherited_non_stdio_fds() {
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "closed");
 }
+
+#[test]
+fn help_flag_prints_usage_and_exits_zero() {
+    for flag in ["-h", "--help"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_bssh-jail"))
+            .arg(flag)
+            .output()
+            .expect("run bssh-jail --help");
+        assert!(out.status.success(), "expected exit 0 for {flag}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("usage: bssh-jail"),
+            "missing usage text for {flag}"
+        );
+    }
+}
+
+#[test]
+fn read_path_skips_not_found_but_reports_other_open_errors() {
+    if !landlock_works() {
+        return;
+    }
+    // Non-existent --read path is silently skipped (grants nothing).
+    let ok = jail(
+        &["--read", "/definitely-does-not-exist-bssh-jail"],
+        "echo ok",
+    );
+    assert!(ok.status.success());
+    assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "ok");
+
+    // Non-ENOENT open error (ENOTDIR: regular/device node used as parent dir) fails closed clearly.
+    let bad = jail(&["--read", "/dev/null/not-a-dir"], "echo should-not-run");
+    assert_eq!(bad.status.code(), Some(126));
+    assert!(bad.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("cannot open --read path"),
+        "expected descriptive --read open error, got: {stderr}"
+    );
+}

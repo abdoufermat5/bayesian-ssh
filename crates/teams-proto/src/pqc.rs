@@ -78,6 +78,7 @@ pub struct HybridWrappedKeyV2 {
     /// Sender's ephemeral X25519 public key (32 bytes).
     pub x25519_ephemeral_pk: PublicKey32,
     /// ML-KEM-768 ciphertext (1088 bytes).
+    #[serde(deserialize_with = "crate::wire::deserialize_exact_bytes::<_, MLKEM768_CT_LEN>")]
     pub mlkem768_ciphertext: Bytes,
     /// AES-256-GCM nonce (12 bytes).
     pub nonce: Nonce12,
@@ -112,6 +113,7 @@ pub struct HybridSignatureV2 {
     /// Classical Ed25519 signature (64 bytes).
     pub ed25519: Signature64,
     /// Post-quantum ML-DSA-65 signature (3309 bytes).
+    #[serde(deserialize_with = "crate::wire::deserialize_exact_bytes::<_, MLDSA65_SIG_LEN>")]
     pub ml_dsa_65: Bytes,
 }
 
@@ -175,13 +177,44 @@ pub fn pqc_wrap_aad(
     out
 }
 
+/// Byte length of [`pqc_wrap_kdf_info_bytes`].
+pub const PQC_WRAP_KDF_INFO_LEN: usize = kdf::WRAP_INFO_PREFIX.len() + 16 + 8;
+
+/// Stack-allocated canonical HKDF-SHA256 `info` parameter for hybrid wrapped key v2:
+/// `"bssh-pqc-v2-wrap" ‖ team_id (16) ‖ epoch_le64 (8)`.
+pub fn pqc_wrap_kdf_info_bytes(team_id: Uuid, epoch: u64) -> [u8; PQC_WRAP_KDF_INFO_LEN] {
+    let mut out = [0u8; PQC_WRAP_KDF_INFO_LEN];
+    let prefix_len = kdf::WRAP_INFO_PREFIX.len();
+    out[..prefix_len].copy_from_slice(kdf::WRAP_INFO_PREFIX);
+    out[prefix_len..prefix_len + 16].copy_from_slice(team_id.as_bytes());
+    out[prefix_len + 16..].copy_from_slice(&epoch.to_le_bytes());
+    out
+}
+
 /// Canonical HKDF-SHA256 `info` parameter for hybrid wrapped key v2:
 /// `"bssh-pqc-v2-wrap" ‖ team_id (16) ‖ epoch_le64 (8)`.
 pub fn pqc_wrap_kdf_info(team_id: Uuid, epoch: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(kdf::WRAP_INFO_PREFIX.len() + 16 + 8);
-    out.extend_from_slice(kdf::WRAP_INFO_PREFIX);
-    out.extend_from_slice(team_id.as_bytes());
-    out.extend_from_slice(&epoch.to_le_bytes());
+    pqc_wrap_kdf_info_bytes(team_id, epoch).to_vec()
+}
+
+/// Byte length of [`pair_ops_frame_aad_bytes`].
+pub const PAIR_OPS_FRAME_AAD_LEN: usize = domain::PAIR_OPS.len() + 16 + 16 + 8 + 1;
+
+/// Stack-allocated canonical AEAD associated data for a Pair-Ops relay frame:
+/// `PAIR_OPS ‖ room_id (16) ‖ sender_device_id (16) ‖ seq_be64 (8) ‖ kind_tag (1)`.
+pub fn pair_ops_frame_aad_bytes(
+    room_id: Uuid,
+    sender_device_id: Uuid,
+    seq: u64,
+    kind: PairOpsFrameKind,
+) -> [u8; PAIR_OPS_FRAME_AAD_LEN] {
+    let mut out = [0u8; PAIR_OPS_FRAME_AAD_LEN];
+    let dom = domain::PAIR_OPS.len();
+    out[..dom].copy_from_slice(domain::PAIR_OPS);
+    out[dom..dom + 16].copy_from_slice(room_id.as_bytes());
+    out[dom + 16..dom + 32].copy_from_slice(sender_device_id.as_bytes());
+    out[dom + 32..dom + 40].copy_from_slice(&seq.to_be_bytes());
+    out[dom + 40] = kind.tag();
     out
 }
 
@@ -193,13 +226,7 @@ pub fn pair_ops_frame_aad(
     seq: u64,
     kind: PairOpsFrameKind,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(domain::PAIR_OPS.len() + 16 + 16 + 8 + 1);
-    out.extend_from_slice(domain::PAIR_OPS);
-    out.extend_from_slice(room_id.as_bytes());
-    out.extend_from_slice(sender_device_id.as_bytes());
-    out.extend_from_slice(&seq.to_be_bytes());
-    out.push(kind.tag());
-    out
+    pair_ops_frame_aad_bytes(room_id, sender_device_id, seq, kind).to_vec()
 }
 
 #[cfg(test)]
@@ -320,5 +347,63 @@ mod tests {
         let json = serde_json::to_string(&frame).unwrap();
         let back: PairOpsFrameV1 = serde_json::from_str(&json).unwrap();
         assert_eq!(frame, back);
+    }
+
+    #[test]
+    fn fixed_size_pqc_fields_round_trip_and_reject_oversized_base64() {
+        let wrap = HybridWrappedKeyV2 {
+            version: HYBRID_WRAP_VERSION,
+            suite: PqcSuite::MlKem768X25519.as_u8(),
+            team_id: id(1),
+            epoch: 9,
+            x25519_ephemeral_pk: Fixed([2; 32]),
+            mlkem768_ciphertext: Bytes(vec![3; MLKEM768_CT_LEN]),
+            nonce: Fixed([4; 12]),
+            ciphertext: Bytes(vec![5; 48]),
+        };
+        let json = serde_json::to_string(&wrap).unwrap();
+        let back: HybridWrappedKeyV2 = serde_json::from_str(&json).unwrap();
+        assert_eq!(wrap, back);
+
+        // Oversized base64 string for mlkem768_ciphertext is rejected before decoding/allocating.
+        let mut oversized = wrap.clone();
+        oversized.mlkem768_ciphertext = Bytes(vec![0xaa; MLKEM768_CT_LEN * 8]);
+        let bad_json = serde_json::to_string(&oversized).unwrap();
+        assert!(serde_json::from_str::<HybridWrappedKeyV2>(&bad_json).is_err());
+
+        // Off-by-one byte that shares the same padded base64 char count (1089 vs 1088 -> both 1452 chars).
+        let mut one_over = wrap;
+        one_over.mlkem768_ciphertext = Bytes(vec![0xbb; MLKEM768_CT_LEN + 1]);
+        let one_over_json = serde_json::to_string(&one_over).unwrap();
+        assert!(serde_json::from_str::<HybridWrappedKeyV2>(&one_over_json).is_err());
+
+        let sig = HybridSignatureV2 {
+            ed25519: Fixed([7; 64]),
+            ml_dsa_65: Bytes(vec![8; MLDSA65_SIG_LEN]),
+        };
+        let sig_json = serde_json::to_string(&sig).unwrap();
+        assert_eq!(
+            serde_json::from_str::<HybridSignatureV2>(&sig_json).unwrap(),
+            sig
+        );
+
+        let huge_sig_json = format!(
+            r#"{{"ed25519":{},"ml_dsa_65":"{}"}}"#,
+            serde_json::to_string(&Fixed([7u8; 64])).unwrap(),
+            "A".repeat(64 * 1024),
+        );
+        assert!(serde_json::from_str::<HybridSignatureV2>(&huge_sig_json).is_err());
+    }
+
+    #[test]
+    fn stack_array_pqc_layouts_match_vec_helpers() {
+        let info = pqc_wrap_kdf_info_bytes(id(1), 42);
+        assert_eq!(info.as_slice(), pqc_wrap_kdf_info(id(1), 42).as_slice());
+
+        let aad = pair_ops_frame_aad_bytes(id(3), id(4), 9, PairOpsFrameKind::PeerInput);
+        assert_eq!(
+            aad.as_slice(),
+            pair_ops_frame_aad(id(3), id(4), 9, PairOpsFrameKind::PeerInput).as_slice()
+        );
     }
 }

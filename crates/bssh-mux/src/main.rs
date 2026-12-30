@@ -15,7 +15,14 @@ use uuid::Uuid;
 const DEFAULT_COLS: u16 = 120;
 const DEFAULT_ROWS: u16 = 34;
 const DAEMON_START_ATTEMPTS: usize = 60;
-const DAEMON_START_POLL: Duration = Duration::from_millis(50);
+
+fn daemon_start_poll_delay(attempt: usize) -> Duration {
+    match attempt {
+        0 => Duration::from_millis(10),
+        1 => Duration::from_millis(20),
+        _ => Duration::from_millis(50),
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -130,8 +137,8 @@ async fn connect_or_start_daemon(socket_path: &Path) -> Result<MuxClient> {
         .with_context(|| format!("spawning bssh-mux daemon for {}", socket_path.display()))?;
 
     let mut last_err = None;
-    for _ in 0..DAEMON_START_ATTEMPTS {
-        tokio::time::sleep(DAEMON_START_POLL).await;
+    for attempt in 0..DAEMON_START_ATTEMPTS {
+        tokio::time::sleep(daemon_start_poll_delay(attempt)).await;
         match MuxClient::connect(socket_path).await {
             Ok(client) => return Ok(client),
             Err(err) => last_err = Some(err),
@@ -200,7 +207,23 @@ async fn attach_interactive(client: &MuxClient, session_id: Uuid) -> Result<()> 
                 match event {
                     Some(MuxEvent::Output { session_id: ev_id, data, .. }) if ev_id == session_id => {
                         stdout.write_all(&data).await?;
+                        let mut exited = false;
+                        while let Ok(queued) = event_rx.try_recv() {
+                            match queued {
+                                MuxEvent::Output { session_id: next_id, data, .. } if next_id == session_id => {
+                                    stdout.write_all(&data).await?;
+                                }
+                                MuxEvent::Exited { session_id: next_id, .. } if next_id == session_id => {
+                                    exited = true;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
                         stdout.flush().await?;
+                        if exited {
+                            break;
+                        }
                     }
                     Some(MuxEvent::Exited { session_id: ev_id, .. }) if ev_id == session_id => {
                         break;

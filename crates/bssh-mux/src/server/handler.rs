@@ -1,17 +1,17 @@
 //! Per-client protocol framing and command dispatch for `bssh-mux`.
 
-use super::session::{LiveEvent, SessionHandle, decrement_attached, spawn_session};
+use super::session::{LiveEvent, SessionHandle, SessionState, decrement_attached, spawn_session};
 use crate::protocol::{
-    MuxClientMsg, MuxServerMsg, MuxSessionInfo, read_frame, verify_auth_hmac, write_frame,
+    MAX_REPLAY_BATCH_RAW_BYTES, MuxClientMsg, MuxServerMsg, MuxSessionInfo, batch_replay_chunks,
+    read_frame_with_buf, verify_auth_hmac, write_frame_with_buf,
 };
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use portable_pty::PtySize;
 use std::collections::HashMap;
-use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -20,6 +20,70 @@ use uuid::Uuid;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTBOUND_CHANNEL_CAPACITY: usize = 512;
+const SOCKET_READ_BUF_BYTES: usize = 64 * 1024;
+const SCRATCH_INIT_BYTES: usize = 8 * 1024;
+
+async fn forward_session_events(
+    session_id: Uuid,
+    state: Arc<Mutex<SessionState>>,
+    mut rx: broadcast::Receiver<LiveEvent>,
+    fwd_tx: mpsc::Sender<MuxServerMsg>,
+    mut last_sent_seq: u64,
+) {
+    loop {
+        match rx.recv().await {
+            Ok(LiveEvent::Output { seq, data }) => {
+                if seq <= last_sent_seq {
+                    continue;
+                }
+                for piece in data.chunks(MAX_REPLAY_BATCH_RAW_BYTES) {
+                    let frame = MuxServerMsg::Output {
+                        session_id,
+                        seq,
+                        data_b64: BASE64.encode(piece),
+                    };
+                    if fwd_tx.send(frame).await.is_err() {
+                        return;
+                    }
+                }
+                last_sent_seq = seq;
+            }
+            Ok(LiveEvent::Exited { code }) => {
+                let _ = fwd_tx.send(MuxServerMsg::Exited { session_id, code }).await;
+                break;
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                warn!(
+                    %session_id,
+                    skipped,
+                    last_sent_seq,
+                    "client output stream lagged; resyncing missed chunks from scrollback ring"
+                );
+                let missed = {
+                    let st = state.lock().expect("session state lock poisoned");
+                    st.ring.since(last_sent_seq)
+                };
+                for chunk in missed {
+                    if chunk.seq <= last_sent_seq {
+                        continue;
+                    }
+                    for piece in chunk.data.chunks(MAX_REPLAY_BATCH_RAW_BYTES) {
+                        let frame = MuxServerMsg::Output {
+                            session_id,
+                            seq: chunk.seq,
+                            data_b64: BASE64.encode(piece),
+                        };
+                        if fwd_tx.send(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                    last_sent_seq = chunk.seq;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
 
 pub(super) async fn handle_connection(
     stream: UnixStream,
@@ -27,35 +91,43 @@ pub(super) async fn handle_connection(
     sessions: Arc<RwLock<HashMap<Uuid, Arc<SessionHandle>>>>,
     ring_capacity: usize,
 ) -> Result<()> {
-    let (mut reader, mut writer) = stream.into_split();
+    let (raw_reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::with_capacity(SOCKET_READ_BUF_BYTES, raw_reader);
+    let mut read_buf = Vec::with_capacity(SCRATCH_INIT_BYTES);
+    let mut write_buf = Vec::with_capacity(SCRATCH_INIT_BYTES);
 
     // First frame must be a valid HMAC-authenticated Auth message.
-    let auth_frame = tokio::time::timeout(AUTH_TIMEOUT, read_frame::<_, MuxClientMsg>(&mut reader))
-        .await
-        .context("auth handshake timed out")??;
+    let auth_frame = tokio::time::timeout(
+        AUTH_TIMEOUT,
+        read_frame_with_buf::<_, MuxClientMsg>(&mut reader, &mut read_buf),
+    )
+    .await
+    .context("auth handshake timed out")??;
 
     match auth_frame {
         Some(MuxClientMsg::Auth { token_hmac, nonce })
             if verify_auth_hmac(token.as_bytes(), &nonce, &token_hmac) =>
         {
-            write_frame(&mut writer, &MuxServerMsg::AuthOk).await?;
+            write_frame_with_buf(&mut writer, &MuxServerMsg::AuthOk, &mut write_buf).await?;
         }
         Some(MuxClientMsg::Auth { .. }) => {
-            let _ = write_frame(
+            let _ = write_frame_with_buf(
                 &mut writer,
                 &MuxServerMsg::AuthErr {
                     reason: "invalid authentication tag".into(),
                 },
+                &mut write_buf,
             )
             .await;
             bail!("client authentication failed");
         }
         Some(_) => {
-            let _ = write_frame(
+            let _ = write_frame_with_buf(
                 &mut writer,
                 &MuxServerMsg::AuthErr {
                     reason: "expected auth frame first".into(),
                 },
+                &mut write_buf,
             )
             .await;
             bail!("client sent non-auth message before handshake");
@@ -66,7 +138,10 @@ pub(super) async fn handle_connection(
     let (out_tx, mut out_rx) = mpsc::channel::<MuxServerMsg>(OUTBOUND_CHANNEL_CAPACITY);
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            if write_frame(&mut writer, &msg).await.is_err() {
+            if write_frame_with_buf(&mut writer, &msg, &mut write_buf)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -74,7 +149,8 @@ pub(super) async fn handle_connection(
 
     let mut attached: HashMap<Uuid, (Arc<SessionHandle>, JoinHandle<()>)> = HashMap::new();
 
-    while let Some(msg) = read_frame::<_, MuxClientMsg>(&mut reader).await? {
+    while let Some(msg) = read_frame_with_buf::<_, MuxClientMsg>(&mut reader, &mut read_buf).await?
+    {
         match msg {
             MuxClientMsg::Auth { .. } => {
                 let _ = out_tx
@@ -142,7 +218,7 @@ pub(super) async fn handle_connection(
                 }
 
                 // Subscribe BEFORE taking the ring snapshot so zero output frames are dropped.
-                let mut rx = session.tx.subscribe();
+                let rx = session.tx.subscribe();
                 let (replay_chunks, cols, rows, sent_seq) = {
                     let mut state = session.state.lock().expect("session state lock poisoned");
                     state.info.attached_clients = state.info.attached_clients.saturating_add(1);
@@ -151,49 +227,39 @@ pub(super) async fn handle_connection(
                     (chunks, state.info.cols, state.info.rows, latest_replayed)
                 };
 
-                if out_tx
-                    .send(MuxServerMsg::Attached {
-                        session_id,
-                        replay_chunks,
-                        cols,
-                        rows,
-                    })
-                    .await
-                    .is_err()
+                let mut batches = batch_replay_chunks(replay_chunks);
+                let final_batch = batches.pop().unwrap_or_default();
+                let mut send_failed = false;
+                for chunks in batches {
+                    if out_tx
+                        .send(MuxServerMsg::ReplayBatch { session_id, chunks })
+                        .await
+                        .is_err()
+                    {
+                        send_failed = true;
+                        break;
+                    }
+                }
+                if send_failed
+                    || out_tx
+                        .send(MuxServerMsg::Attached {
+                            session_id,
+                            replay_chunks: final_batch,
+                            cols,
+                            rows,
+                        })
+                        .await
+                        .is_err()
                 {
                     decrement_attached(&session);
                     break;
                 }
 
                 let fwd_tx = out_tx.clone();
-                let fwd_task = tokio::spawn(async move {
-                    loop {
-                        match rx.recv().await {
-                            Ok(LiveEvent::Output { seq, data }) => {
-                                if seq <= sent_seq {
-                                    continue;
-                                }
-                                let frame = MuxServerMsg::Output {
-                                    session_id,
-                                    seq,
-                                    data_b64: BASE64.encode(&data),
-                                };
-                                if fwd_tx.send(frame).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(LiveEvent::Exited { code }) => {
-                                let _ =
-                                    fwd_tx.send(MuxServerMsg::Exited { session_id, code }).await;
-                                break;
-                            }
-                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                warn!(%session_id, skipped, "client output stream lagged");
-                            }
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                });
+                let fwd_state = Arc::clone(&session.state);
+                let fwd_task = tokio::spawn(forward_session_events(
+                    session_id, fwd_state, rx, fwd_tx, sent_seq,
+                ));
                 attached.insert(session_id, (session, fwd_task));
             }
             MuxClientMsg::Detach { session_id } => {
@@ -223,14 +289,7 @@ pub(super) async fn handle_connection(
                         .await;
                     continue;
                 };
-                let writer = Arc::clone(&session.writer);
-                let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                    let mut w = writer.lock().expect("pty writer lock poisoned");
-                    w.write_all(&bytes)?;
-                    w.flush()
-                })
-                .await;
-                if let Ok(Err(err)) = write_res {
+                if let Err(err) = session.write_pty(bytes).await {
                     let _ = out_tx
                         .send(MuxServerMsg::Error {
                             message: format!("failed writing to PTY: {err}"),
@@ -254,34 +313,16 @@ pub(super) async fn handle_connection(
                 };
                 let cols = cols.max(1);
                 let rows = rows.max(1);
-                let master = Arc::clone(&session.master);
-                let resize_res = tokio::task::spawn_blocking(move || {
-                    let m = master.lock().expect("pty master lock poisoned");
-                    m.resize(PtySize {
-                        rows,
-                        cols,
-                        pixel_width: 0,
-                        pixel_height: 0,
-                    })
-                })
-                .await;
-                match resize_res {
-                    Ok(Ok(())) => {
+                match session.resize_pty(cols, rows).await {
+                    Ok(()) => {
                         let mut state = session.state.lock().expect("session state lock poisoned");
                         state.info.cols = cols;
                         state.info.rows = rows;
                     }
-                    Ok(Err(err)) => {
-                        let _ = out_tx
-                            .send(MuxServerMsg::Error {
-                                message: format!("resize failed: {err}"),
-                            })
-                            .await;
-                    }
                     Err(err) => {
                         let _ = out_tx
                             .send(MuxServerMsg::Error {
-                                message: format!("resize task panicked: {err}"),
+                                message: format!("resize failed: {err}"),
                             })
                             .await;
                     }
@@ -326,4 +367,81 @@ pub(super) async fn handle_connection(
     drop(out_tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ring::ScrollbackRing;
+
+    #[tokio::test]
+    async fn lagged_broadcast_receiver_resyncs_missing_chunks_from_ring() {
+        let session_id = Uuid::new_v4();
+        let state = Arc::new(Mutex::new(SessionState {
+            info: MuxSessionInfo {
+                id: session_id,
+                name: "lag-test".into(),
+                cols: 80,
+                rows: 24,
+                created_at_ms: 0,
+                alive: true,
+                exit_code: None,
+                latest_seq: 0,
+                last_cwd: None,
+                last_command_marker: None,
+                attached_clients: 1,
+            },
+            ring: ScrollbackRing::new(1024 * 1024),
+        }));
+
+        // Small broadcast capacity guarantees RecvError::Lagged when 24 chunks burst.
+        let (tx, rx) = broadcast::channel(4);
+        let (fwd_tx, mut fwd_rx) = mpsc::channel(64);
+
+        for i in 1..=24u64 {
+            let payload: Arc<[u8]> = Arc::from(format!("chunk-{i:02}\n").into_bytes());
+            let seq = {
+                let mut st = state.lock().unwrap();
+                let seq = st.ring.push(Arc::clone(&payload));
+                st.info.latest_seq = seq;
+                seq
+            };
+            let _ = tx.send(LiveEvent::Output { seq, data: payload });
+        }
+        let _ = tx.send(LiveEvent::Exited { code: Some(0) });
+
+        let task = tokio::spawn(forward_session_events(
+            session_id,
+            Arc::clone(&state),
+            rx,
+            fwd_tx,
+            0,
+        ));
+
+        let mut received_seqs = Vec::new();
+        let mut combined = Vec::new();
+        let mut saw_exit = None;
+        while let Some(msg) = fwd_rx.recv().await {
+            match msg {
+                MuxServerMsg::Output { seq, data_b64, .. } => {
+                    received_seqs.push(seq);
+                    combined.extend_from_slice(&BASE64.decode(data_b64.as_bytes()).unwrap());
+                }
+                MuxServerMsg::Exited { code, .. } => {
+                    saw_exit = Some(code);
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        task.await.unwrap();
+
+        let expected_seqs: Vec<u64> = (1..=24).collect();
+        assert_eq!(
+            received_seqs, expected_seqs,
+            "all lagged chunks must be recovered in order with zero drops or duplicates"
+        );
+        let expected_text: String = (1..=24).map(|i| format!("chunk-{i:02}\n")).collect();
+        assert_eq!(String::from_utf8(combined).unwrap(), expected_text);
+        assert_eq!(saw_exit, Some(Some(0)));
+    }
 }

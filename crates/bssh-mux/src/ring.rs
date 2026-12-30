@@ -5,7 +5,9 @@
 
 use crate::protocol::{ReplayChunk, now_millis};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Default scrollback memory budget per session (4 MiB).
 pub const DEFAULT_RING_CAPACITY_BYTES: usize = 4 * 1024 * 1024;
@@ -74,7 +76,8 @@ impl ScrollbackRing {
     }
 
     /// Append a chunk, scan OSC 7/133 state, evict oldest chunks over budget, and return its seq.
-    pub fn push(&mut self, mut data: Vec<u8>) -> u64 {
+    pub fn push(&mut self, data: impl Into<Arc<[u8]>>) -> u64 {
+        let data: Arc<[u8]> = data.into();
         self.scan_osc_markers(&data);
 
         let seq = self.next_seq;
@@ -84,10 +87,12 @@ impl ScrollbackRing {
             return seq;
         }
 
-        if data.len() > self.capacity_bytes {
-            let drain = data.len() - self.capacity_bytes;
-            data.drain(..drain);
-        }
+        let data = if data.len() > self.capacity_bytes {
+            let start = data.len() - self.capacity_bytes;
+            Arc::from(&data[start..])
+        } else {
+            data
+        };
 
         while self.total_bytes.saturating_add(data.len()) > self.capacity_bytes {
             let Some(oldest) = self.chunks.pop_front() else {
@@ -154,21 +159,31 @@ impl ScrollbackRing {
         if incoming.is_empty() {
             return;
         }
-        let mut combined = Vec::with_capacity(self.osc_carry.len() + incoming.len());
-        combined.extend_from_slice(&self.osc_carry);
-        combined.extend_from_slice(incoming);
+        // Fast path: no buffered partial OSC and no ESC byte in the incoming chunk.
+        if self.osc_carry.is_empty() && !incoming.contains(&0x1b) {
+            return;
+        }
+
+        let buf: Cow<'_, [u8]> = if self.osc_carry.is_empty() {
+            Cow::Borrowed(incoming)
+        } else {
+            let mut combined = Vec::with_capacity(self.osc_carry.len() + incoming.len());
+            combined.extend_from_slice(&self.osc_carry);
+            combined.extend_from_slice(incoming);
+            Cow::Owned(combined)
+        };
 
         let mut i = 0;
         let mut trailing_osc_start: Option<usize> = None;
 
-        while i + 1 < combined.len() {
-            if combined[i] == 0x1b && combined[i + 1] == b']' {
+        while i + 1 < buf.len() {
+            if buf[i] == 0x1b && buf[i + 1] == b']' {
                 let body_start = i + 2;
-                let Some((body_end, next_i)) = find_osc_terminator(&combined, body_start) else {
+                let Some((body_end, next_i)) = find_osc_terminator(&buf, body_start) else {
                     trailing_osc_start = Some(i);
                     break;
                 };
-                self.parse_osc_body(&combined[body_start..body_end]);
+                self.parse_osc_body(&buf[body_start..body_end]);
                 i = next_i;
             } else {
                 i += 1;
@@ -177,11 +192,11 @@ impl ScrollbackRing {
 
         self.osc_carry.clear();
         if let Some(start) = trailing_osc_start {
-            let tail = &combined[start..];
+            let tail = &buf[start..];
             if tail.len() <= MAX_OSC_CARRY_BYTES {
                 self.osc_carry.extend_from_slice(tail);
             }
-        } else if combined.last() == Some(&0x1b) {
+        } else if buf.last() == Some(&0x1b) {
             self.osc_carry.push(0x1b);
         }
     }
@@ -271,8 +286,8 @@ mod tests {
 
         let delta = ring.since(1);
         assert_eq!(delta.iter().map(|c| c.seq).collect::<Vec<_>>(), vec![2, 3]);
-        assert_eq!(delta[0].data, b"beta");
-        assert_eq!(delta[1].data, b"gamma");
+        assert_eq!(delta[0].data.as_ref(), b"beta");
+        assert_eq!(delta[1].data.as_ref(), b"gamma");
 
         assert!(ring.since(3).is_empty());
         assert!(ring.since(99).is_empty());
@@ -299,7 +314,7 @@ mod tests {
         let seq = ring.push(b"0123456789".to_vec());
         assert_eq!(seq, 1);
         assert_eq!(ring.total_bytes(), 5);
-        assert_eq!(ring.since(0)[0].data, b"56789");
+        assert_eq!(ring.since(0)[0].data.as_ref(), b"56789");
     }
 
     #[test]

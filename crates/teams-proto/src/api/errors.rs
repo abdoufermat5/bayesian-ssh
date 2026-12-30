@@ -1,6 +1,7 @@
 //! Response error body and the error code vocabulary.
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// Body of every non-2xx response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -8,6 +9,14 @@ pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
 }
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,4 +62,35 @@ pub enum ErrorCode {
     /// A code this client doesn't know (sent by a newer server).
     #[serde(other)]
     Unknown,
+}
+
+impl ErrorCode {
+    /// Wire `snake_case` name of this error code.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::SeatLimit => "seat_limit",
+            Self::InvalidSignature => "invalid_signature",
+            Self::RotationRequired => "rotation_required",
+            Self::AuditChainBroken => "audit_chain_broken",
+            Self::ClientTooOld => "client_too_old",
+            Self::RateLimited => "rate_limited",
+            Self::Internal => "internal",
+            Self::PaymentRequired => "payment_required",
+            Self::EmailVerificationRequired => "email_verification_required",
+            Self::InvalidEmailCode => "invalid_email_code",
+            Self::AuditQuotaExceeded => "audit_quota_exceeded",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }

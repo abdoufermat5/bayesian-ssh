@@ -4,6 +4,8 @@ use super::teams::MemberKind;
 use crate::wire::{Bytes, Hash32, Nonce12, Signature64};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -70,6 +72,32 @@ impl AuditKind {
             "ai_run" => AuditKind::AiRun,
             _ => return None,
         })
+    }
+}
+
+/// Error returned when parsing an unknown [`AuditKind`] string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseAuditKindError;
+
+impl fmt::Display for ParseAuditKindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unknown audit kind")
+    }
+}
+
+impl std::error::Error for ParseAuditKindError {}
+
+impl fmt::Display for AuditKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AuditKind {
+    type Err = ParseAuditKindError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or(ParseAuditKindError)
     }
 }
 
@@ -210,28 +238,33 @@ pub struct AuditListQuery {
 }
 
 impl AuditListQuery {
+    /// Consume `self` and advance its pagination cursor to the page after `last`
+    /// without cloning filter strings.
+    pub fn into_after(mut self, last: &AuditRecord) -> AuditListQuery {
+        match self.order.unwrap_or_default() {
+            AuditOrder::Newest => {
+                self.before_received_at = Some(last.received_at);
+                self.before_device_id = Some(last.event.device_id);
+                self.before_seq = Some(last.event.seq);
+                self.after_device_id = None;
+                self.after_seq = None;
+            }
+            AuditOrder::Chain => {
+                self.after_device_id = Some(last.event.device_id);
+                self.after_seq = Some(last.event.seq);
+                self.before_received_at = None;
+                self.before_device_id = None;
+                self.before_seq = None;
+            }
+        }
+        self
+    }
+
     /// The query for the page after the one that ended with `last`: the
     /// cursor of the query's order is set from `last` (the other order's
     /// cursor is cleared), every other field is kept.
     pub fn after(&self, last: &AuditRecord) -> AuditListQuery {
-        let mut next = self.clone();
-        match self.order.unwrap_or_default() {
-            AuditOrder::Newest => {
-                next.before_received_at = Some(last.received_at);
-                next.before_device_id = Some(last.event.device_id);
-                next.before_seq = Some(last.event.seq);
-                next.after_device_id = None;
-                next.after_seq = None;
-            }
-            AuditOrder::Chain => {
-                next.after_device_id = Some(last.event.device_id);
-                next.after_seq = Some(last.event.seq);
-                next.before_received_at = None;
-                next.before_device_id = None;
-                next.before_seq = None;
-            }
-        }
-        next
+        self.clone().into_after(last)
     }
 }
 

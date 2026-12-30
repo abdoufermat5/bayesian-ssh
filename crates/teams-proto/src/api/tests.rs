@@ -173,3 +173,66 @@ fn after_sets_the_chain_cursor_in_chain_order() {
         (None, None, None)
     );
 }
+
+#[test]
+fn error_code_display_and_api_error_trait() {
+    let err = ApiError {
+        code: ErrorCode::AuditQuotaExceeded,
+        message: "storage full".into(),
+    };
+    assert_eq!(err.code.as_str(), "audit_quota_exceeded");
+    assert_eq!(err.code.to_string(), "audit_quota_exceeded");
+    assert_eq!(err.to_string(), "audit_quota_exceeded: storage full");
+    let dyn_err: &dyn std::error::Error = &err;
+    assert_eq!(dyn_err.to_string(), "audit_quota_exceeded: storage full");
+
+    for code in [
+        ErrorCode::InvalidRequest,
+        ErrorCode::Unauthorized,
+        ErrorCode::Forbidden,
+        ErrorCode::NotFound,
+        ErrorCode::Conflict,
+        ErrorCode::SeatLimit,
+        ErrorCode::InvalidSignature,
+        ErrorCode::RotationRequired,
+        ErrorCode::AuditChainBroken,
+        ErrorCode::ClientTooOld,
+        ErrorCode::RateLimited,
+        ErrorCode::Internal,
+        ErrorCode::PaymentRequired,
+        ErrorCode::EmailVerificationRequired,
+        ErrorCode::InvalidEmailCode,
+        ErrorCode::AuditQuotaExceeded,
+        ErrorCode::Unknown,
+    ] {
+        let json = serde_json::to_string(&code).unwrap();
+        assert_eq!(json, format!("\"{}\"", code.as_str()));
+    }
+}
+
+#[test]
+fn audit_kind_display_from_str_and_into_after() {
+    for kind in [
+        AuditKind::SessionStart,
+        AuditKind::SessionEnd,
+        AuditKind::VaultRead,
+        AuditKind::VaultWrite,
+        AuditKind::AiCall,
+        AuditKind::AiApproval,
+        AuditKind::AiChange,
+        AuditKind::AiRun,
+    ] {
+        let s = kind.to_string();
+        assert_eq!(s, kind.as_str());
+        assert_eq!(s.parse::<AuditKind>().unwrap(), kind);
+    }
+    assert!("not_a_kind".parse::<AuditKind>().is_err());
+
+    let rec = record(4, 7, 1_700_000_500);
+    let q = AuditListQuery {
+        actor: Some("ci".into()),
+        limit: Some(50),
+        ..Default::default()
+    };
+    assert_eq!(q.after(&rec), q.into_after(&rec));
+}

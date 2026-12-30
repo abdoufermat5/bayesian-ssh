@@ -318,3 +318,110 @@ fn policy_signing_bytes_bind_every_field() {
     other.signed_at += chrono::Duration::seconds(1);
     assert_ne!(base, policy_signing_bytes(id(1), &other));
 }
+
+#[test]
+fn streaming_audit_event_hash_matches_materialized_signing_bytes() {
+    use crate::api::{AuditActor, AuditDetail, MemberKind};
+
+    let v1 = sample_event();
+    let mut v2_full = sample_event();
+    v2_full.kind = AuditKind::AiCall;
+    v2_full.actor = Some(AuditActor {
+        kind: MemberKind::Agent,
+        name: "ops-agent-with-a-very-long-name-to-exceed-default-slack".into(),
+        on_behalf_of: Some("alice@example.com".into()),
+    });
+    v2_full.detail = Some(AuditDetail {
+        key_version: 7,
+        nonce: Fixed([0x42; 12]),
+        ciphertext: Bytes(b"encrypted-audit-detail-payload".to_vec()),
+    });
+
+    let mut v2_no_obo = v2_full.clone();
+    v2_no_obo.actor.as_mut().unwrap().on_behalf_of = None;
+    v2_no_obo.detail = None;
+
+    for ev in [v1, v2_full, v2_no_obo] {
+        let materialized = audit_signing_bytes(&ev);
+        assert_eq!(
+            materialized.len(),
+            materialized.capacity(),
+            "audit_signing_bytes should pre-size without reallocation"
+        );
+        let mut h = Sha256::new();
+        h.update(&materialized);
+        h.update(ev.signature.as_bytes());
+        let expected = Fixed(h.finalize().into());
+        assert_eq!(audit_event_hash(&ev), expected);
+    }
+}
+
+#[test]
+fn fixed_array_layouts_and_exact_capacities_match() {
+    let e = sample_entry();
+    assert_eq!(
+        entry_aad_bytes(
+            id(1),
+            e.entry_id,
+            e.base_revision,
+            e.key_version,
+            e.author_device_id
+        )
+        .as_slice(),
+        entry_aad(
+            id(1),
+            e.entry_id,
+            e.base_revision,
+            e.key_version,
+            e.author_device_id
+        )
+        .as_slice()
+    );
+    let es = entry_signing_bytes(id(1), &e);
+    assert_eq!(es.len(), es.capacity());
+
+    let kw = WrappedKey {
+        team_id: id(1),
+        key_version: 4,
+        recipient_device_id: id(2),
+        wrapping_device_id: id(3),
+        ephemeral_public: Fixed([10; 32]),
+        nonce: Fixed([11; 12]),
+        ciphertext: Bytes(b"wrapped".to_vec()),
+        signature: Fixed::ZERO,
+    };
+    assert_eq!(
+        key_wrap_aad_bytes(
+            kw.team_id,
+            kw.key_version,
+            kw.recipient_device_id,
+            kw.wrapping_device_id
+        )
+        .as_slice(),
+        key_wrap_aad(
+            kw.team_id,
+            kw.key_version,
+            kw.recipient_device_id,
+            kw.wrapping_device_id
+        )
+        .as_slice()
+    );
+    let kws = key_wrap_signing_bytes(&kw);
+    assert_eq!(kws.len(), kws.capacity());
+
+    let nonce = Fixed([0xab; 32]);
+    assert_eq!(
+        auth_signing_bytes_array(id(1), id(2), &nonce).as_slice(),
+        auth_signing_bytes(id(1), id(2), &nonce).as_slice()
+    );
+
+    let ev = sample_event();
+    assert_eq!(
+        audit_detail_aad_bytes(&ev, 2).as_slice(),
+        audit_detail_aad(&ev, 2).as_slice()
+    );
+    assert_eq!(
+        relay_wrap_aad_bytes(id(1), id(2)).as_slice(),
+        relay_wrap_aad(id(1), id(2)).as_slice()
+    );
+}

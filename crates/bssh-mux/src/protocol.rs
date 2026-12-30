@@ -4,12 +4,16 @@
 //! `[u32 big-endian length][UTF-8 JSON payload]`, capped at [`MAX_FRAME_LEN`]
 //! bytes (4 MiB) to prevent memory exhaustion on malformed or malicious input.
 
+use base64::Engine as _;
+use base64::display::Base64Display;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::Sha256;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -20,15 +24,102 @@ type HmacSha256 = Hmac<Sha256>;
 /// Maximum allowed wire frame payload size (4 MiB).
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 
+/// Maximum raw payload bytes packed into a single replay frame (~2.67 MiB base64),
+/// leaving generous headroom below [`MAX_FRAME_LEN`].
+pub const MAX_REPLAY_BATCH_RAW_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum chunk entries per replay frame so per-chunk JSON metadata cannot push
+/// a frame of tiny chunks past [`MAX_FRAME_LEN`].
+pub const MAX_REPLAY_BATCH_CHUNKS: usize = 4096;
+
+/// Reusable scratch buffers larger than this are shrunk back after giant frames.
+const SCRATCH_SHRINK_THRESHOLD: usize = 64 * 1024;
+
 /// Wire protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+mod b64_arc_bytes {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(bytes: &Arc<[u8]>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&Base64Display::new(bytes.as_ref(), &BASE64))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<[u8]>, D::Error> {
+        struct Visitor;
+
+        impl de::Visitor<'_> for Visitor {
+            type Value = Arc<[u8]>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a standard base64 string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                BASE64
+                    .decode(v.as_bytes())
+                    .map(Arc::from)
+                    .map_err(de::Error::custom)
+            }
+        }
+
+        d.deserialize_str(Visitor)
+    }
+}
 
 /// A single sequenced chunk of raw PTY output stored in the scrollback ring.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplayChunk {
     pub seq: u64,
     pub timestamp_ms: i64,
-    pub data: Vec<u8>,
+    #[serde(with = "b64_arc_bytes")]
+    pub data: Arc<[u8]>,
+}
+
+/// Split `chunks` into wire-safe batches that each serialize well below [`MAX_FRAME_LEN`].
+///
+/// Always returns at least one batch (possibly empty) so the final batch can be carried in
+/// [`MuxServerMsg::Attached`] and any preceding batches streamed as [`MuxServerMsg::ReplayBatch`].
+pub fn batch_replay_chunks(chunks: Vec<ReplayChunk>) -> Vec<Vec<ReplayChunk>> {
+    let mut batches: Vec<Vec<ReplayChunk>> = Vec::new();
+    let mut current: Vec<ReplayChunk> = Vec::new();
+    let mut current_bytes: usize = 0;
+
+    let push_piece = |batches: &mut Vec<Vec<ReplayChunk>>,
+                      current: &mut Vec<ReplayChunk>,
+                      current_bytes: &mut usize,
+                      piece: ReplayChunk| {
+        let len = piece.data.len();
+        if !current.is_empty()
+            && (*current_bytes + len > MAX_REPLAY_BATCH_RAW_BYTES
+                || current.len() >= MAX_REPLAY_BATCH_CHUNKS)
+        {
+            batches.push(std::mem::take(current));
+            *current_bytes = 0;
+        }
+        *current_bytes += len;
+        current.push(piece);
+    };
+
+    for chunk in chunks {
+        if chunk.data.len() <= MAX_REPLAY_BATCH_RAW_BYTES {
+            push_piece(&mut batches, &mut current, &mut current_bytes, chunk);
+        } else {
+            for slice in chunk.data.chunks(MAX_REPLAY_BATCH_RAW_BYTES) {
+                let piece = ReplayChunk {
+                    seq: chunk.seq,
+                    timestamp_ms: chunk.timestamp_ms,
+                    data: Arc::from(slice),
+                };
+                push_piece(&mut batches, &mut current, &mut current_bytes, piece);
+            }
+        }
+    }
+
+    if !current.is_empty() || batches.is_empty() {
+        batches.push(current);
+    }
+    batches
 }
 
 /// Summary metadata for a live or recently exited multiplexer session.
@@ -95,6 +186,12 @@ pub enum MuxServerMsg {
     SessionCreated {
         session_id: Uuid,
         name: String,
+    },
+    /// Intermediate batch of scrollback chunks streamed ahead of [`Self::Attached`]
+    /// when total replay exceeds a single wire frame budget.
+    ReplayBatch {
+        session_id: Uuid,
+        chunks: Vec<ReplayChunk>,
     },
     Attached {
         session_id: Uuid,
@@ -229,30 +326,58 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Write a single length-prefixed JSON frame using a reusable `scratch` buffer so
+/// `[len_be || payload]` is written in a single `write_all` call.
+pub async fn write_frame_with_buf<W, T>(
+    writer: &mut W,
+    msg: &T,
+    scratch: &mut Vec<u8>,
+) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    scratch.clear();
+    scratch.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut *scratch, msg)?;
+    let payload_len = scratch.len() - 4;
+    if payload_len > MAX_FRAME_LEN {
+        scratch.clear();
+        if scratch.capacity() > SCRATCH_SHRINK_THRESHOLD {
+            scratch.shrink_to(SCRATCH_SHRINK_THRESHOLD);
+        }
+        return Err(ProtocolError::FrameTooLarge {
+            len: payload_len,
+            max: MAX_FRAME_LEN,
+        });
+    }
+    scratch[..4].copy_from_slice(&(payload_len as u32).to_be_bytes());
+    writer.write_all(scratch).await?;
+    writer.flush().await?;
+    if scratch.capacity() > SCRATCH_SHRINK_THRESHOLD {
+        scratch.clear();
+        scratch.shrink_to(SCRATCH_SHRINK_THRESHOLD);
+    }
+    Ok(())
+}
+
 /// Write a single length-prefixed JSON frame and flush `writer`.
 pub async fn write_frame<W, T>(writer: &mut W, msg: &T) -> Result<(), ProtocolError>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let payload = serde_json::to_vec(msg)?;
-    if payload.len() > MAX_FRAME_LEN {
-        return Err(ProtocolError::FrameTooLarge {
-            len: payload.len(),
-            max: MAX_FRAME_LEN,
-        });
-    }
-    let len_be = (payload.len() as u32).to_be_bytes();
-    writer.write_all(&len_be).await?;
-    writer.write_all(&payload).await?;
-    writer.flush().await?;
-    Ok(())
+    let mut scratch = Vec::new();
+    write_frame_with_buf(writer, msg, &mut scratch).await
 }
 
-/// Read a single length-prefixed JSON frame from `reader`.
+/// Read a single length-prefixed JSON frame from `reader`, reusing `scratch` across calls.
 ///
 /// Returns `Ok(None)` only on a clean EOF at the boundary between frames.
-pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>, ProtocolError>
+pub async fn read_frame_with_buf<R, T>(
+    reader: &mut R,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<T>, ProtocolError>
 where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
@@ -273,95 +398,28 @@ where
         });
     }
 
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
-    let msg = serde_json::from_slice(&payload)?;
+    scratch.resize(len, 0);
+    reader.read_exact(scratch).await?;
+    let msg = serde_json::from_slice(scratch)?;
+    if scratch.capacity() > SCRATCH_SHRINK_THRESHOLD {
+        scratch.clear();
+        scratch.shrink_to(SCRATCH_SHRINK_THRESHOLD);
+    }
     Ok(Some(msg))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::duplex;
-
-    #[tokio::test]
-    async fn frame_round_trip_and_clean_eof() {
-        let (mut client_io, mut server_io) = duplex(4096);
-
-        let sent = MuxClientMsg::CreateSession {
-            name: "ops".into(),
-            cols: 120,
-            rows: 40,
-            shell: Some("/bin/bash".into()),
-        };
-        write_frame(&mut client_io, &sent).await.unwrap();
-        drop(client_io);
-
-        let received: Option<MuxClientMsg> = read_frame(&mut server_io).await.unwrap();
-        assert_eq!(received, Some(sent));
-
-        let eof: Option<MuxClientMsg> = read_frame(&mut server_io).await.unwrap();
-        assert_eq!(eof, None);
-    }
-
-    #[tokio::test]
-    async fn read_frame_rejects_oversized_payload() {
-        let (mut writer, mut reader) = duplex(1024);
-        let huge_len = ((MAX_FRAME_LEN + 1) as u32).to_be_bytes();
-        writer.write_all(&huge_len).await.unwrap();
-        writer.flush().await.unwrap();
-
-        let err = read_frame::<_, MuxServerMsg>(&mut reader)
-            .await
-            .expect_err("oversized frame must be rejected");
-        assert!(matches!(
-            err,
-            ProtocolError::FrameTooLarge { len, max }
-            if len == MAX_FRAME_LEN + 1 && max == MAX_FRAME_LEN
-        ));
-    }
-
-    #[tokio::test]
-    async fn write_frame_rejects_oversized_payload() {
-        let (mut writer, _reader) = duplex(1024);
-        let msg = MuxServerMsg::Error {
-            message: "x".repeat(MAX_FRAME_LEN + 16),
-        };
-        let err = write_frame(&mut writer, &msg)
-            .await
-            .expect_err("oversized outbound frame must be rejected");
-        assert!(matches!(err, ProtocolError::FrameTooLarge { .. }));
-    }
-
-    #[tokio::test]
-    async fn read_frame_errors_on_truncated_header() {
-        let (mut writer, mut reader) = duplex(64);
-        writer.write_all(&[0x00, 0x01]).await.unwrap();
-        drop(writer);
-
-        let err = read_frame::<_, MuxServerMsg>(&mut reader)
-            .await
-            .expect_err("truncated frame header must error");
-        assert!(matches!(err, ProtocolError::Io(_)));
-    }
-
-    #[test]
-    fn hmac_auth_verification() {
-        let secret = b"super-secret-socket-token";
-        let nonce = "0123456789abcdef0123456789abcdef";
-        let tag = compute_auth_hmac(secret, nonce);
-
-        assert!(verify_auth_hmac(secret, nonce, &tag));
-        assert!(verify_auth_hmac(secret, nonce, &tag.to_ascii_uppercase()));
-        assert!(!verify_auth_hmac(b"wrong-secret", nonce, &tag));
-        assert!(!verify_auth_hmac(secret, "different-nonce", &tag));
-        assert!(!verify_auth_hmac(secret, "", &tag));
-        assert!(!verify_auth_hmac(secret, nonce, "not-valid-hex!"));
-        assert!(!verify_auth_hmac(secret, nonce, "abcd"));
-
-        let mut tampered = tag.into_bytes();
-        tampered[0] = if tampered[0] == b'0' { b'1' } else { b'0' };
-        let tampered = String::from_utf8(tampered).unwrap();
-        assert!(!verify_auth_hmac(secret, nonce, &tampered));
-    }
+/// Read a single length-prefixed JSON frame from `reader`.
+///
+/// Returns `Ok(None)` only on a clean EOF at the boundary between frames.
+pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut scratch = Vec::new();
+    read_frame_with_buf(reader, &mut scratch).await
 }
+
+#[cfg(test)]
+#[path = "protocol_tests.rs"]
+mod tests;

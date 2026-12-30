@@ -1,8 +1,9 @@
 //! Binary field types. Everything binary travels as standard base64 (with
 //! padding); fixed-size fields reject the wrong length at deserialization.
 
-use base64::Engine;
+use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
+use base64::{DecodeSliceError, Engine};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::fmt;
 
@@ -29,15 +30,34 @@ impl<const N: usize> From<[u8; N]> for Fixed<N> {
     }
 }
 
+fn map_decode_slice_err<E: de::Error>(err: DecodeSliceError, expected_bytes: usize) -> E {
+    match err {
+        DecodeSliceError::OutputSliceTooSmall => E::custom(format_args!(
+            "decoded length exceeds {expected_bytes} bytes"
+        )),
+        DecodeSliceError::DecodeError(inner) => E::custom(inner),
+    }
+}
+
 impl<const N: usize> fmt::Debug for Fixed<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Fixed<{N}>({})", STANDARD.encode(self.0))
+        if N <= 96 {
+            let mut buf = [0u8; 128];
+            let len = STANDARD
+                .encode_slice(self.0, &mut buf)
+                .expect("128-byte stack buffer fits base64 of <= 96 bytes");
+            let encoded =
+                std::str::from_utf8(&buf[..len]).expect("base64 output is valid ASCII/UTF-8");
+            write!(f, "Fixed<{N}>({encoded})")
+        } else {
+            write!(f, "Fixed<{N}>({})", Base64Display::new(&self.0, &STANDARD))
+        }
     }
 }
 
 impl<const N: usize> Serialize for Fixed<N> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&STANDARD.encode(self.0))
+        s.collect_str(&Base64Display::new(&self.0, &STANDARD))
     }
 }
 
@@ -49,26 +69,24 @@ impl<'de, const N: usize> Deserialize<'de> for Fixed<N> {
             type Value = Fixed<N>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "a standard base64 string encoding exactly {N} bytes")
+                let expected_b64_len = N.div_ceil(3) * 4;
+                write!(
+                    f,
+                    "a standard base64 string of {expected_b64_len} characters encoding exactly {N} bytes"
+                )
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
                 let expected_b64_len = N.div_ceil(3) * 4;
                 if v.len() != expected_b64_len {
-                    return Err(de::Error::invalid_length(
-                        v.len(),
-                        &format!("{expected_b64_len} base64 characters ({N} bytes)").as_str(),
-                    ));
+                    return Err(de::Error::invalid_length(v.len(), &self));
                 }
                 let mut buf = [0u8; N];
                 let decoded = STANDARD
                     .decode_slice(v.as_bytes(), &mut buf)
-                    .map_err(de::Error::custom)?;
+                    .map_err(|err| map_decode_slice_err::<E>(err, N))?;
                 if decoded != N {
-                    return Err(de::Error::invalid_length(
-                        decoded,
-                        &format!("{N} bytes").as_str(),
-                    ));
+                    return Err(de::Error::invalid_length(decoded, &self));
                 }
                 Ok(Fixed(buf))
             }
@@ -90,8 +108,49 @@ impl fmt::Debug for Bytes {
 
 impl Serialize for Bytes {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&STANDARD.encode(&self.0))
+        s.collect_str(&Base64Display::new(&self.0, &STANDARD))
     }
+}
+
+/// Deserialize a [`Bytes`] field that must decode to exactly `N` raw bytes.
+///
+/// Validates the encoded base64 string length before allocating or decoding,
+/// preventing unbounded heap allocations on fixed-size wire fields (e.g. PQC
+/// ciphertexts and signatures).
+pub fn deserialize_exact_bytes<'de, D, const N: usize>(d: D) -> Result<Bytes, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct ExactBytesVisitor<const N: usize>;
+
+    impl<const N: usize> de::Visitor<'_> for ExactBytesVisitor<N> {
+        type Value = Bytes;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let expected_b64_len = N.div_ceil(3) * 4;
+            write!(
+                f,
+                "a standard base64 string of {expected_b64_len} characters encoding exactly {N} bytes"
+            )
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let expected_b64_len = N.div_ceil(3) * 4;
+            if v.len() != expected_b64_len {
+                return Err(de::Error::invalid_length(v.len(), &self));
+            }
+            let mut buf = vec![0; N];
+            let decoded = STANDARD
+                .decode_slice(v.as_bytes(), &mut buf)
+                .map_err(|err| map_decode_slice_err::<E>(err, N))?;
+            if decoded != N {
+                return Err(de::Error::invalid_length(decoded, &self));
+            }
+            Ok(Bytes(buf))
+        }
+    }
+
+    d.deserialize_str(ExactBytesVisitor::<N>)
 }
 
 impl<'de> Deserialize<'de> for Bytes {
@@ -179,5 +238,30 @@ mod tests {
         assert_eq!(serde_json::from_str::<Bytes>(&json).unwrap(), empty);
 
         assert!(serde_json::from_str::<Bytes>("\"not!valid!b64\"").is_err());
+    }
+
+    #[test]
+    fn fixed_debug_uses_stack_and_streaming_paths() {
+        let small = Fixed([7u8; 32]);
+        assert_eq!(
+            format!("{small:?}"),
+            "Fixed<32>(BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=)"
+        );
+
+        let large = Fixed([0xab; 128]);
+        let expected = format!("Fixed<128>({})", STANDARD.encode([0xab; 128]));
+        assert_eq!(format!("{large:?}"), expected);
+    }
+
+    #[test]
+    fn fixed_output_slice_too_small_error_is_clear() {
+        let one_over = serde_json::to_string(&Bytes(vec![1; 33])).unwrap();
+        let err = serde_json::from_str::<Fixed<32>>(&one_over)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exceeds 32 bytes"),
+            "unexpected error message: {err}"
+        );
     }
 }

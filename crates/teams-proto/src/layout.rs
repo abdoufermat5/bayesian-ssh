@@ -46,6 +46,87 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 
+/// Fixed-size stack byte writer for canonical AAD and signing layouts.
+struct ArrayWriter<const N: usize> {
+    buf: [u8; N],
+    pos: usize,
+}
+
+impl<const N: usize> ArrayWriter<N> {
+    fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            pos: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let end = self.pos + bytes.len();
+        self.buf[self.pos..end].copy_from_slice(bytes);
+        self.pos = end;
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        self.buf[self.pos] = byte;
+        self.pos += 1;
+    }
+
+    fn finish(self) -> [u8; N] {
+        debug_assert_eq!(self.pos, N);
+        self.buf
+    }
+}
+
+/// Internal sink implemented for [`Vec<u8>`] and [`Sha256`] so canonical layouts
+/// can be either materialized into a buffer or streamed directly into a hash
+/// without heap allocation.
+trait ByteSink {
+    fn push_bytes(&mut self, bytes: &[u8]);
+
+    fn push_byte(&mut self, byte: u8) {
+        self.push_bytes(&[byte]);
+    }
+}
+
+impl ByteSink for Vec<u8> {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        self.push(byte);
+    }
+}
+
+impl ByteSink for Sha256 {
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+}
+
+/// Byte length of [`entry_aad_bytes`].
+pub const ENTRY_AAD_LEN: usize = domain::ENTRY.len() + 16 * 3 + 8 + 4;
+
+/// Stack-allocated AEAD associated data for a vault entry.
+///
+/// `ENTRY ‖ team_id ‖ entry_id ‖ base_revision ‖ key_version ‖ author_device_id`
+pub fn entry_aad_bytes(
+    team_id: Uuid,
+    entry_id: Uuid,
+    base_revision: u64,
+    key_version: u32,
+    author_device_id: Uuid,
+) -> [u8; ENTRY_AAD_LEN] {
+    let mut w = ArrayWriter::<ENTRY_AAD_LEN>::new();
+    w.push_bytes(domain::ENTRY);
+    w.push_bytes(team_id.as_bytes());
+    w.push_bytes(entry_id.as_bytes());
+    w.push_bytes(&base_revision.to_be_bytes());
+    w.push_bytes(&key_version.to_be_bytes());
+    w.push_bytes(author_device_id.as_bytes());
+    w.finish()
+}
+
 /// AEAD associated data for a vault entry.
 ///
 /// `ENTRY ‖ team_id ‖ entry_id ‖ base_revision ‖ key_version ‖ author_device_id`
@@ -56,14 +137,14 @@ pub fn entry_aad(
     key_version: u32,
     author_device_id: Uuid,
 ) -> Vec<u8> {
-    let mut b = Vec::with_capacity(domain::ENTRY.len() + 16 * 3 + 8 + 4);
-    b.extend_from_slice(domain::ENTRY);
-    b.extend_from_slice(team_id.as_bytes());
-    b.extend_from_slice(entry_id.as_bytes());
-    b.extend_from_slice(&base_revision.to_be_bytes());
-    b.extend_from_slice(&key_version.to_be_bytes());
-    b.extend_from_slice(author_device_id.as_bytes());
-    b
+    entry_aad_bytes(
+        team_id,
+        entry_id,
+        base_revision,
+        key_version,
+        author_device_id,
+    )
+    .to_vec()
 }
 
 /// Bytes the author device signs for a vault entry:
@@ -72,16 +153,39 @@ pub fn entry_aad(
 /// The server verifies this signature before accepting a push, which stops a
 /// removed member's device from writing even though it can't read new entries.
 pub fn entry_signing_bytes(team_id: Uuid, entry: &EncryptedEntry) -> Vec<u8> {
-    let mut b = entry_aad(
+    let aad = entry_aad_bytes(
         team_id,
         entry.entry_id,
         entry.base_revision,
         entry.key_version,
         entry.author_device_id,
     );
+    let mut b = Vec::with_capacity(ENTRY_AAD_LEN + NONCE_LEN + 32);
+    b.extend_from_slice(&aad);
     b.extend_from_slice(entry.nonce.as_bytes());
     b.extend_from_slice(&sha256(&entry.ciphertext.0));
     b
+}
+
+/// Byte length of [`key_wrap_aad_bytes`].
+pub const KEY_WRAP_AAD_LEN: usize = domain::KEY_WRAP.len() + 16 * 3 + 4;
+
+/// Stack-allocated AEAD associated data for a wrapped team key.
+///
+/// `KEY_WRAP ‖ team_id ‖ key_version ‖ recipient_device_id ‖ wrapping_device_id`
+pub fn key_wrap_aad_bytes(
+    team_id: Uuid,
+    key_version: u32,
+    recipient_device_id: Uuid,
+    wrapping_device_id: Uuid,
+) -> [u8; KEY_WRAP_AAD_LEN] {
+    let mut w = ArrayWriter::<KEY_WRAP_AAD_LEN>::new();
+    w.push_bytes(domain::KEY_WRAP);
+    w.push_bytes(team_id.as_bytes());
+    w.push_bytes(&key_version.to_be_bytes());
+    w.push_bytes(recipient_device_id.as_bytes());
+    w.push_bytes(wrapping_device_id.as_bytes());
+    w.finish()
 }
 
 /// AEAD associated data for a wrapped team key.
@@ -93,13 +197,13 @@ pub fn key_wrap_aad(
     recipient_device_id: Uuid,
     wrapping_device_id: Uuid,
 ) -> Vec<u8> {
-    let mut b = Vec::with_capacity(domain::KEY_WRAP.len() + 16 * 3 + 4);
-    b.extend_from_slice(domain::KEY_WRAP);
-    b.extend_from_slice(team_id.as_bytes());
-    b.extend_from_slice(&key_version.to_be_bytes());
-    b.extend_from_slice(recipient_device_id.as_bytes());
-    b.extend_from_slice(wrapping_device_id.as_bytes());
-    b
+    key_wrap_aad_bytes(
+        team_id,
+        key_version,
+        recipient_device_id,
+        wrapping_device_id,
+    )
+    .to_vec()
 }
 
 /// Bytes the wrapping (admin) device signs:
@@ -108,16 +212,36 @@ pub fn key_wrap_aad(
 /// Recipients only accept a wrapped key whose signer is a pinned admin device,
 /// so the server can't hand them a team key of its own choosing.
 pub fn key_wrap_signing_bytes(key: &WrappedKey) -> Vec<u8> {
-    let mut b = key_wrap_aad(
+    let aad = key_wrap_aad_bytes(
         key.team_id,
         key.key_version,
         key.recipient_device_id,
         key.wrapping_device_id,
     );
+    let mut b = Vec::with_capacity(KEY_WRAP_AAD_LEN + 32 + NONCE_LEN + 32);
+    b.extend_from_slice(&aad);
     b.extend_from_slice(key.ephemeral_public.as_bytes());
     b.extend_from_slice(key.nonce.as_bytes());
     b.extend_from_slice(&sha256(&key.ciphertext.0));
     b
+}
+
+/// Byte length of [`auth_signing_bytes_array`].
+pub const AUTH_SIGNING_BYTES_LEN: usize = domain::AUTH.len() + 16 * 2 + 32;
+
+/// Stack-allocated bytes a device signs to answer an auth challenge:
+/// `AUTH ‖ challenge_id ‖ device_id ‖ challenge_nonce`.
+pub fn auth_signing_bytes_array(
+    challenge_id: Uuid,
+    device_id: Uuid,
+    nonce: &PublicKey32,
+) -> [u8; AUTH_SIGNING_BYTES_LEN] {
+    let mut w = ArrayWriter::<AUTH_SIGNING_BYTES_LEN>::new();
+    w.push_bytes(domain::AUTH);
+    w.push_bytes(challenge_id.as_bytes());
+    w.push_bytes(device_id.as_bytes());
+    w.push_bytes(nonce.as_bytes());
+    w.finish()
 }
 
 /// Bytes a device signs to answer an auth challenge:
@@ -128,12 +252,7 @@ pub fn key_wrap_signing_bytes(key: &WrappedKey) -> Vec<u8> {
 /// to prevent cross-server replay; any future protocol v2 that shares device
 /// keypairs across origins should bind the server origin in the signed bytes.
 pub fn auth_signing_bytes(challenge_id: Uuid, device_id: Uuid, nonce: &PublicKey32) -> Vec<u8> {
-    let mut b = Vec::with_capacity(domain::AUTH.len() + 16 * 2 + 32);
-    b.extend_from_slice(domain::AUTH);
-    b.extend_from_slice(challenge_id.as_bytes());
-    b.extend_from_slice(device_id.as_bytes());
-    b.extend_from_slice(nonce.as_bytes());
-    b
+    auth_signing_bytes_array(challenge_id, device_id, nonce).to_vec()
 }
 
 /// Does this event use the original (v1) signing layout? Kinds 1 to 4 with
@@ -143,21 +262,81 @@ pub fn audit_is_v1(event: &AuditEvent) -> bool {
     !event.kind.is_ai() && event.actor.is_none() && event.detail.is_none()
 }
 
-fn audit_fixed_fields(b: &mut Vec<u8>, event: &AuditEvent) {
-    b.extend_from_slice(event.team_id.as_bytes());
-    b.extend_from_slice(event.event_id.as_bytes());
-    b.extend_from_slice(event.device_id.as_bytes());
-    b.extend_from_slice(&event.seq.to_be_bytes());
-    b.push(event.kind.tag());
-    b.extend_from_slice(event.entry_id.unwrap_or(Uuid::nil()).as_bytes());
-    b.extend_from_slice(&event.occurred_at.timestamp_millis().to_be_bytes());
-    b.extend_from_slice(event.prev_hash.as_bytes());
+fn audit_fixed_fields<S: ByteSink>(sink: &mut S, event: &AuditEvent) {
+    sink.push_bytes(event.team_id.as_bytes());
+    sink.push_bytes(event.event_id.as_bytes());
+    sink.push_bytes(event.device_id.as_bytes());
+    sink.push_bytes(&event.seq.to_be_bytes());
+    sink.push_byte(event.kind.tag());
+    sink.push_bytes(event.entry_id.unwrap_or(Uuid::nil()).as_bytes());
+    sink.push_bytes(&event.occurred_at.timestamp_millis().to_be_bytes());
+    sink.push_bytes(event.prev_hash.as_bytes());
 }
 
-fn push_str(b: &mut Vec<u8>, s: &str) {
+fn push_str<S: ByteSink>(sink: &mut S, s: &str) {
     let len = u32::try_from(s.len()).expect("string length exceeds u32::MAX");
-    b.extend_from_slice(&len.to_be_bytes());
-    b.extend_from_slice(s.as_bytes());
+    sink.push_bytes(&len.to_be_bytes());
+    sink.push_bytes(s.as_bytes());
+}
+
+const AUDIT_FIXED_LEN: usize = 16 * 4 + 8 + 1 + 8 + 32;
+
+fn audit_signing_bytes_len(event: &AuditEvent) -> usize {
+    if audit_is_v1(event) {
+        return domain::AUDIT.len() + AUDIT_FIXED_LEN;
+    }
+    let actor_len = match &event.actor {
+        None => 1,
+        Some(a) => {
+            let obo_len = match &a.on_behalf_of {
+                None => 1,
+                Some(o) => 1 + 4 + o.len(),
+            };
+            1 + 1 + 4 + a.name.len() + obo_len
+        }
+    };
+    let detail_len = match &event.detail {
+        None => 1,
+        Some(_) => 1 + 4 + NONCE_LEN + 32,
+    };
+    domain::AUDIT_V2.len() + AUDIT_FIXED_LEN + actor_len + detail_len
+}
+
+fn write_audit_signing_bytes<S: ByteSink>(sink: &mut S, event: &AuditEvent) {
+    if audit_is_v1(event) {
+        sink.push_bytes(domain::AUDIT);
+        audit_fixed_fields(sink, event);
+        return;
+    }
+    sink.push_bytes(domain::AUDIT_V2);
+    audit_fixed_fields(sink, event);
+    match &event.actor {
+        None => sink.push_byte(0),
+        Some(a) => {
+            sink.push_byte(1);
+            sink.push_byte(match a.kind {
+                crate::api::MemberKind::Human => 1,
+                crate::api::MemberKind::Agent => 2,
+            });
+            push_str(sink, &a.name);
+            match &a.on_behalf_of {
+                None => sink.push_byte(0),
+                Some(o) => {
+                    sink.push_byte(1);
+                    push_str(sink, o);
+                }
+            }
+        }
+    }
+    match &event.detail {
+        None => sink.push_byte(0),
+        Some(d) => {
+            sink.push_byte(1);
+            sink.push_bytes(&d.key_version.to_be_bytes());
+            sink.push_bytes(d.nonce.as_bytes());
+            sink.push_bytes(&sha256(&d.ciphertext.0));
+        }
+    }
 }
 
 /// Bytes a device signs for an audit event.
@@ -173,56 +352,31 @@ fn push_str(b: &mut Vec<u8>, s: &str) {
 ///
 /// Panics if `actor.name` or `actor.on_behalf_of` exceeds `u32::MAX` bytes.
 pub fn audit_signing_bytes(event: &AuditEvent) -> Vec<u8> {
-    if audit_is_v1(event) {
-        let mut b = Vec::with_capacity(domain::AUDIT.len() + 16 * 4 + 8 + 1 + 8 + 32);
-        b.extend_from_slice(domain::AUDIT);
-        audit_fixed_fields(&mut b, event);
-        return b;
-    }
-    let mut b = Vec::with_capacity(domain::AUDIT_V2.len() + 16 * 4 + 8 + 1 + 8 + 32 + 64);
-    b.extend_from_slice(domain::AUDIT_V2);
-    audit_fixed_fields(&mut b, event);
-    match &event.actor {
-        None => b.push(0),
-        Some(a) => {
-            b.push(1);
-            b.push(match a.kind {
-                crate::api::MemberKind::Human => 1,
-                crate::api::MemberKind::Agent => 2,
-            });
-            push_str(&mut b, &a.name);
-            match &a.on_behalf_of {
-                None => b.push(0),
-                Some(o) => {
-                    b.push(1);
-                    push_str(&mut b, o);
-                }
-            }
-        }
-    }
-    match &event.detail {
-        None => b.push(0),
-        Some(d) => {
-            b.push(1);
-            b.extend_from_slice(&d.key_version.to_be_bytes());
-            b.extend_from_slice(d.nonce.as_bytes());
-            b.extend_from_slice(&sha256(&d.ciphertext.0));
-        }
-    }
+    let mut b = Vec::with_capacity(audit_signing_bytes_len(event));
+    write_audit_signing_bytes(&mut b, event);
     b
+}
+
+/// Byte length of [`audit_detail_aad_bytes`].
+pub const AUDIT_DETAIL_AAD_LEN: usize = domain::AUDIT_DETAIL.len() + 16 * 3 + 1 + 4;
+
+/// Stack-allocated AEAD associated data of an audit event's encrypted detail:
+/// `AUDIT_DETAIL ‖ team_id ‖ event_id ‖ device_id ‖ kind ‖ key_version`.
+pub fn audit_detail_aad_bytes(event: &AuditEvent, key_version: u32) -> [u8; AUDIT_DETAIL_AAD_LEN] {
+    let mut w = ArrayWriter::<AUDIT_DETAIL_AAD_LEN>::new();
+    w.push_bytes(domain::AUDIT_DETAIL);
+    w.push_bytes(event.team_id.as_bytes());
+    w.push_bytes(event.event_id.as_bytes());
+    w.push_bytes(event.device_id.as_bytes());
+    w.push_byte(event.kind.tag());
+    w.push_bytes(&key_version.to_be_bytes());
+    w.finish()
 }
 
 /// AEAD associated data of an audit event's encrypted detail:
 /// `AUDIT_DETAIL ‖ team_id ‖ event_id ‖ device_id ‖ kind ‖ key_version`.
 pub fn audit_detail_aad(event: &AuditEvent, key_version: u32) -> Vec<u8> {
-    let mut b = Vec::with_capacity(domain::AUDIT_DETAIL.len() + 16 * 3 + 1 + 4);
-    b.extend_from_slice(domain::AUDIT_DETAIL);
-    b.extend_from_slice(event.team_id.as_bytes());
-    b.extend_from_slice(event.event_id.as_bytes());
-    b.extend_from_slice(event.device_id.as_bytes());
-    b.push(event.kind.tag());
-    b.extend_from_slice(&key_version.to_be_bytes());
-    b
+    audit_detail_aad_bytes(event, key_version).to_vec()
 }
 
 /// Bytes an admin device signs for an agent policy:
@@ -245,28 +399,49 @@ pub fn policy_signing_bytes(team_id: Uuid, policy: &SignedAgentPolicy) -> Vec<u8
     b
 }
 
+/// Byte length of [`relay_aad_bytes`].
+pub const RELAY_AAD_LEN: usize = domain::RELAY.len() + 16 * 4 + 1 + 16;
+
+/// Stack-allocated AEAD associated data of a relay message's payload:
+/// `RELAY ‖ team_id ‖ message_id ‖ request_id ‖ kind ‖ sender_device_id ‖ created_at_ms ‖ expires_at_ms`.
+pub fn relay_aad_bytes(m: &RelayMessage) -> [u8; RELAY_AAD_LEN] {
+    let mut w = ArrayWriter::<RELAY_AAD_LEN>::new();
+    w.push_bytes(domain::RELAY);
+    w.push_bytes(m.team_id.as_bytes());
+    w.push_bytes(m.message_id.as_bytes());
+    w.push_bytes(m.request_id.as_bytes());
+    w.push_byte(m.kind.tag());
+    w.push_bytes(m.sender_device_id.as_bytes());
+    w.push_bytes(&m.created_at.timestamp_millis().to_be_bytes());
+    w.push_bytes(&m.expires_at.timestamp_millis().to_be_bytes());
+    w.finish()
+}
+
 /// AEAD associated data of a relay message's payload:
 /// `RELAY ‖ team_id ‖ message_id ‖ request_id ‖ kind ‖ sender_device_id ‖ created_at_ms ‖ expires_at_ms`.
 pub fn relay_aad(m: &RelayMessage) -> Vec<u8> {
-    let mut b = Vec::with_capacity(domain::RELAY.len() + 16 * 4 + 1 + 16);
-    b.extend_from_slice(domain::RELAY);
-    b.extend_from_slice(m.team_id.as_bytes());
-    b.extend_from_slice(m.message_id.as_bytes());
-    b.extend_from_slice(m.request_id.as_bytes());
-    b.push(m.kind.tag());
-    b.extend_from_slice(m.sender_device_id.as_bytes());
-    b.extend_from_slice(&m.created_at.timestamp_millis().to_be_bytes());
-    b.extend_from_slice(&m.expires_at.timestamp_millis().to_be_bytes());
-    b
+    relay_aad_bytes(m).to_vec()
+}
+
+/// Byte length of [`relay_wrap_aad_bytes`].
+pub const RELAY_WRAP_AAD_LEN: usize = domain::RELAY_WRAP.len() + 32;
+
+/// Stack-allocated AEAD associated data of one wrapped content key:
+/// `RELAY_WRAP ‖ message_id ‖ recipient_device_id`.
+pub fn relay_wrap_aad_bytes(
+    message_id: Uuid,
+    recipient_device_id: Uuid,
+) -> [u8; RELAY_WRAP_AAD_LEN] {
+    let mut w = ArrayWriter::<RELAY_WRAP_AAD_LEN>::new();
+    w.push_bytes(domain::RELAY_WRAP);
+    w.push_bytes(message_id.as_bytes());
+    w.push_bytes(recipient_device_id.as_bytes());
+    w.finish()
 }
 
 /// AEAD associated data of one wrapped content key: `RELAY_WRAP ‖ message_id ‖ recipient_device_id`.
 pub fn relay_wrap_aad(message_id: Uuid, recipient_device_id: Uuid) -> Vec<u8> {
-    let mut b = Vec::with_capacity(domain::RELAY_WRAP.len() + 32);
-    b.extend_from_slice(domain::RELAY_WRAP);
-    b.extend_from_slice(message_id.as_bytes());
-    b.extend_from_slice(recipient_device_id.as_bytes());
-    b
+    relay_wrap_aad_bytes(message_id, recipient_device_id).to_vec()
 }
 
 /// Bytes the sender device signs for a relay message:
@@ -274,7 +449,9 @@ pub fn relay_wrap_aad(message_id: Uuid, recipient_device_id: Uuid) -> Vec<u8> {
 /// recipient in order, `device_id ‖ ephemeral_public ‖ nonce ‖ SHA-256(wrapped_key)`.
 /// The `RELAY` domain makes it unusable as any other signature.
 pub fn relay_signing_bytes(m: &RelayMessage) -> Vec<u8> {
-    let mut b = relay_aad(m);
+    let aad = relay_aad_bytes(m);
+    let mut b = Vec::with_capacity(RELAY_AAD_LEN + NONCE_LEN + 32 + 32);
+    b.extend_from_slice(&aad);
     b.extend_from_slice(m.nonce.as_bytes());
     b.extend_from_slice(&sha256(&m.ciphertext.0));
     let mut r = Sha256::new();
@@ -295,7 +472,7 @@ pub fn relay_signing_bytes(m: &RelayMessage) -> Vec<u8> {
 /// [`AUDIT_GENESIS`]. A gap, reorder or edit breaks the chain.
 pub fn audit_event_hash(event: &AuditEvent) -> Hash32 {
     let mut h = Sha256::new();
-    h.update(audit_signing_bytes(event));
+    write_audit_signing_bytes(&mut h, event);
     h.update(event.signature.as_bytes());
     crate::wire::Fixed(h.finalize().into())
 }
