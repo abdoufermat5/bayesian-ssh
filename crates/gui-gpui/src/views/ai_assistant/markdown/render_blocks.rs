@@ -122,7 +122,7 @@ pub(super) fn render_code_block(
                                         cx.notify();
                                     }))
                                     .child(icon("terminal", 10.0, tokens.ai_amber))
-                                    .child("Insérer"),
+                                    .child("Insert"),
                             )
                         })
                         .child(

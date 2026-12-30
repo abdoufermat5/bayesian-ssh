@@ -14,6 +14,7 @@ use gpui::{
     WindowOptions, div, prelude::*, px,
 };
 
+use crate::components::tooltip::text_tooltip;
 use crate::theme_bridge::PaletteTokens;
 
 /// Application-level close interceptor invoked by the custom titlebar close (`×`) button.
@@ -66,57 +67,84 @@ pub fn render_window_controls(id_prefix: &'static str, tokens: &PaletteTokens) -
     let close_idle = tokens.tint(tokens.status_err, 0.72);
     let close_hover = tokens.status_err;
 
+    let hover_wash = tokens.hover_wash();
+
     div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(7.0))
-        .pl(px(4.0))
+        .gap(px(2.0))
+        .pl(px(2.0))
         .flex_shrink_0()
         .child(
             div()
                 .id((id_prefix, 1usize))
                 .window_control_area(WindowControlArea::Min)
-                .w(px(11.0))
-                .h(px(11.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(20.0))
+                .h(px(20.0))
                 .rounded_full()
-                .bg(min_idle)
                 .cursor_pointer()
-                .hover(move |s| s.bg(min_hover))
+                .hover(move |s| s.bg(hover_wash))
+                .tooltip(text_tooltip("Minimize window", tokens))
                 .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
                     cx.stop_propagation();
                 })
                 .on_click(|_ev, window, _cx| {
                     window.minimize_window();
-                }),
+                })
+                .child(
+                    div()
+                        .w(px(11.0))
+                        .h(px(11.0))
+                        .rounded_full()
+                        .bg(min_idle)
+                        .hover(move |s| s.bg(min_hover)),
+                ),
         )
         .child(
             div()
                 .id((id_prefix, 2usize))
                 .window_control_area(WindowControlArea::Max)
-                .w(px(11.0))
-                .h(px(11.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(20.0))
+                .h(px(20.0))
                 .rounded_full()
-                .bg(max_idle)
                 .cursor_pointer()
-                .hover(move |s| s.bg(max_hover))
+                .hover(move |s| s.bg(hover_wash))
+                .tooltip(text_tooltip("Maximize / restore window", tokens))
                 .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
                     cx.stop_propagation();
                 })
                 .on_click(|_ev, window, _cx| {
                     window.zoom_window();
-                }),
+                })
+                .child(
+                    div()
+                        .w(px(11.0))
+                        .h(px(11.0))
+                        .rounded_full()
+                        .bg(max_idle)
+                        .hover(move |s| s.bg(max_hover)),
+                ),
         )
         .child(
             div()
                 .id((id_prefix, 3usize))
                 .window_control_area(WindowControlArea::Close)
-                .w(px(11.0))
-                .h(px(11.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(20.0))
+                .h(px(20.0))
                 .rounded_full()
-                .bg(close_idle)
                 .cursor_pointer()
-                .hover(move |s| s.bg(close_hover))
+                .hover(move |s| s.bg(hover_wash))
+                .tooltip(text_tooltip("Close window", tokens))
                 .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
                     cx.stop_propagation();
                 })
@@ -131,7 +159,15 @@ pub fn render_window_controls(id_prefix: &'static str, tokens: &PaletteTokens) -
                     if should_close {
                         window.remove_window();
                     }
-                }),
+                })
+                .child(
+                    div()
+                        .w(px(11.0))
+                        .h(px(11.0))
+                        .rounded_full()
+                        .bg(close_idle)
+                        .hover(move |s| s.bg(close_hover)),
+                ),
         )
         .into_any_element()
 }

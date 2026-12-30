@@ -318,6 +318,7 @@ pub(super) fn render_remediation_queue(
                 div()
                     .text_size(px(11.0))
                     .text_color(tokens.text_muted)
+                    .text_center()
                     .child("Hosts without hybrid ML-KEM-768 KEX will appear here for remediation."),
             )
             .into_any_element()
@@ -341,6 +342,7 @@ pub(super) fn render_remediation_queue(
                 div()
                     .text_size(px(11.0))
                     .text_color(tokens.text_muted)
+                    .text_center()
                     .child("Every saved connection in your inventory has negotiated hybrid PQC."),
             )
             .into_any_element()

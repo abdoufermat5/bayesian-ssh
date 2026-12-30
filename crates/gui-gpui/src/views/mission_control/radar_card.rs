@@ -119,6 +119,7 @@ pub(super) fn render_bayesian_radar_card(
                 div()
                     .text_size(px(11.0))
                     .text_color(tokens.text_secondary)
+                    .text_center()
                     .child(
                         "Add your first SSH host to enable 1-click Bayesian launch predictions.",
                     ),

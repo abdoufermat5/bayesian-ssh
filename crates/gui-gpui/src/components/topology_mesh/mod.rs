@@ -5,14 +5,17 @@
 //! inline latency/PQC telemetry labels (`9ms PQ`, `28ms CL!`), and hover/click-to-connect
 //! interaction — adapting smoothly to any live resized card dimensions.
 
+mod cache;
 mod interactions;
 mod layout;
 mod render;
 
 use std::collections::HashSet;
 use std::panic;
+use std::sync::Arc;
 
 use bssh_gui_core::events::PqcBadge;
+use bssh_gui_core::terminal::TerminalSessionSummary;
 use bssh_gui_core::topology::{NodeKind, TopologyEdge, TopologyNode};
 use gpui::{
     App, Bounds, Element, ElementId, Entity, GlobalElementId, Hitbox, HitboxBehavior,
@@ -21,8 +24,8 @@ use gpui::{
 };
 use uuid::Uuid;
 
+use self::cache::compute_or_reuse_layout;
 use self::interactions::register_interactions;
-use self::layout::compute_layout;
 use self::render::{paint_mesh, shorten_node_label};
 use crate::app::BsshWorkspace;
 use crate::components::motion::ease_out_cubic;
@@ -95,10 +98,7 @@ pub(super) struct MeshLayout {
 /// Pre-computed GPU scene primitives produced during `Element::prepaint`.
 pub struct TopologyMeshPrepaint {
     pub(super) hitbox: Hitbox,
-    pub(super) nodes: Vec<PositionedNode>,
-    pub(super) edges: Vec<PositionedEdge>,
-    pub(super) overflow_badge: Option<PositionedLabel>,
-    pub(super) hover_caption: Option<PositionedLabel>,
+    pub(super) layout: Arc<MeshLayout>,
 }
 
 /// Hardware-accelerated Penpot `02.A` circular PQC mesh topology graph.
@@ -115,12 +115,12 @@ impl TopologyMeshElement {
     /// Builds a GPU topology mesh from live `AppCore` nodes, edges, and session state.
     pub fn from_workspace(
         ws: &BsshWorkspace,
+        active_sessions: &[TerminalSessionSummary],
         tokens: PaletteTokens,
         workspace: Entity<BsshWorkspace>,
     ) -> Self {
         let all_nodes = ws.core.topology.nodes();
         let all_edges = ws.core.topology.edges();
-        let active_sessions = ws.core.sessions.list_sessions();
 
         let make_item = |node: &TopologyNode| -> MeshNodeItem {
             let live_session_id = active_sessions
@@ -329,21 +329,16 @@ impl Element for TopologyMeshElement {
     ) -> Self::PrepaintState {
         let t_prepaint = std::time::Instant::now();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        let layout = compute_layout(self, bounds, window);
+        let (layout, cache_hit) = compute_or_reuse_layout(self, bounds, window);
         tracing::debug!(
             target: "bssh_perf",
             prepaint_ms = format_args!("{:.2}", t_prepaint.elapsed().as_secs_f64() * 1000.0),
             nodes = layout.nodes.len(),
             edges = layout.edges.len(),
+            cache_hit,
             "TopologyMeshElement::prepaint"
         );
-        TopologyMeshPrepaint {
-            hitbox,
-            nodes: layout.nodes,
-            edges: layout.edges,
-            overflow_badge: layout.overflow_badge,
-            hover_caption: layout.hover_caption,
-        }
+        TopologyMeshPrepaint { hitbox, layout }
     }
 
     fn paint(

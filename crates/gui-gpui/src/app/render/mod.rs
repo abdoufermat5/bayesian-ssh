@@ -7,14 +7,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bssh_gui_core::events::WorkspaceMode;
-use bssh_gui_core::sftp::TransferStatus;
 use gpui::{
     Context, ImageSource, MouseButton, MouseMoveEvent, ObjectFit, Window, div, img, prelude::*, px,
 };
 
 use self::stage::attach_action_handlers;
 use super::BsshWorkspace;
-use crate::components::dock::{DOCK_COLLAPSED_RESERVE_PX, render_dock};
+use crate::components::dock::{DOCK_COLLAPSED_RESERVE_PX, DOCK_EXPANDED_RESERVE_PX, render_dock};
 use crate::components::overlays::{
     render_active_overlay, render_add_host_modal, render_confirm_modal,
 };
@@ -45,19 +44,14 @@ impl Render for BsshWorkspace {
             self.wake_animations();
         }
         if self.replay_playing
-            || (self.core.mode == WorkspaceMode::Trust && self.core.trust.snapshot().scan.running)
-            || (self.core.mode == WorkspaceMode::Files && {
-                let s = self.core.remote_sftp.snapshot();
-                s.loading
-                    || s.transfers.iter().any(|t| {
-                        matches!(t.status, TransferStatus::Pending | TransferStatus::Running)
-                    })
-            })
+            || (self.core.mode == WorkspaceMode::Trust && self.core.trust.is_scan_running())
+            || (self.core.mode == WorkspaceMode::Files && self.core.remote_sftp.is_active())
         {
             self.wake_animations();
         }
 
         let tokens = PaletteTokens::from_palette(self.core.palette());
+        let sessions = self.core.sessions.list_sessions();
 
         let panel_opt = if self.ai_panel_open
             && matches!(self.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)
@@ -84,7 +78,7 @@ impl Render for BsshWorkspace {
                         .min_w_0()
                         .min_h_0()
                         .overflow_hidden()
-                        .child(self.render_stage(&tokens, cx)),
+                        .child(self.render_stage(&sessions, &tokens, cx)),
                 )
                 .child(col_resize_handle(
                     "ai-assistant-resize",
@@ -96,7 +90,13 @@ impl Render for BsshWorkspace {
                 .child(panel)
                 .into_any_element()
         } else {
-            self.render_stage(&tokens, cx)
+            self.render_stage(&sessions, &tokens, cx)
+        };
+
+        let dock_reserve = if self.core.settings.dock_always_expanded {
+            DOCK_EXPANDED_RESERVE_PX
+        } else {
+            DOCK_COLLAPSED_RESERVE_PX
         };
 
         let stage = div()
@@ -106,7 +106,7 @@ impl Render for BsshWorkspace {
             .min_w_0()
             .min_h_0()
             .w_full()
-            .pb(px(DOCK_COLLAPSED_RESERVE_PX))
+            .pb(px(dock_reserve))
             .overflow_hidden()
             .child(stage_body);
 
@@ -173,7 +173,7 @@ impl Render for BsshWorkspace {
         }
 
         root = root
-            .child(render_top_bar(self, &tokens, cx))
+            .child(render_top_bar(self, &sessions, &tokens, cx))
             .child(stage)
             .children(render_window_resize_edges("main-win-resize"))
             .child(render_dock(self, &tokens, cx));

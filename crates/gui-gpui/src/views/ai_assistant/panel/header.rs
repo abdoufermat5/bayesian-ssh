@@ -83,7 +83,7 @@ pub(super) fn render_panel_header(
                                 .text_color(tokens.text_primary)
                                 .whitespace_nowrap()
                                 .flex_shrink_0()
-                                .child("Assistant IA"),
+                                .child("AI Assistant"),
                         )
                         .child(
                             div()
@@ -215,7 +215,7 @@ pub(super) fn render_panel_header(
                     .child(
                         toggle_chip(
                             "ai-target-current",
-                            "Session courante",
+                            "Current session",
                             !is_dedicated,
                             tokens.accent_sage,
                             tokens,
@@ -234,7 +234,7 @@ pub(super) fn render_panel_header(
                     .child(
                         toggle_chip(
                             "ai-target-agent",
-                            "Session agent",
+                            "Agent session",
                             is_dedicated,
                             tokens.ai_amber,
                             tokens,
@@ -258,7 +258,7 @@ pub(super) fn render_panel_header(
                     .child(
                         toggle_chip(
                             "ai-verb-concise",
-                            "Concis",
+                            "Concise",
                             !is_detailed,
                             tokens.accent_steel,
                             tokens,
@@ -277,7 +277,7 @@ pub(super) fn render_panel_header(
                     .child(
                         toggle_chip(
                             "ai-verb-detailed",
-                            "Détaillé",
+                            "Detailed",
                             is_detailed,
                             tokens.accent_steel,
                             tokens,

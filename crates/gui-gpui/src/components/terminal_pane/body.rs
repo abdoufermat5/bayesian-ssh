@@ -109,11 +109,7 @@ pub(super) fn render_terminal_body(
             .into_any_element();
     }
 
-    let display_offset = spec
-        .sessions
-        .snapshot_grid_shared(sid, &spec.palette)
-        .map(|snap| snap.display_offset)
-        .unwrap_or(0);
+    let display_offset = spec.sessions.display_offset(sid);
     let search_open = spec.search.as_ref().is_some_and(|s| s.open);
     let (search_matches, active_search_match) = match spec.search.as_ref() {
         Some(s) if s.open => (

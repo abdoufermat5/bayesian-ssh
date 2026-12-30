@@ -9,7 +9,7 @@ use crate::app::BsshWorkspace;
 use crate::components::badges::{
     ghost_button, pill_chip, pqc_badge, primary_cta_button, sculpted_card, section_eyebrow,
 };
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, platform_shortcut};
 
 use super::error_banner;
 
@@ -48,15 +48,23 @@ pub(super) fn render_disconnected_remote_pane(
                     .child(icon("globe", 20.0, tokens.text_muted)),
             )
             .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(tokens.text_primary).child("No saved SSH hosts for SFTP"))
-            .child(div().max_w(px(360.0)).text_size(px(11.5)).text_color(tokens.text_secondary).child("Add a host in Fleet or press ^K Spotlight to connect and transfer remote files over SFTP."))
+            .child(div().max_w(px(360.0)).text_size(px(11.5)).text_color(tokens.text_secondary).text_center().child(platform_shortcut(
+                "Add a host in Fleet or press ⌘K Spotlight to connect and transfer remote files over SFTP.",
+                "Add a host in Fleet or press ^⇧P Spotlight to connect and transfer remote files over SFTP.",
+            )))
             .child(
                 div().flex().flex_row().items_center().gap(px(8.0))
                     .child(primary_cta_button("sftp-open-fleet", "Browse Fleet", tokens).on_click(cx.listener(|this, _ev, _window, cx| {
                         this.core.set_mode(WorkspaceMode::Fleet);
                         cx.notify();
                     })))
-                    .child(ghost_button("sftp-open-spotlight", "Quick Connect (^K)", tokens.text_secondary, tokens).on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.core.set_overlay(OverlayKind::Spotlight);
+                    .child(ghost_button(
+                        "sftp-open-spotlight",
+                        platform_shortcut("Quick Connect (⌘K)", "Quick Connect (^⇧P)"),
+                        tokens.text_secondary,
+                        tokens,
+                    ).on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.toggle_overlay(OverlayKind::Spotlight);
                         cx.notify();
                     }))),
             )

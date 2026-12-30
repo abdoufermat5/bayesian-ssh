@@ -102,10 +102,11 @@ pub(super) fn render_kerberos_card(
                             Some("key"),
                             tokens,
                         )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                        .on_click(cx.listener(|this, _ev, window, cx| {
                             this.krb_active_field = Some(0);
                             this.keygen_focused = false;
                             this.teams_passphrase_focused = false;
+                            window.focus(&this.focus_handle, cx);
                             cx.notify();
                         })),
                     ),
@@ -119,10 +120,11 @@ pub(super) fn render_kerberos_card(
                             Some("lock"),
                             tokens,
                         )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                        .on_click(cx.listener(|this, _ev, window, cx| {
                             this.krb_active_field = Some(1);
                             this.keygen_focused = false;
                             this.teams_passphrase_focused = false;
+                            window.focus(&this.focus_handle, cx);
                             cx.notify();
                         })),
                     ),

@@ -12,10 +12,14 @@ use gpui::{AnyElement, Context, FontWeight, Rgba, div, prelude::*, px};
 use crate::app::BsshWorkspace;
 use crate::components::badges::status_dot;
 use crate::components::motion::{ease_out_cubic, lerp};
+use crate::components::tooltip::text_tooltip;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, shadow_island};
 
 /// Vertical bottom clearance reserved on the workspace stage for the collapsed dock pill.
 pub const DOCK_COLLAPSED_RESERVE_PX: f32 = 34.0;
+
+/// Vertical bottom clearance reserved on the workspace stage when the dock is pinned open.
+pub const DOCK_EXPANDED_RESERVE_PX: f32 = 74.0;
 
 #[derive(Clone, Copy)]
 enum DockTarget {
@@ -143,9 +147,10 @@ pub fn render_dock(
         ease_out_cubic(ws.motion.dock_expand.value.clamp(0.0, 1.0))
     };
 
+    let max_dock_w = (ws.last_viewport_width - 28.0).clamp(240.0, 920.0);
     let expanded_w =
         (items.len() as f32 * 76.0 + items.len().saturating_sub(1) as f32 * 4.0 + 24.0)
-            .clamp(240.0, 920.0);
+            .clamp(240.0, max_dock_w);
     let shell_w = lerp(234.0, expanded_w, t);
     let shell_h = lerp(25.0, 56.0, t);
     let bottom_pad = lerp(10.0, 14.0, t);
@@ -387,6 +392,14 @@ pub fn render_dock(
                         tokens.tint(tokens.text_primary, 0.0)
                     })
                     .cursor_pointer()
+                    .tooltip(text_tooltip(
+                        if pinned_open {
+                            "Unpin dock (auto-hide)"
+                        } else {
+                            "Pin dock open"
+                        },
+                        tokens,
+                    ))
                     .hover(move |s| s.bg(hover_wash))
                     .on_click(cx.listener(|this, _ev, _window, cx| {
                         let next = !this.core.settings.dock_always_expanded;

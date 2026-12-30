@@ -7,6 +7,7 @@ mod grid;
 mod strips;
 mod tab_bar;
 
+use bssh_gui_core::terminal::TerminalSessionSummary;
 use gpui::{AnyElement, Context, div, prelude::*, px};
 
 use self::grid::render_pane_grid;
@@ -21,6 +22,7 @@ use crate::theme_bridge::PaletteTokens;
 /// Renders the Penpot `02.B` Full-Bleed Multi-Split Terminal workspace.
 pub fn render_terminal_focus(
     ws: &BsshWorkspace,
+    sessions: &[TerminalSessionSummary],
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
@@ -37,7 +39,7 @@ pub fn render_terminal_focus(
         .gap(px(10.0));
 
     // Top sleek 34px inline session & layout strip
-    stage = stage.child(render_session_tab_bar(ws, tokens, cx));
+    stage = stage.child(render_session_tab_bar(ws, sessions, tokens, cx));
 
     // Contextual Broadcast bar & Divergence banner — ONLY shown when Broadcast is toggled ON
     if ws.core.is_broadcast_active() {
@@ -60,17 +62,15 @@ pub fn render_terminal_focus(
     }
 
     // Asymmetric Penpot 02.B GPU terminal pane grid
-    stage = stage.child(render_pane_grid(ws, tokens, cx));
+    stage = stage.child(render_pane_grid(ws, sessions, tokens, cx));
 
     // Compact OSC 133 last command bar with Copy Cmd / Copy Out actions
     let last_cmd = active_id.and_then(|sid| {
         ws.core.last_command_block(sid).or_else(|| {
-            ws.core
-                .sessions
-                .list_sessions()
-                .into_iter()
+            sessions
+                .iter()
                 .find(|s| s.id == sid)
-                .and_then(|s| s.last_error_block)
+                .and_then(|s| s.last_error_block.clone())
         })
     });
     if let Some(cmd) = last_cmd {

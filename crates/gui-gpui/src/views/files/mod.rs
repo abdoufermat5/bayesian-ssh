@@ -95,13 +95,21 @@ pub(super) fn file_table_header(tokens: &PaletteTokens) -> Div {
         .items_center()
         .px(px(8.0))
         .py(px(5.0))
+        .gap(px(6.0))
         .text_size(px(10.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(tokens.text_muted)
-        .child(div().flex_1().min_w_0().child("NAME"))
-        .child(div().w(px(86.0)).flex_shrink_0().child("MODE"))
-        .child(div().w(px(72.0)).flex_shrink_0().child("SIZE"))
-        .child(div().w(px(116.0)).flex_shrink_0().child("MODIFIED"))
+        .flex_shrink_0()
+        .child(div().flex_1().min_w(px(110.0)).child("NAME"))
+        .child(div().w(px(74.0)).flex_shrink_0().child("MODE"))
+        .child(div().w(px(66.0)).flex_shrink_0().text_right().child("SIZE"))
+        .child(
+            div()
+                .w(px(108.0))
+                .flex_shrink_0()
+                .text_right()
+                .child("MODIFIED"),
+        )
 }
 
 pub(super) fn error_banner(err_msg: &str, tokens: &PaletteTokens) -> Div {

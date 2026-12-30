@@ -20,7 +20,7 @@ pub(super) fn paint_mesh(
 ) {
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         // 1. Paint smooth cubic Bézier links, glowing packet beads, and wire labels.
-        for edge in &prepaint.edges {
+        for edge in &prepaint.layout.edges {
             if let Some(path) = edge.path.clone() {
                 window.paint_path(path, edge.stroke_color);
             }
@@ -68,7 +68,7 @@ pub(super) fn paint_mesh(
         }
 
         // 2. Paint circular nodes (outer focus halo, dark circle fill, crisp ring, centered mono text).
-        for node in &prepaint.nodes {
+        for node in &prepaint.layout.nodes {
             let r = node.radius.as_f32();
             let cx_f = node.center.x.as_f32();
             let cy_f = node.center.y.as_f32();
@@ -154,10 +154,10 @@ pub(super) fn paint_mesh(
         }
 
         // 3. Optional hover inspection caption & fleet overflow hint.
-        if let Some((origin, shaped)) = &prepaint.hover_caption {
+        if let Some((origin, shaped)) = &prepaint.layout.hover_caption {
             let _ = shaped.paint(*origin, px(12.0), TextAlign::Left, None, window, cx);
         }
-        if let Some((origin, shaped)) = &prepaint.overflow_badge {
+        if let Some((origin, shaped)) = &prepaint.layout.overflow_badge {
             let _ = shaped.paint(*origin, px(12.0), TextAlign::Left, None, window, cx);
         }
     });

@@ -7,7 +7,7 @@ use gpui::{Context, Div, FontWeight, Rgba, Stateful, div, img, prelude::*, px};
 use super::{island_divider, island_shell, reset_to_mode};
 use crate::app::BsshWorkspace;
 use crate::components::badges::{key_cap, status_dot};
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, platform_shortcut};
 
 /// Maximum number of active session tabs displayed inline inside `Island-Sessions`.
 const MAX_VISIBLE_SESSION_TABS: usize = 4;
@@ -252,7 +252,7 @@ pub(super) fn render_island_sessions(
                         .child("Jump or run..."),
                 ),
         )
-        .child(key_cap("^K", tokens));
+        .child(key_cap(platform_shortcut("⌘K", "^⇧P"), tokens));
 
     island_shell(tokens)
         .justify_between()

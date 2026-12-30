@@ -39,11 +39,13 @@ pub fn render_settings(
     let hover_wash = tokens.hover_wash();
 
     let mut rail = div()
+        .id("settings-nav-rail")
         .flex()
         .flex_col()
         .w(px(210.0))
         .flex_shrink_0()
         .min_h_0()
+        .overflow_y_scroll()
         .px(px(12.0))
         .py(px(14.0))
         .gap(px(4.0))

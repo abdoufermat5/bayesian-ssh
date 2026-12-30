@@ -10,6 +10,7 @@ use crate::components::badges::{
     source_badge, status_dot,
 };
 use crate::components::overlays::PendingConfirmAction;
+use crate::components::tooltip::text_tooltip;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
 fn power_status_info(status: Option<&str>, tokens: &PaletteTokens) -> (Option<Rgba>, bool) {
@@ -153,7 +154,6 @@ pub(super) fn render_host_card(
         .min_w_0()
         .p(px(14.0))
         .gap(px(10.0))
-        .when(is_dimmed, |el| el.opacity(0.72))
         .border_color(if selected {
             tokens.accent_sage
         } else {
@@ -203,6 +203,10 @@ pub(super) fn render_host_card(
                                 .text_color(tokens.accent_sage)
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_wash))
+                                .tooltip(text_tooltip(
+                                    "Click to explain Bayesian rank score",
+                                    tokens,
+                                ))
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     let explanation = this.core.explain_host_rank(item_id);
                                     this.push_toast(explanation);
@@ -213,6 +217,7 @@ pub(super) fn render_host_card(
                         .when(has_vault_secret, |el| {
                             el.child(
                                 div()
+                                    .id(("fleet-vault-lock", id_key))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -222,6 +227,10 @@ pub(super) fn render_host_card(
                                     .bg(tokens.tint(tokens.accent_sage, 0.10))
                                     .border_1()
                                     .border_color(tokens.tint(tokens.accent_sage, 0.26))
+                                    .tooltip(text_tooltip(
+                                        "Stored credential in encrypted vault",
+                                        tokens,
+                                    ))
                                     .child(icon("lock", 10.5, tokens.accent_sage)),
                             )
                         }),
@@ -249,6 +258,7 @@ pub(super) fn render_host_card(
                                 tokens.text_muted,
                                 tokens,
                             )
+                            .tooltip(text_tooltip("Copy SSH command", tokens))
                             .on_click(cx.listener(
                                 move |this, _ev, _window, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -260,8 +270,15 @@ pub(super) fn render_host_card(
                             )),
                         )
                         .child(
-                            icon_button(("fleet-dup", id_key), "plus", tokens.text_muted, tokens)
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            icon_button(
+                                ("fleet-dup", id_key),
+                                "columns",
+                                tokens.text_muted,
+                                tokens,
+                            )
+                            .tooltip(text_tooltip("Duplicate host", tokens))
+                            .on_click(cx.listener(
+                                move |this, _ev, _window, cx| {
                                     match this.core.duplicate_connection(item_id) {
                                         Ok(_) => this.push_toast(format!(
                                             "Duplicated connection '{item_name_dup}'"
@@ -271,7 +288,8 @@ pub(super) fn render_host_card(
                                         )),
                                     }
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         )
                         .child(
                             icon_button(
@@ -280,6 +298,7 @@ pub(super) fn render_host_card(
                                 tokens.text_secondary,
                                 tokens,
                             )
+                            .tooltip(text_tooltip("Edit host", tokens))
                             .on_click(cx.listener(
                                 move |this, _ev, _window, cx| {
                                     this.fleet_search_focused = false;
@@ -295,6 +314,7 @@ pub(super) fn render_host_card(
                                 tokens.status_err,
                                 tokens,
                             )
+                            .tooltip(text_tooltip("Delete host", tokens))
                             .on_click(cx.listener(
                                 move |this, _ev, _window, cx| {
                                     this.request_confirm(PendingConfirmAction::DeleteHost {
@@ -318,7 +338,11 @@ pub(super) fn render_host_card(
                         .font_family(FONT_MONO)
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_primary)
+                        .text_color(if is_dimmed {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text_primary
+                        })
                         .truncate()
                         .child(item.name.clone()),
                 )

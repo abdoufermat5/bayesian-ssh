@@ -15,24 +15,76 @@ use uuid::Uuid;
 use super::{BgQuadList, ShapedLineList};
 use crate::components::terminal_element::TerminalElement;
 
+type RowCacheKey = (Uuid, u32, u32);
+type RowBgRun = (usize, usize, Rgba);
+
 struct CachedTerminalRows {
     snapshot: Arc<TerminalGridSnapshot>,
     font_family: String,
-    font_size_bits: u32,
-    line_height_bits: u32,
     base_bg_bits: [u32; 4],
     accent_steel_bits: [u32; 4],
     hovered_link: Option<String>,
-    bg_runs: Vec<(usize, usize, usize, Rgba)>,
+    row_hashes: Vec<u64>,
+    row_bg_runs: Vec<Vec<RowBgRun>>,
     row_lines: Vec<Option<Arc<ShapedLine>>>,
+    last_used_tick: u64,
+}
+
+#[derive(Default)]
+struct TerminalRowCache {
+    tick: u64,
+    entries: HashMap<RowCacheKey, CachedTerminalRows>,
 }
 
 const MAX_CACHED_TERMINALS: usize = 16;
 const DIM_ALPHA_MULTIPLIER: f32 = 0.62;
 
 thread_local! {
-    static TERMINAL_ROW_CACHE: RefCell<HashMap<Uuid, CachedTerminalRows>> =
-        RefCell::new(HashMap::new());
+    static TERMINAL_ROW_CACHE: RefCell<TerminalRowCache> =
+        RefCell::new(TerminalRowCache::default());
+}
+
+/// Evicts all cached shaped-row entries for a closed terminal session.
+pub fn evict_terminal_row_cache(session_id: Uuid) {
+    TERMINAL_ROW_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .entries
+            .retain(|(sid, _, _), _| *sid != session_id);
+    });
+}
+
+#[inline]
+fn hash_row(row_cells: &[TerminalCellSnapshot]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut h = FNV_OFFSET ^ (row_cells.len() as u64);
+    for cell in row_cells {
+        let flags = (u32::from(cell.bold))
+            | (u32::from(cell.italic) << 1)
+            | (u32::from(cell.underline) << 2)
+            | (u32::from(cell.dim) << 3)
+            | (u32::from(cell.strikeout) << 4)
+            | (u32::from(cell.wide_spacer) << 5);
+        let word1 = ((cell.ch as u64) << 32) | u64::from(flags);
+        h = (h ^ word1).wrapping_mul(FNV_PRIME);
+        let fg_bits = u32::from_le_bytes([cell.fg.r, cell.fg.g, cell.fg.b, cell.fg.a]);
+        let bg_bits = u32::from_le_bytes([cell.bg.r, cell.bg.g, cell.bg.b, cell.bg.a]);
+        let color_word = (u64::from(fg_bits) << 32) | u64::from(bg_bits);
+        h = (h ^ color_word).wrapping_mul(FNV_PRIME);
+        if let Some(ref link) = cell.hyperlink {
+            for &b in link.as_bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+            }
+            h = (h ^ 0xff).wrapping_mul(FNV_PRIME);
+        }
+    }
+    // SplitMix64 finalizer for strong bit dispersion.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }
 
 #[inline]
@@ -74,76 +126,96 @@ pub(super) fn shape_and_cache_rows(
     let accent_steel_hsla: Hsla = el.tokens.accent_steel.into();
     let hovered_link = el.options.hovered_link.as_deref();
 
+    let cache_key: RowCacheKey = (el.session_id, font_size_bits, line_height_bits);
     let mut shaped_count = 0usize;
     let mut cache_hit = false;
     let (bg_quads, shaped_lines) = TERMINAL_ROW_CACHE.with(|cache| {
-        let mut map = cache.borrow_mut();
+        let mut cache_ref = cache.borrow_mut();
+        cache_ref.tick = cache_ref.tick.wrapping_add(1);
+        let current_tick = cache_ref.tick;
 
         // 1. Exact snapshot pointer + font + theme + hover state match: zero work.
-        if let Some(cached) = map.get(&el.session_id)
+        if let Some(cached) = cache_ref.entries.get_mut(&cache_key)
             && Arc::ptr_eq(&cached.snapshot, snapshot)
             && cached.font_family == font_family
-            && cached.font_size_bits == font_size_bits
-            && cached.line_height_bits == line_height_bits
             && cached.base_bg_bits == base_bg_bits
             && cached.accent_steel_bits == accent_steel_bits
             && cached.hovered_link.as_deref() == hovered_link
         {
+            cached.last_used_tick = current_tick;
             cache_hit = true;
             let bg_quads =
-                materialize_bg_quads(&cached.bg_runs, content_origin, cell_width, line_height);
+                materialize_bg_quads(&cached.row_bg_runs, content_origin, cell_width, line_height);
             let shaped_lines =
                 materialize_shaped_lines(&cached.row_lines, content_origin, line_height);
             return (bg_quads, shaped_lines);
         }
 
-        // 2. Snapshot or style changed: reuse unchanged rows when font metrics match.
-        let prev = map.remove(&el.session_id);
-        let can_reuse_rows = prev.as_ref().is_some_and(|p| {
-            p.font_family == font_family
-                && p.font_size_bits == font_size_bits
-                && p.line_height_bits == line_height_bits
-        });
+        // 2. Snapshot or style changed: reuse unchanged rows via fast per-row hash.
+        let prev = cache_ref.entries.remove(&cache_key);
+        let can_reuse_rows = prev.as_ref().is_some_and(|p| p.font_family == font_family);
+        let bg_base_same = prev
+            .as_ref()
+            .is_some_and(|p| p.base_bg_bits == base_bg_bits);
         let hover_state_same = prev.as_ref().is_some_and(|p| {
             p.hovered_link.as_deref() == hovered_link
                 && (hovered_link.is_none() || p.accent_steel_bits == accent_steel_bits)
         });
 
-        let mut bg_runs: Vec<(usize, usize, usize, Rgba)> = Vec::new();
-        let mut row_lines: Vec<Option<Arc<ShapedLine>>> = Vec::with_capacity(snapshot.lines.len());
+        let row_count = snapshot.lines.len();
+        let mut row_hashes: Vec<u64> = Vec::with_capacity(row_count);
+        let mut row_bg_runs: Vec<Vec<RowBgRun>> = Vec::with_capacity(row_count);
+        let mut row_lines: Vec<Option<Arc<ShapedLine>>> = Vec::with_capacity(row_count);
 
         for (row_idx, row_cells) in snapshot.lines.iter().enumerate() {
-            let row_cols = row_cells.len();
+            let row_hash = hash_row(row_cells);
+            row_hashes.push(row_hash);
 
-            // Coalesce contiguous non-default background runs into single GPU quads.
-            let mut bg_run: Option<(usize, Rgba)> = None;
-            for (col_idx, cell) in row_cells.iter().enumerate() {
-                let candidate = rgba_from_core(cell.bg);
-                let non_default = candidate.a > 0.01 && !is_base_bg(candidate, el.tokens.bg_base);
-                match (bg_run, non_default) {
-                    (Some((_, prev_bg)), true) if prev_bg == candidate => {}
-                    (Some((start_col, prev_bg)), true) => {
-                        bg_runs.push((row_idx, start_col, col_idx - start_col, prev_bg));
-                        bg_run = Some((col_idx, candidate));
+            let prev_hash_matches = prev
+                .as_ref()
+                .and_then(|p| p.row_hashes.get(row_idx).copied())
+                == Some(row_hash);
+
+            // Reuse coalesced background runs when row hash and base background match.
+            if prev_hash_matches
+                && bg_base_same
+                && let Some(prev_bg) = prev.as_ref().and_then(|p| p.row_bg_runs.get(row_idx))
+            {
+                row_bg_runs.push(prev_bg.clone());
+            } else {
+                let row_cols = row_cells.len();
+                let mut runs_for_row: Vec<RowBgRun> = Vec::new();
+                let mut bg_run: Option<(usize, Rgba)> = None;
+                for (col_idx, cell) in row_cells.iter().enumerate() {
+                    let candidate = rgba_from_core(cell.bg);
+                    let non_default =
+                        candidate.a > 0.01 && !is_base_bg(candidate, el.tokens.bg_base);
+                    match (bg_run, non_default) {
+                        (Some((_, prev_bg)), true) if prev_bg == candidate => {}
+                        (Some((start_col, prev_bg)), true) => {
+                            runs_for_row.push((start_col, col_idx - start_col, prev_bg));
+                            bg_run = Some((col_idx, candidate));
+                        }
+                        (Some((start_col, prev_bg)), false) => {
+                            runs_for_row.push((start_col, col_idx - start_col, prev_bg));
+                            bg_run = None;
+                        }
+                        (None, true) => {
+                            bg_run = Some((col_idx, candidate));
+                        }
+                        (None, false) => {}
                     }
-                    (Some((start_col, prev_bg)), false) => {
-                        bg_runs.push((row_idx, start_col, col_idx - start_col, prev_bg));
-                        bg_run = None;
-                    }
-                    (None, true) => {
-                        bg_run = Some((col_idx, candidate));
-                    }
-                    (None, false) => {}
                 }
-            }
-            if let Some((start_col, prev_bg)) = bg_run {
-                bg_runs.push((row_idx, start_col, row_cols - start_col, prev_bg));
+                if let Some((start_col, prev_bg)) = bg_run {
+                    runs_for_row.push((start_col, row_cols - start_col, prev_bg));
+                }
+                row_bg_runs.push(runs_for_row);
             }
 
-            // Reuse shaped line directly if every cell & hover state in this row matches previous frame.
+            // Reuse shaped line directly when per-row hash & hover state match previous frame.
             if can_reuse_rows
+                && prev_hash_matches
                 && let Some(ref prev_entry) = prev
-                && prev_entry.snapshot.lines.get(row_idx) == Some(row_cells)
                 && (hover_state_same
                     || (!row_contains_link(row_cells, prev_entry.hovered_link.as_deref())
                         && !row_contains_link(row_cells, hovered_link)))
@@ -265,24 +337,30 @@ pub(super) fn shape_and_cache_rows(
             }
         }
 
-        let bg_quads = materialize_bg_quads(&bg_runs, content_origin, cell_width, line_height);
+        let bg_quads = materialize_bg_quads(&row_bg_runs, content_origin, cell_width, line_height);
         let shaped_lines = materialize_shaped_lines(&row_lines, content_origin, line_height);
 
-        if map.len() >= MAX_CACHED_TERMINALS {
-            map.clear();
+        if cache_ref.entries.len() >= MAX_CACHED_TERMINALS
+            && let Some(oldest_key) = cache_ref
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_tick)
+                .map(|(k, _)| *k)
+        {
+            cache_ref.entries.remove(&oldest_key);
         }
-        map.insert(
-            el.session_id,
+        cache_ref.entries.insert(
+            cache_key,
             CachedTerminalRows {
                 snapshot: Arc::clone(snapshot),
                 font_family: font_family.to_owned(),
-                font_size_bits,
-                line_height_bits,
                 base_bg_bits,
                 accent_steel_bits,
                 hovered_link: el.options.hovered_link.clone(),
-                bg_runs,
+                row_hashes,
+                row_bg_runs,
                 row_lines,
+                last_used_tick: current_tick,
             },
         );
 
@@ -293,26 +371,25 @@ pub(super) fn shape_and_cache_rows(
 }
 
 fn materialize_bg_quads(
-    bg_runs: &[(usize, usize, usize, Rgba)],
+    row_bg_runs: &[Vec<RowBgRun>],
     content_origin: Point<Pixels>,
     cell_width: Pixels,
     line_height: Pixels,
 ) -> BgQuadList {
-    bg_runs
-        .iter()
-        .map(|&(row_idx, start_col, span, color)| {
-            (
+    let mut quads = Vec::new();
+    for (row_idx, runs) in row_bg_runs.iter().enumerate() {
+        let y = content_origin.y + line_height * row_idx as f32;
+        for &(start_col, span, color) in runs {
+            quads.push((
                 Bounds {
-                    origin: point(
-                        content_origin.x + cell_width * start_col as f32,
-                        content_origin.y + line_height * row_idx as f32,
-                    ),
+                    origin: point(content_origin.x + cell_width * start_col as f32, y),
                     size: size(cell_width * span as f32, line_height),
                 },
                 color,
-            )
-        })
-        .collect()
+            ));
+        }
+    }
+    quads
 }
 
 fn materialize_shaped_lines(

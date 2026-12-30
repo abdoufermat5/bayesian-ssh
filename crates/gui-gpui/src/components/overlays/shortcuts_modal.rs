@@ -123,6 +123,10 @@ const GROUPS: &[ShortcutGroup] = &[
         icon_name: "users",
         rows: &[
             ShortcutRow {
+                keys: &["Ctrl+Shift+I"],
+                description: "Open AI Assistant quick palette (⌘⇧I on macOS)",
+            },
+            ShortcutRow {
                 keys: &["Ctrl+6"],
                 description: "Open AI Jail Gate for reviewing proposed commands",
             },

@@ -1,13 +1,13 @@
 //! Local workstation filesystem browser pane for the dual-pane Files & SFTP view.
 
 use bssh_gui_core::sftp::RemoteSftpSnapshot;
-use gpui::{AnyElement, ClickEvent, Context, FontWeight, div, prelude::*, px};
+use gpui::{AnyElement, ClickEvent, Context, FontWeight, div, prelude::*, px, uniform_list};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{ghost_button, sculpted_card, section_eyebrow, tinted_button};
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
-use super::format_bytes;
+use super::{file_table_header, format_bytes};
 
 /// Renders the left-hand local workstation file browser pane.
 pub(super) fn render_local_browser_pane(
@@ -32,31 +32,14 @@ pub(super) fn render_local_browser_pane(
     });
 
     let mut body = div()
-        .id("local-files-scroll")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .p(px(10.0))
         .gap(px(2.0))
-        .overflow_y_scroll();
-
-    // Column header
-    body = body.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .px(px(8.0))
-            .py(px(5.0))
-            .text_size(px(10.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(tokens.text_muted)
-            .child(div().flex_1().min_w_0().child("NAME"))
-            .child(div().w(px(86.0)).flex_shrink_0().child("MODE"))
-            .child(div().w(px(72.0)).flex_shrink_0().child("SIZE"))
-            .child(div().w(px(116.0)).flex_shrink_0().child("MODIFIED")),
-    );
+        .overflow_hidden()
+        .child(file_table_header(tokens));
 
     if let Some(ref err_msg) = browser.last_error {
         body = body.child(
@@ -109,6 +92,7 @@ pub(super) fn render_local_browser_pane(
                     div()
                         .text_size(px(12.0))
                         .text_color(tokens.text_muted)
+                        .text_center()
                         .child(if show_hidden {
                             "This directory is empty."
                         } else {
@@ -117,128 +101,154 @@ pub(super) fn render_local_browser_pane(
                 ),
         );
     } else {
-        for (idx, entry) in browser.entries.iter().enumerate() {
-            let is_dir = entry.is_dir;
-            let entry_path = entry.path.clone();
-            let entry_name = entry.name.clone();
-            let is_selected = ws
-                .selected_local_file
-                .as_ref()
-                .is_some_and(|p| p == &entry.path);
-            let size_label = if is_dir {
-                "—".to_string()
-            } else {
-                format_bytes(entry.size_bytes)
-            };
+        let tokens_copy = *tokens;
+        let list = uniform_list(
+            "local-files-scroll",
+            entry_count,
+            cx.processor(move |ws, range: std::ops::Range<usize>, _window, cx| {
+                let mut rows = Vec::with_capacity(range.len());
+                for idx in range {
+                    let Some(entry) = ws.core.local_files.entries.get(idx) else {
+                        continue;
+                    };
+                    let is_dir = entry.is_dir;
+                    let entry_path = entry.path.clone();
+                    let entry_name = entry.name.clone();
+                    let is_selected = ws
+                        .selected_local_file
+                        .as_ref()
+                        .is_some_and(|p| p == &entry.path);
+                    let size_label = if is_dir {
+                        "—".to_string()
+                    } else {
+                        format_bytes(entry.size_bytes)
+                    };
 
-            body = body.child(
-                div()
-                    .id(("local-file-row", idx))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .px(px(8.0))
-                    .py(px(6.5))
-                    .rounded(px(7.0))
-                    .bg(if is_selected {
-                        tokens.tint(tokens.accent_sage, 0.12)
-                    } else {
-                        tokens.tint(tokens.bg_base, 0.0)
-                    })
-                    .border_1()
-                    .border_color(if is_selected {
-                        tokens.tint(tokens.accent_sage, 0.36)
-                    } else {
-                        tokens.tint(tokens.border_subtle, 0.0)
-                    })
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_wash))
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, _window, cx| {
-                        this.sftp_mkdir_focused = false;
-                        if ev.click_count() >= 2 {
-                            if is_dir {
-                                this.core.local_files.navigate_to(entry_path.clone());
-                                this.selected_local_file = None;
-                            } else if remote_connected {
-                                this.core.remote_sftp.upload_file(entry_path.clone(), None);
-                                this.push_toast(format!("Queued upload: {entry_name}"));
-                            }
-                        } else {
-                            this.selected_local_file = Some(entry_path.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .flex_1()
-                            .min_w_0()
-                            .pr(px(8.0))
-                            .child(icon(
-                                if is_dir { "folder" } else { "file" },
-                                13.5,
-                                if is_dir {
-                                    tokens.accent_steel
-                                } else if is_selected {
-                                    tokens.accent_sage
+                    rows.push(
+                        div().h(px(32.0)).pb(px(2.0)).w_full().child(
+                            div()
+                                .id(("local-file-row", idx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .h_full()
+                                .w_full()
+                                .px(px(8.0))
+                                .gap(px(6.0))
+                                .rounded(px(7.0))
+                                .bg(if is_selected {
+                                    tokens_copy.tint(tokens_copy.accent_sage, 0.12)
                                 } else {
-                                    tokens.text_muted
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(11.5))
-                                    .font_weight(if is_dir || is_selected {
-                                        FontWeight::SEMIBOLD
+                                    tokens_copy.tint(tokens_copy.bg_base, 0.0)
+                                })
+                                .border_1()
+                                .border_color(if is_selected {
+                                    tokens_copy.tint(tokens_copy.accent_sage, 0.36)
+                                } else {
+                                    tokens_copy.tint(tokens_copy.border_subtle, 0.0)
+                                })
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_wash))
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                    this.sftp_mkdir_focused = false;
+                                    window.focus(&this.focus_handle, cx);
+                                    if ev.click_count() >= 2 {
+                                        if is_dir {
+                                            this.core.local_files.navigate_to(entry_path.clone());
+                                            this.selected_local_file = None;
+                                        } else if remote_connected {
+                                            this.core
+                                                .remote_sftp
+                                                .upload_file(entry_path.clone(), None);
+                                            this.push_toast(format!("Queued upload: {entry_name}"));
+                                        }
                                     } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if is_dir || is_selected {
-                                        tokens.text_primary
-                                    } else {
-                                        tokens.text_secondary
-                                    })
-                                    .truncate()
-                                    .child(if is_dir {
-                                        format!("{}/", entry.name)
-                                    } else {
-                                        entry.name.clone()
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(86.0))
-                            .flex_shrink_0()
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.0))
-                            .text_color(tokens.text_muted)
-                            .child(entry.mode_str.clone()),
-                    )
-                    .child(
-                        div()
-                            .w(px(72.0))
-                            .flex_shrink_0()
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.5))
-                            .text_color(tokens.text_secondary)
-                            .child(size_label),
-                    )
-                    .child(
-                        div()
-                            .w(px(116.0))
-                            .flex_shrink_0()
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.0))
-                            .text_color(tokens.text_muted)
-                            .child(entry.modified.clone()),
-                    ),
-            );
-        }
+                                        this.selected_local_file = Some(entry_path.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .flex_1()
+                                        .min_w(px(110.0))
+                                        .child(icon(
+                                            if is_dir { "folder" } else { "file" },
+                                            13.5,
+                                            if is_dir {
+                                                tokens_copy.accent_steel
+                                            } else if is_selected {
+                                                tokens_copy.accent_sage
+                                            } else {
+                                                tokens_copy.text_muted
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.5))
+                                                .font_weight(if is_dir || is_selected {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_dir || is_selected {
+                                                    tokens_copy.text_primary
+                                                } else {
+                                                    tokens_copy.text_secondary
+                                                })
+                                                .truncate()
+                                                .child(if is_dir {
+                                                    format!("{}/", entry.name)
+                                                } else {
+                                                    entry.name.clone()
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(74.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .text_color(tokens_copy.text_muted)
+                                        .truncate()
+                                        .child(entry.mode_str.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(66.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.5))
+                                        .text_color(tokens_copy.text_secondary)
+                                        .text_right()
+                                        .child(size_label),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(108.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .text_color(tokens_copy.text_muted)
+                                        .text_right()
+                                        .truncate()
+                                        .child(entry.modified.clone()),
+                                ),
+                        ),
+                    );
+                }
+                rows
+            }),
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full();
+        body = body.child(list);
     }
 
     let mut header_actions = div().flex().flex_row().items_center().gap(px(6.0));

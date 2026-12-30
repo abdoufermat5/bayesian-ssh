@@ -318,7 +318,7 @@ fn nav_icon_button(
     let fg = if enabled {
         tokens.text_secondary
     } else {
-        tokens.tint(tokens.text_muted, 0.45)
+        tokens.tint(tokens.text_muted, 0.66)
     };
 
     let base = div()

@@ -15,13 +15,14 @@ pub(super) fn register_interactions(
     window: &mut Window,
 ) {
     // Set pointer cursor when hovering any node circle.
-    let any_hovered = prepaint.nodes.iter().any(|n| n.item.is_hovered);
+    let any_hovered = prepaint.layout.nodes.iter().any(|n| n.item.is_hovered);
     if any_hovered {
         window.set_cursor_style(CursorStyle::PointingHand, &prepaint.hitbox);
     }
 
     // Snapshot hit targets for mouse move & click callbacks.
     let hit_targets: Vec<(Point<Pixels>, f32, MeshNodeItem)> = prepaint
+        .layout
         .nodes
         .iter()
         .map(|n| (n.center, n.radius.as_f32() + 4.0, n.item.clone()))

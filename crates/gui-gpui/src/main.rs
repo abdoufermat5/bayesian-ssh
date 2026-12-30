@@ -51,12 +51,13 @@ fn handle_main_window_close_request(window: &mut Window, cx: &mut App) -> bool {
             first_time
         });
 
-        if notify_once {
-            ws.update(cx, |ws, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.set_window_visible(false);
+            if notify_once {
                 ws.push_toast("Bayesian SSH is running in the system tray");
-                cx.notify();
-            });
-        }
+            }
+            cx.notify();
+        });
 
         sync_tray_snapshot(cx);
         tracing::info!("Main window closed to system tray");
@@ -100,8 +101,12 @@ fn handle_window_closed(closed_id: WindowId, cx: &mut App) {
         return;
     }
 
-    cx.update_global::<AppTrayState, _>(|state, _| {
+    let ws = cx.update_global::<AppTrayState, _>(|state, _| {
         state.main_window = None;
+        state.workspace.clone()
+    });
+    ws.update(cx, |ws, _| {
+        ws.set_window_visible(false);
     });
 
     if should_quit {
@@ -146,9 +151,9 @@ fn reopen_main_window(cx: &mut App) {
         cx.update(|cx| match result {
             Ok(handle) => {
                 let _ = handle.update(cx, |ws, window, cx| {
+                    ws.set_window_visible(true);
                     window.focus(&ws.focus_handle, cx);
                     window.activate_window();
-                    ws.wake_animations();
                     cx.notify();
                 });
                 cx.update_global::<AppTrayState, _>(|state, _| {
@@ -178,9 +183,9 @@ pub(crate) fn ensure_main_window_visible(cx: &mut App) {
     if let Some(handle) = existing {
         let activated = handle
             .update(cx, |ws, window, cx| {
+                ws.set_window_visible(true);
                 window.activate_window();
                 window.focus(&ws.focus_handle, cx);
-                ws.wake_animations();
                 cx.notify();
             })
             .is_ok();

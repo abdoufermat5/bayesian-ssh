@@ -10,6 +10,7 @@ use gpui::{
     point, px, size,
 };
 
+pub use self::cells::evict_terminal_row_cache;
 pub(super) use self::cells::sanitize_cell_char;
 use self::cells::shape_and_cache_rows;
 pub(super) use self::metrics::scrollbar_offset_from_y;

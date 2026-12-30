@@ -1,16 +1,20 @@
 //! Left-top `Card-LiveTopology` card displaying the GPU PQC mesh topology graph.
 
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
+use bssh_gui_core::terminal::TerminalSessionSummary;
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 use super::helpers::compact_status_pill;
 use crate::app::BsshWorkspace;
 use crate::components::badges::section_eyebrow;
 use crate::components::topology_mesh::TopologyMeshElement;
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon, shadow_card};
+use crate::theme_bridge::{
+    FONT_MONO, PaletteTokens, hex_alpha, icon, platform_shortcut, shadow_card,
+};
 
 pub(super) fn render_live_topology_card(
     ws: &BsshWorkspace,
+    sessions: &[TerminalSessionSummary],
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
@@ -81,12 +85,12 @@ pub(super) fn render_live_topology_card(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.text_primary)
                         .whitespace_nowrap()
-                        .child("Focus ^B"),
+                        .child(platform_shortcut("Focus ⌘B", "Focus ^⇧B")),
                 ),
         );
 
     let mesh_canvas = div().flex().flex_1().min_h_0().min_w_0().w_full().child(
-        TopologyMeshElement::from_workspace(ws, *tokens, cx.entity()),
+        TopologyMeshElement::from_workspace(ws, sessions, *tokens, cx.entity()),
     );
 
     // Recessed Penpot 02.A footer pill bar inside Card-LiveTopology

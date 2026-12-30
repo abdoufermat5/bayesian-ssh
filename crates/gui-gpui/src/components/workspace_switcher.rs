@@ -13,7 +13,7 @@ use crate::app::BsshWorkspace;
 use crate::components::badges::{ghost_button, pill_chip, section_eyebrow, status_dot};
 use crate::components::motion::{ease_out_cubic, lerp};
 use crate::components::text_input::render_text_field;
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon, shadow_island};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, shadow_island};
 
 /// Renders the animated floating Workspace Switcher dropdown when open or animating closed.
 pub fn render_workspace_switcher(
@@ -285,7 +285,11 @@ pub fn render_workspace_switcher(
                 .my(px(8.0))
                 .p(px(10.0))
                 .rounded(px(10.0))
-                .bg(hex_alpha(0x1A1712, 0.94))
+                .bg(if tokens.is_light() {
+                    tokens.tint(tokens.ai_amber, 0.12)
+                } else {
+                    tokens.tint(tokens.bg_elevated, 0.94)
+                })
                 .border_1()
                 .border_color(tokens.tint(tokens.ai_amber, 0.42))
                 .child(

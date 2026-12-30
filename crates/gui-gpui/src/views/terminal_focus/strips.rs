@@ -8,7 +8,7 @@ use crate::app::BsshWorkspace;
 use crate::components::badges::{
     ghost_button, pill_chip, section_eyebrow, status_dot, tinted_button,
 };
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
 pub(super) fn render_osc_command_strip(
     cmd: &CommandBlock,
@@ -39,7 +39,7 @@ pub(super) fn render_osc_command_strip(
         .gap(px(10.0))
         .rounded(px(10.0))
         .bg(if failed {
-            hex_alpha(0xC47070, 0.10)
+            tokens.tint(tokens.status_err, 0.10)
         } else {
             tokens.bg_surface
         })
@@ -123,7 +123,7 @@ pub(super) fn render_broadcast_strip(
         .px(px(12.0))
         .py(px(7.0))
         .rounded(px(12.0))
-        .bg(hex_alpha(0xC2995E, 0.10))
+        .bg(tokens.tint(tokens.ai_amber, 0.10))
         .border_1()
         .border_color(tokens.tint(tokens.ai_amber, 0.35))
         .flex_shrink_0()
@@ -303,7 +303,7 @@ pub(super) fn render_divergence_banner(
         .px(px(12.0))
         .py(px(7.0))
         .rounded(px(12.0))
-        .bg(hex_alpha(0xC47070, 0.12))
+        .bg(tokens.tint(tokens.status_err, 0.12))
         .border_1()
         .border_color(tokens.tint(tokens.status_err, 0.38))
         .flex_shrink_0()

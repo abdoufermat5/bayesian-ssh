@@ -85,6 +85,7 @@ pub struct BsshWorkspace {
     pub vault_is_bastion: bool,
     pub spotlight_field: TextFieldState,
     pub spotlight_pq_only: bool,
+    pub spotlight_selected_index: usize,
     pub fleet_search_field: TextFieldState,
     pub fleet_search_focused: bool,
     pub fleet_source_filter: &'static str,
@@ -199,7 +200,9 @@ pub struct BsshWorkspace {
     pub terminal_font_focused: bool,
     pub detached_windows: HashMap<Uuid, WindowHandle<DetachedTerminalWindow>>,
     pub(super) aurora_bg: Option<Arc<RenderImage>>,
+    pub window_visible: bool,
     pub animation_wake: Arc<AtomicBool>,
+    pub(super) animation_slow_wake: Arc<AtomicBool>,
     pub(super) animation_notify: Arc<Notify>,
     pub(super) last_sftp_rev: u64,
     pub(super) last_trust_rev: u64,
@@ -225,10 +228,12 @@ impl BsshWorkspace {
         window.focus(&focus_handle, cx);
 
         let animation_wake = Arc::new(AtomicBool::new(true));
+        let animation_slow_wake = Arc::new(AtomicBool::new(false));
         let animation_notify = Arc::new(Notify::new());
         let _event_loop_task = spawn_event_loop(
             rx,
             Arc::clone(&animation_wake),
+            Arc::clone(&animation_slow_wake),
             Arc::clone(&animation_notify),
             cx,
         );
@@ -324,6 +329,7 @@ impl BsshWorkspace {
             vault_is_bastion: false,
             spotlight_field: TextFieldState::new("Search hosts, tags, or URIs..."),
             spotlight_pq_only: false,
+            spotlight_selected_index: 0,
             fleet_search_field: TextFieldState::new("Filter hosts by name, URI, or tag..."),
             fleet_search_focused: false,
             fleet_source_filter: "All",
@@ -441,7 +447,9 @@ impl BsshWorkspace {
             terminal_font_focused: false,
             detached_windows: HashMap::new(),
             aurora_bg,
+            window_visible: true,
             animation_wake,
+            animation_slow_wake,
             animation_notify,
             last_sftp_rev,
             last_trust_rev,

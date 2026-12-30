@@ -96,6 +96,7 @@ pub(super) fn render_snippets_drawer(
                     div()
                         .text_size(px(11.0))
                         .text_color(tokens.text_muted)
+                        .text_center()
                         .child("Click + New Snippet to store reusable commands and run them in one click."),
                 ),
         );

@@ -14,6 +14,7 @@ mod terminal_banners;
 mod terminal_card;
 mod topology_card;
 
+use bssh_gui_core::terminal::TerminalSessionSummary;
 use gpui::{AnyElement, Context, div, prelude::*, px, relative};
 
 use self::radar_card::render_bayesian_radar_card;
@@ -26,6 +27,7 @@ use crate::theme_bridge::PaletteTokens;
 /// Renders the Penpot `02.A` 2-Column Mission Control Spatial Canvas with resizable splits.
 pub fn render_mission_control(
     ws: &BsshWorkspace,
+    sessions: &[TerminalSessionSummary],
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
@@ -45,7 +47,7 @@ pub fn render_mission_control(
                 .h(relative(ws.splits.mc_topology_ratio))
                 .min_h(px(180.0))
                 .flex_shrink_0()
-                .child(render_live_topology_card(ws, tokens, cx)),
+                .child(render_live_topology_card(ws, sessions, tokens, cx)),
         )
         .child(row_resize_handle(
             "mc-left-row-resize",

@@ -5,6 +5,7 @@ use gpui::{Context, Keystroke, Window};
 
 use crate::app::BsshWorkspace;
 use crate::app::helpers::{clipboard_for_paste, paste_into_field};
+use crate::components::overlays::{collect_spotlight_entries, execute_spotlight_entry};
 
 impl BsshWorkspace {
     pub(super) fn route_overlay_key(
@@ -17,35 +18,42 @@ impl BsshWorkspace {
             OverlayKind::Spotlight => {
                 match ks.key.as_str() {
                     "escape" => {
+                        self.spotlight_selected_index = 0;
                         self.core.set_overlay(OverlayKind::None);
                         cx.notify();
                     }
+                    "up" => {
+                        let count = collect_spotlight_entries(self).len();
+                        if count > 0 {
+                            let cur = self.spotlight_selected_index.min(count - 1);
+                            self.spotlight_selected_index =
+                                if cur == 0 { count - 1 } else { cur - 1 };
+                            cx.notify();
+                        }
+                    }
+                    "down" => {
+                        let count = collect_spotlight_entries(self).len();
+                        if count > 0 {
+                            let cur = self.spotlight_selected_index.min(count - 1);
+                            self.spotlight_selected_index = (cur + 1) % count;
+                            cx.notify();
+                        }
+                    }
                     "enter" => {
-                        let filtered = self
-                            .core
-                            .spotlight_filter(&self.spotlight_field.value, self.spotlight_pq_only);
-                        if let Some(target) = filtered.first() {
-                            let name = target.name.clone();
-                            let fleet_id = target.id;
-                            match self.core.connect_fleet_item(fleet_id) {
-                                Ok(_) => {
-                                    window.focus(&self.focus_handle, cx);
-                                    self.push_toast(format!("Connected to {name}"));
-                                }
-                                Err(err) => {
-                                    self.push_toast(format!("Connect failed ({name}): {err}"));
-                                }
-                            }
-                            self.core.set_overlay(OverlayKind::None);
-                            self.spotlight_field.clear();
+                        let entries = collect_spotlight_entries(self);
+                        if !entries.is_empty() {
+                            let idx = self.spotlight_selected_index.min(entries.len() - 1);
+                            let entry = entries[idx].clone();
+                            execute_spotlight_entry(self, entry, window, cx);
                         } else {
-                            self.push_toast("No matching hosts for Spotlight query");
+                            self.push_toast("No matching items for Spotlight query");
                         }
                         cx.notify();
                     }
                     _ => {
                         let clip = clipboard_for_paste(ks, cx);
                         if self.spotlight_field.handle_key(ks, clip) {
+                            self.spotlight_selected_index = 0;
                             cx.notify();
                         }
                     }
@@ -165,6 +173,7 @@ impl BsshWorkspace {
             paste_into_field(&mut self.onboarding_workspace_field, text);
         } else if self.core.overlay == OverlayKind::Spotlight {
             paste_into_field(&mut self.spotlight_field, text);
+            self.spotlight_selected_index = 0;
         } else if self.core.overlay == OverlayKind::Tunnels
             && self.tunnel_form_open
             && let Some(idx) = self.tunnel_active_field

@@ -1,27 +1,13 @@
 //! Scrollable hosts, actions, and workspaces list inside the Spotlight command palette.
 
-use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
+use super::model::{SpotlightEntry, execute_spotlight_entry, filtered_actions, filtered_jumps};
 use crate::app::BsshWorkspace;
 use crate::components::badges::{
     key_cap, pqc_badge, primary_cta_button, section_eyebrow, source_badge,
 };
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
-
-#[derive(Clone, Copy)]
-enum SpotlightAction {
-    AddHost,
-    NewLocalShell,
-    OpenTunnels,
-    OpenSnippets,
-    OpenPairOps,
-    ImportSshConfig,
-    UnlockVault,
-    RunSecurityAudit,
-    KeyboardShortcuts,
-    CustomizeWorkspace,
-}
 
 pub(super) fn render_spotlight_list(
     ws: &BsshWorkspace,
@@ -31,8 +17,19 @@ pub(super) fn render_spotlight_list(
     let raw_query = &ws.spotlight_field.value;
     let query_lc = raw_query.trim().to_ascii_lowercase();
     let items = ws.core.spotlight_filter(raw_query, ws.spotlight_pq_only);
+    let visible_actions = filtered_actions(ws, &query_lc);
+    let visible_jumps = filtered_jumps(ws, &query_lc);
+
+    let total_entries = items.len() + visible_actions.len() + visible_jumps.len();
+    let selected_flat_idx = if total_entries == 0 {
+        usize::MAX
+    } else {
+        ws.spotlight_selected_index.min(total_entries - 1)
+    };
     let hover_wash = tokens.hover_wash();
-    let modules = &ws.core.settings.modules;
+    let active_bg = tokens.dock_active_bg();
+    let transparent_bg = tokens.tint(tokens.bg_base, 0.0);
+    let transparent_border = tokens.tint(tokens.border_subtle, 0.0);
 
     let mut list = div()
         .id("spotlight-list-scroll")
@@ -43,6 +40,8 @@ pub(super) fn render_spotlight_list(
         .p(px(10.0))
         .gap(px(4.0))
         .overflow_y_scroll();
+
+    let mut flat_idx = 0usize;
 
     // ── SAVED HOSTS ───────────────────────────────────────────────────────
     list = list.child(
@@ -88,6 +87,9 @@ pub(super) fn render_spotlight_list(
         list = list.child(empty);
     } else {
         for (idx, item) in items.iter().enumerate() {
+            let is_selected = flat_idx == selected_flat_idx;
+            flat_idx += 1;
+
             let host_name = item.name.clone();
             let host_id = item.id;
             let latency_label = item
@@ -104,20 +106,29 @@ pub(super) fn render_spotlight_list(
                     .px(px(10.0))
                     .py(px(7.5))
                     .rounded(px(8.0))
+                    .bg(if is_selected {
+                        active_bg
+                    } else {
+                        transparent_bg
+                    })
+                    .border_1()
+                    .border_color(if is_selected {
+                        tokens.accent_sage
+                    } else {
+                        transparent_border
+                    })
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_wash))
+                    .hover(move |s| if is_selected { s } else { s.bg(hover_wash) })
                     .on_click(cx.listener(move |this, _ev, window, cx| {
-                        this.core.set_overlay(OverlayKind::None);
-                        this.spotlight_field.clear();
-                        match this.core.connect_fleet_item(host_id) {
-                            Ok(_) => {
-                                window.focus(&this.focus_handle, cx);
-                                this.push_toast(format!("Connected to {host_name}"));
-                            }
-                            Err(err) => {
-                                this.push_toast(format!("Connect failed ({host_name}): {err}"));
-                            }
-                        }
+                        execute_spotlight_entry(
+                            this,
+                            SpotlightEntry::Host {
+                                id: host_id,
+                                name: host_name.clone(),
+                            },
+                            window,
+                            cx,
+                        );
                         cx.notify();
                     }))
                     .child(
@@ -168,89 +179,6 @@ pub(super) fn render_spotlight_list(
     }
 
     // ── ACTIONS ───────────────────────────────────────────────────────────
-    let actions = [
-        (
-            "plus",
-            "Add New SSH Host",
-            "Modal",
-            SpotlightAction::AddHost,
-            true,
-        ),
-        (
-            "terminal",
-            "New Local Shell",
-            "^T",
-            SpotlightAction::NewLocalShell,
-            true,
-        ),
-        (
-            "network",
-            "Open Tunnels Drawer",
-            "Drawer",
-            SpotlightAction::OpenTunnels,
-            modules.tunnels,
-        ),
-        (
-            "zap",
-            "Open Snippets Drawer",
-            "Drawer",
-            SpotlightAction::OpenSnippets,
-            modules.snippets,
-        ),
-        (
-            "users",
-            "Open Pair Ops Live Room",
-            "E2E",
-            SpotlightAction::OpenPairOps,
-            modules.pair_ops,
-        ),
-        (
-            "download",
-            "Import ~/.ssh/config",
-            "Import",
-            SpotlightAction::ImportSshConfig,
-            true,
-        ),
-        (
-            "lock",
-            "Unlock Password Vault",
-            "Vault",
-            SpotlightAction::UnlockVault,
-            modules.credentials_vault,
-        ),
-        (
-            "shield",
-            "Run Security Audit",
-            "Audit",
-            SpotlightAction::RunSecurityAudit,
-            modules.trust,
-        ),
-        (
-            "sliders",
-            "Keyboard Shortcuts",
-            "Help",
-            SpotlightAction::KeyboardShortcuts,
-            true,
-        ),
-        (
-            "settings",
-            "Customize Workspace & Deck (Settings)",
-            "^,",
-            SpotlightAction::CustomizeWorkspace,
-            true,
-        ),
-    ];
-
-    let visible_actions: Vec<_> = actions
-        .into_iter()
-        .filter(|(_ic, label, hint, _act, enabled)| {
-            *enabled
-                && (query_lc.is_empty()
-                    || label.to_ascii_lowercase().contains(&query_lc)
-                    || hint.to_ascii_lowercase().contains(&query_lc))
-        })
-        .collect();
-
     if !visible_actions.is_empty() {
         list = list.child(
             div()
@@ -259,9 +187,11 @@ pub(super) fn render_spotlight_list(
                 .pb(px(4.0))
                 .child(section_eyebrow("ACTIONS", tokens)),
         );
-        for (idx, (icon_name, label, hint, act, _enabled)) in
-            visible_actions.into_iter().enumerate()
-        {
+        for (idx, spec) in visible_actions.into_iter().enumerate() {
+            let is_selected = flat_idx == selected_flat_idx;
+            flat_idx += 1;
+            let act = spec.action;
+
             list = list.child(
                 div()
                     .id(("spotlight-action", idx))
@@ -272,12 +202,21 @@ pub(super) fn render_spotlight_list(
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(7.0))
+                    .bg(if is_selected {
+                        active_bg
+                    } else {
+                        transparent_bg
+                    })
+                    .border_1()
+                    .border_color(if is_selected {
+                        tokens.accent_sage
+                    } else {
+                        transparent_border
+                    })
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_wash))
+                    .hover(move |s| if is_selected { s } else { s.bg(hover_wash) })
                     .on_click(cx.listener(move |this, _ev, window, cx| {
-                        this.spotlight_field.clear();
-                        dispatch_spotlight_action(this, act);
-                        window.focus(&this.focus_handle, cx);
+                        execute_spotlight_entry(this, SpotlightEntry::Action(act), window, cx);
                         cx.notify();
                     }))
                     .child(
@@ -286,45 +225,20 @@ pub(super) fn render_spotlight_list(
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .child(icon(icon_name, 13.0, tokens.accent_sage))
+                            .child(icon(spec.icon_name, 13.0, tokens.accent_sage))
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(tokens.text_primary)
-                                    .child(label),
+                                    .child(spec.label),
                             ),
                     )
-                    .child(key_cap(hint, tokens)),
+                    .child(key_cap(spec.hint, tokens)),
             );
         }
     }
 
     // ── WORKSPACES ────────────────────────────────────────────────────────
-    let jumps: [(&'static str, &'static str, WorkspaceMode, &'static str); 9] = [
-        ("terminal", "Terminal Workspace", WorkspaceMode::Focus, "^1"),
-        ("network", "Topology Canvas", WorkspaceMode::Canvas, "^2"),
-        ("server", "Fleet Inventory", WorkspaceMode::Fleet, "^3"),
-        ("folder", "Local & SFTP Files", WorkspaceMode::Files, "^4"),
-        ("shield", "Trust & PQC Posture", WorkspaceMode::Trust, "^5"),
-        ("cpu", "AI Jail Gate", WorkspaceMode::AiJail, "^6"),
-        ("play", "Signed Session Replay", WorkspaceMode::Replay, "^7"),
-        ("clock", "Job Scheduler", WorkspaceMode::Scheduler, "^8"),
-        (
-            "settings",
-            "Preferences & Themes",
-            WorkspaceMode::Settings,
-            "^,",
-        ),
-    ];
-
-    let visible_jumps: Vec<_> = jumps
-        .into_iter()
-        .filter(|(_icon, label, mode, _sc)| {
-            modules.is_mode_enabled(*mode)
-                && (query_lc.is_empty() || label.to_ascii_lowercase().contains(&query_lc))
-        })
-        .collect();
-
     if !visible_jumps.is_empty() {
         list = list.child(
             div()
@@ -333,7 +247,11 @@ pub(super) fn render_spotlight_list(
                 .pb(px(4.0))
                 .child(section_eyebrow("WORKSPACES", tokens)),
         );
-        for (idx, (icon_name, label, mode, shortcut)) in visible_jumps.into_iter().enumerate() {
+        for (idx, spec) in visible_jumps.into_iter().enumerate() {
+            let is_selected = flat_idx == selected_flat_idx;
+            flat_idx += 1;
+            let mode = spec.mode;
+
             list = list.child(
                 div()
                     .id(("spotlight-jump", idx))
@@ -344,15 +262,21 @@ pub(super) fn render_spotlight_list(
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(7.0))
+                    .bg(if is_selected {
+                        active_bg
+                    } else {
+                        transparent_bg
+                    })
+                    .border_1()
+                    .border_color(if is_selected {
+                        tokens.accent_sage
+                    } else {
+                        transparent_border
+                    })
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_wash))
+                    .hover(move |s| if is_selected { s } else { s.bg(hover_wash) })
                     .on_click(cx.listener(move |this, _ev, window, cx| {
-                        if matches!(mode, WorkspaceMode::Scheduler) {
-                            this.core.refresh_scheduler();
-                        }
-                        this.core.set_mode(mode);
-                        this.core.set_overlay(OverlayKind::None);
-                        window.focus(&this.focus_handle, cx);
+                        execute_spotlight_entry(this, SpotlightEntry::Workspace(mode), window, cx);
                         cx.notify();
                     }))
                     .child(
@@ -361,61 +285,22 @@ pub(super) fn render_spotlight_list(
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            .child(icon(icon_name, 13.0, tokens.text_muted))
+                            .child(icon(spec.icon_name, 13.0, tokens.text_muted))
                             .child(
                                 div()
                                     .text_size(px(12.0))
-                                    .text_color(tokens.text_secondary)
-                                    .child(label),
+                                    .text_color(if is_selected {
+                                        tokens.text_primary
+                                    } else {
+                                        tokens.text_secondary
+                                    })
+                                    .child(spec.label),
                             ),
                     )
-                    .child(key_cap(shortcut, tokens)),
+                    .child(key_cap(spec.shortcut, tokens)),
             );
         }
     }
 
     list.into_any_element()
-}
-
-fn dispatch_spotlight_action(ws: &mut BsshWorkspace, action: SpotlightAction) {
-    match action {
-        SpotlightAction::AddHost => {
-            ws.core.set_overlay(OverlayKind::None);
-            ws.open_add_host_modal();
-        }
-        SpotlightAction::NewLocalShell => {
-            ws.core.set_overlay(OverlayKind::None);
-            if let Err(err) = ws.core.spawn_local_shell("shell") {
-                ws.push_toast(format!("Failed to open local shell: {err}"));
-            }
-        }
-        SpotlightAction::OpenTunnels => ws.toggle_overlay(OverlayKind::Tunnels),
-        SpotlightAction::OpenSnippets => ws.toggle_overlay(OverlayKind::Snippets),
-        SpotlightAction::OpenPairOps => ws.toggle_overlay(OverlayKind::PairOps),
-        SpotlightAction::ImportSshConfig => {
-            ws.core.set_overlay(OverlayKind::None);
-            match ws.core.import_ssh_config() {
-                Ok(count) => ws.push_toast(format!("Imported {count} host(s) from ~/.ssh/config")),
-                Err(err) => ws.push_toast(format!("SSH config import failed: {err}")),
-            }
-        }
-        SpotlightAction::UnlockVault => {
-            ws.core.set_overlay(OverlayKind::None);
-            ws.settings_tab = 3;
-            ws.core.set_mode(WorkspaceMode::Settings);
-        }
-        SpotlightAction::RunSecurityAudit => {
-            ws.core.set_overlay(OverlayKind::None);
-            ws.trust_tab = 2;
-            ws.core.set_mode(WorkspaceMode::Trust);
-            ws.core.run_security_audit();
-            ws.push_toast("Started security posture audit");
-        }
-        SpotlightAction::KeyboardShortcuts => ws.toggle_overlay(OverlayKind::Shortcuts),
-        SpotlightAction::CustomizeWorkspace => {
-            ws.core.set_overlay(OverlayKind::None);
-            ws.settings_tab = 0;
-            ws.core.set_mode(WorkspaceMode::Settings);
-        }
-    }
 }

@@ -3,20 +3,21 @@
 mod actions;
 
 use bssh_gui_core::events::WorkspaceMode;
+use bssh_gui_core::terminal::TerminalSessionSummary;
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, platform_shortcut};
 
 use actions::render_tab_bar_controls;
 
 pub(in crate::views::terminal_focus) fn render_session_tab_bar(
     ws: &BsshWorkspace,
+    sessions: &[TerminalSessionSummary],
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
     let active_id = ws.core.active_session_id();
-    let sessions = ws.core.sessions.list_sessions();
     let hover_wash = tokens.hover_wash();
     let border_strong = tokens.border_strong;
 
@@ -57,7 +58,7 @@ pub(in crate::views::terminal_focus) fn render_session_tab_bar(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.text_primary)
                         .whitespace_nowrap()
-                        .child("Map ^B"),
+                        .child(platform_shortcut("Map ⌘B", "Map ^⇧B")),
                 ),
         )
         .child(
@@ -132,7 +133,7 @@ pub(in crate::views::terminal_focus) fn render_session_tab_bar(
                                     tokens.text_secondary
                                 })
                                 .whitespace_nowrap()
-                                .child(session.title),
+                                .child(session.title.clone()),
                         ),
                 )
                 .child(
@@ -147,6 +148,7 @@ pub(in crate::views::terminal_focus) fn render_session_tab_bar(
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_wash))
                         .on_click(cx.listener(move |this, _ev, window, cx| {
+                            crate::components::terminal_element::evict_terminal_row_cache(sid);
                             this.core.close_session_and_refocus(sid);
                             if this
                                 .term_selection

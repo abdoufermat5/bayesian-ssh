@@ -45,11 +45,7 @@ impl Render for DetachedTerminalWindow {
         let tokens = PaletteTokens::from_palette(palette);
         let viewport_size = window.viewport_size();
 
-        let session = self
-            .sessions
-            .list_sessions()
-            .into_iter()
-            .find(|s| s.id == self.session_id);
+        let session = self.sessions.session_summary(self.session_id);
         let selection = self
             .term_selection
             .and_then(|(sid, s, e)| (sid == self.session_id).then_some((s, e)));
@@ -294,11 +290,7 @@ impl Render for DetachedTerminalWindow {
             .shadow(shadow_island())
             .overflow_hidden()
             .child(if session.is_some() {
-                let display_offset = self
-                    .sessions
-                    .snapshot_grid_shared(self.session_id, &palette)
-                    .map(|snap| snap.display_offset)
-                    .unwrap_or(0);
+                let display_offset = self.sessions.display_offset(self.session_id);
                 let visual_bell_active = self
                     .visual_bell_until
                     .is_some_and(|until| until > Instant::now());

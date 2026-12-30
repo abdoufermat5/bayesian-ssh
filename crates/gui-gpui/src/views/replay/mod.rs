@@ -47,11 +47,19 @@ fn duration_cache() -> &'static Mutex<HashMap<Uuid, f64>> {
     LOADED_DURATIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+const MAX_LOADED_DURATIONS: usize = 512;
+
 pub(super) fn record_loaded_duration(id: Uuid, duration_secs: f64) {
     if !duration_secs.is_finite() || duration_secs < 0.0 {
         return;
     }
     if let Ok(mut map) = duration_cache().lock() {
+        if map.len() >= MAX_LOADED_DURATIONS
+            && !map.contains_key(&id)
+            && let Some(evict_key) = map.keys().next().copied()
+        {
+            map.remove(&evict_key);
+        }
         map.insert(id, duration_secs);
     }
 }
@@ -231,7 +239,7 @@ pub(super) fn render_empty_replays(tokens: &PaletteTokens) -> AnyElement {
         .child(
             div().flex().flex_col().items_center().gap(px(5.0))
                 .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(tokens.text_primary).child("No session recordings yet"))
-                .child(div().max_w(px(480.0)).text_size(px(12.0)).text_color(tokens.text_secondary).child("Record any SSH session into a local asciicast v2 file to replay terminal output and export redacted Markdown runbooks.")),
+                .child(div().max_w(px(480.0)).text_size(px(12.0)).text_color(tokens.text_secondary).text_center().child("Record any SSH session into a local asciicast v2 file to replay terminal output and export redacted Markdown runbooks.")),
         )
         .child(
             div().flex().flex_row().items_center().gap(px(8.0)).px(px(14.0)).py(px(9.0)).rounded(px(9.0))

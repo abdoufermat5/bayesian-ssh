@@ -209,6 +209,52 @@ impl BsshWorkspace {
             return;
         }
 
+        // 3b. Replay transport keyboard controls (Space play/pause, Left/Right ±5% seek)
+        if self.core.overlay == OverlayKind::None
+            && self.core.mode == WorkspaceMode::Replay
+            && !self.history_search_focused
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+        {
+            let selected_idx = self
+                .selected_replay_index
+                .min(self.core.replays.len().saturating_sub(1));
+            match ks.key.as_str() {
+                "space" if !self.core.replays.is_empty() => {
+                    if !self.core.replay_player.is_loaded()
+                        && self.core.load_replay_into_player(selected_idx).is_ok()
+                    {
+                        self.core.replay_player.set_speed(self.replay_speed);
+                    }
+                    self.replay_playing = !self.replay_playing;
+                    if self.replay_playing {
+                        self.wake_animations();
+                    }
+                    cx.notify();
+                    return;
+                }
+                "left" | "right" if !self.core.replays.is_empty() => {
+                    let delta = if ks.key.as_str() == "right" {
+                        0.05
+                    } else {
+                        -0.05
+                    };
+                    if !self.core.replay_player.is_loaded()
+                        && self.core.load_replay_into_player(selected_idx).is_ok()
+                    {
+                        self.core.replay_player.set_speed(self.replay_speed);
+                    }
+                    let next = (self.replay_progress + delta).clamp(0.0, 1.0);
+                    self.core.replay_player.seek(next);
+                    self.replay_progress = self.core.replay_player.progress_fraction();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // 4. Active Terminal PTY / external transport input routing
         if self.core.overlay == OverlayKind::None
             && matches!(self.core.mode, WorkspaceMode::Focus | WorkspaceMode::Canvas)

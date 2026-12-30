@@ -149,10 +149,11 @@ fn render_teams_vault_card(
                             Some("lock"),
                             tokens,
                         )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                        .on_click(cx.listener(|this, _ev, window, cx| {
                             this.teams_passphrase_focused = true;
                             this.keygen_focused = false;
                             this.krb_active_field = None;
+                            window.focus(&this.focus_handle, cx);
                             cx.notify();
                         })),
                     ),

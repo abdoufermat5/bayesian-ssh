@@ -1,6 +1,8 @@
 //! Tab 3 (`Signed Audit`): Ed25519 + SHA-256 hash-chain verification and entry viewer.
 
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
+use std::sync::Arc;
+
+use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, uniform_list};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{ghost_button, pill_chip, sculpted_card};
@@ -128,80 +130,91 @@ pub(super) fn render_signed_audit_tab(
             )
             .into_any_element()
     } else {
-        let mut list = div()
-            .id("ai-audit-entries-scroll")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .p(px(10.0))
-            .gap(px(6.0))
-            .overflow_y_scroll();
-
-        for (idx, line) in audit_snap.entries.iter().enumerate() {
-            let accent = match line.severity {
-                "ok" => tokens.status_ok,
-                "warn" => tokens.ai_amber,
-                "err" => tokens.status_err,
-                _ => tokens.accent_steel,
-            };
-            list = list.child(
-                div()
-                    .id(("ai-audit-row", idx))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(tokens.tint(tokens.bg_base, 0.52))
-                    .border_1()
-                    .border_color(tokens.border_subtle)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.0))
-                                    .text_color(tokens.text_muted)
-                                    .whitespace_nowrap()
-                                    .child(format!("#{} · {}", line.seq, line.ts)),
-                            )
-                            .child(pill_chip(line.kind.clone(), accent, tokens))
-                            .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(11.0))
-                                    .text_color(tokens.text_primary)
-                                    .truncate()
-                                    .child(line.summary.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.0))
-                            .text_color(tokens.text_muted)
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .child(format!("sha256:{}", line.hash_prefix)),
-                    ),
-            );
-        }
+        let entries = Arc::new(audit_snap.entries);
+        let entry_count = entries.len();
+        let tokens_copy = *tokens;
+        let list = uniform_list(
+            "ai-audit-entries-scroll",
+            entry_count,
+            cx.processor(move |_ws, range: std::ops::Range<usize>, _window, _cx| {
+                let mut out = Vec::with_capacity(range.len());
+                for idx in range {
+                    let Some(line) = entries.get(idx) else {
+                        continue;
+                    };
+                    let accent = match line.severity {
+                        "ok" => tokens_copy.status_ok,
+                        "warn" => tokens_copy.ai_amber,
+                        "err" => tokens_copy.status_err,
+                        _ => tokens_copy.accent_steel,
+                    };
+                    out.push(
+                        div().h(px(40.0)).pb(px(6.0)).w_full().child(
+                            div()
+                                .id(("ai-audit-row", idx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .h_full()
+                                .w_full()
+                                .gap(px(10.0))
+                                .px(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(tokens_copy.tint(tokens_copy.bg_base, 0.52))
+                                .border_1()
+                                .border_color(tokens_copy.border_subtle)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(10.0))
+                                                .text_color(tokens_copy.text_muted)
+                                                .whitespace_nowrap()
+                                                .child(format!("#{} · {}", line.seq, line.ts)),
+                                        )
+                                        .child(pill_chip(line.kind.clone(), accent, &tokens_copy))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(11.0))
+                                                .text_color(tokens_copy.text_primary)
+                                                .truncate()
+                                                .child(line.summary.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(10.0))
+                                        .text_color(tokens_copy.text_muted)
+                                        .whitespace_nowrap()
+                                        .flex_shrink_0()
+                                        .child(format!("sha256:{}", line.hash_prefix)),
+                                ),
+                        ),
+                    );
+                }
+                out
+            }),
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full();
 
         sculpted_card(tokens)
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
+            .p(px(10.0))
             .overflow_hidden()
             .child(list)
             .into_any_element()

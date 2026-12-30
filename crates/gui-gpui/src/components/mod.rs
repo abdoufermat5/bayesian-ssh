@@ -12,6 +12,7 @@ pub mod terminal_protocol;
 pub mod terminal_search_bar;
 pub mod text_input;
 pub mod toast;
+pub mod tooltip;
 pub mod top_bar;
 pub mod topology_mesh;
 pub mod window_chrome;

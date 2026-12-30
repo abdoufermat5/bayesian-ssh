@@ -1,8 +1,12 @@
 //! Remote SFTP browser pane with host selector, breadcrumbs, filter, CRUD actions,
 //! inline rename, confirmed delete, and OS file drag-and-drop.
 
+use std::sync::Arc;
+
 use bssh_gui_core::sftp::{RemoteSftpEntry, RemoteSftpSnapshot};
-use gpui::{AnyElement, ClickEvent, Context, ExternalPaths, FontWeight, div, prelude::*, px};
+use gpui::{
+    AnyElement, ClickEvent, Context, ExternalPaths, FontWeight, div, prelude::*, px, uniform_list,
+};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{ghost_button, pill_chip, sculpted_card, section_eyebrow};
@@ -41,11 +45,13 @@ fn render_connected_remote_pane(
     let cwd_display = snap.cwd.clone();
     let filter_q = ws.sftp_filter_field.value.trim().to_ascii_lowercase();
 
-    let visible_entries: Vec<&RemoteSftpEntry> = snap
-        .entries
-        .iter()
-        .filter(|e| filter_q.is_empty() || e.name.to_ascii_lowercase().contains(&filter_q))
-        .collect();
+    let visible_entries: Arc<Vec<RemoteSftpEntry>> = Arc::new(
+        snap.entries
+            .iter()
+            .filter(|e| filter_q.is_empty() || e.name.to_ascii_lowercase().contains(&filter_q))
+            .cloned()
+            .collect(),
+    );
     let entry_count = visible_entries.len();
 
     let selected_entry = ws
@@ -54,14 +60,13 @@ fn render_connected_remote_pane(
         .and_then(|sel| snap.entries.iter().find(|e| &e.path == sel).cloned());
 
     let mut body = div()
-        .id("remote-files-scroll")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
         .p(px(10.0))
         .gap(px(2.0))
-        .overflow_y_scroll()
+        .overflow_hidden()
         .child(file_table_header(tokens));
 
     if let Some(ref err_msg) = snap.last_error {
@@ -90,13 +95,36 @@ fn render_connected_remote_pane(
             tokens,
         ));
     } else {
-        for (idx, entry) in visible_entries.into_iter().enumerate() {
-            let is_selected = ws
-                .selected_remote_file
-                .as_deref()
-                .is_some_and(|p| p == entry.path);
-            body = body.child(render_remote_row(idx, entry, is_selected, tokens, cx));
-        }
+        let tokens_copy = *tokens;
+        let entries_ref = Arc::clone(&visible_entries);
+        let list = uniform_list(
+            "remote-files-scroll",
+            entry_count,
+            cx.processor(move |ws, range: std::ops::Range<usize>, _window, cx| {
+                let mut rows = Vec::with_capacity(range.len());
+                for idx in range {
+                    let Some(entry) = entries_ref.get(idx) else {
+                        continue;
+                    };
+                    let is_selected = ws
+                        .selected_remote_file
+                        .as_deref()
+                        .is_some_and(|p| p == entry.path);
+                    rows.push(
+                        div()
+                            .h(px(32.0))
+                            .pb(px(2.0))
+                            .w_full()
+                            .child(render_remote_row(idx, entry, is_selected, &tokens_copy, cx)),
+                    );
+                }
+                rows
+            }),
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full();
+        body = body.child(list);
     }
 
     let path_bar = render_remote_path_bar(ws, &cwd_display, entry_count, tokens, cx);
@@ -251,8 +279,10 @@ fn render_remote_row(
         .flex()
         .flex_row()
         .items_center()
+        .h_full()
+        .w_full()
         .px(px(8.0))
-        .py(px(6.5))
+        .gap(px(6.0))
         .rounded(px(7.0))
         .bg(if is_selected {
             tokens.tint(tokens.accent_steel, 0.14)
@@ -267,8 +297,9 @@ fn render_remote_row(
         })
         .cursor_pointer()
         .hover(move |s| s.bg(hover_wash))
-        .on_click(cx.listener(move |this, ev: &ClickEvent, _window, cx| {
+        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
             clear_sftp_focus(this);
+            window.focus(&this.focus_handle, cx);
             if ev.click_count() >= 2 {
                 if is_dir {
                     this.core.remote_sftp.navigate_to(entry_path.clone());
@@ -297,8 +328,7 @@ fn render_remote_row(
                 .items_center()
                 .gap(px(8.0))
                 .flex_1()
-                .min_w_0()
-                .pr(px(8.0))
+                .min_w(px(110.0))
                 .child(icon(
                     if is_dir { "folder" } else { "file" },
                     13.5,
@@ -334,29 +364,33 @@ fn render_remote_row(
         )
         .child(
             div()
-                .w(px(86.0))
+                .w(px(74.0))
                 .flex_shrink_0()
                 .font_family(FONT_MONO)
                 .text_size(px(10.0))
                 .text_color(tokens.text_muted)
+                .truncate()
                 .child(entry.permissions.clone()),
         )
         .child(
             div()
-                .w(px(72.0))
+                .w(px(66.0))
                 .flex_shrink_0()
                 .font_family(FONT_MONO)
                 .text_size(px(10.5))
                 .text_color(tokens.text_secondary)
+                .text_right()
                 .child(size_label),
         )
         .child(
             div()
-                .w(px(116.0))
+                .w(px(108.0))
                 .flex_shrink_0()
                 .font_family(FONT_MONO)
                 .text_size(px(10.0))
                 .text_color(tokens.text_muted)
+                .text_right()
+                .truncate()
                 .child(entry.modified.clone()),
         )
         .into_any_element()

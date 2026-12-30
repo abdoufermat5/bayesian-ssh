@@ -108,7 +108,7 @@ pub fn render_ai_palette(
             } else {
                 single.to_string()
             };
-            format!("{line_count} ligne(s): {snippet}")
+            format!("{line_count} line(s): {snippet}")
         });
 
     let palette = div()
@@ -161,11 +161,11 @@ pub fn render_ai_palette(
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(tokens.text_primary)
-                                        .child("Assistant IA"),
+                                        .child("AI Assistant"),
                                 )
                                 .child(pill_chip(
                                     if offline {
-                                        "Mode hors-ligne".to_string()
+                                        "Offline mode".to_string()
                                     } else {
                                         provider_label
                                     },
@@ -188,7 +188,7 @@ pub fn render_ai_palette(
                                 .child(
                                     ghost_button(
                                         "ai-palette-open-panel",
-                                        "Panneau",
+                                        "Panel",
                                         tokens.text_secondary,
                                         tokens,
                                     )

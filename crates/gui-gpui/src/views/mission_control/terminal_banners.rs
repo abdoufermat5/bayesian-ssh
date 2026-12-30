@@ -7,7 +7,7 @@ use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::risk_badge;
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon};
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
 pub(super) fn render_live_approval_banner(
     approval: LiveApprovalItem,
@@ -31,9 +31,13 @@ pub(super) fn render_live_approval_banner(
         .px(px(14.0))
         .py(px(10.0))
         .rounded(px(14.0))
-        .bg(hex_alpha(0x141311, 0.96))
+        .bg(if tokens.is_light() {
+            tokens.tint(tokens.ai_amber, 0.12)
+        } else {
+            tokens.tint(tokens.bg_elevated, 0.96)
+        })
         .border_1()
-        .border_color(hex_alpha(0xC2995E, 0.36))
+        .border_color(tokens.tint(tokens.ai_amber, 0.36))
         .flex_shrink_0()
         .child(
             div()
@@ -111,7 +115,7 @@ pub(super) fn render_live_approval_banner(
                         .rounded_full()
                         .bg(tokens.tint(tokens.ai_amber, 0.10))
                         .border_1()
-                        .border_color(hex_alpha(0xC2995E, 0.36))
+                        .border_color(tokens.tint(tokens.ai_amber, 0.36))
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.ai_amber)
@@ -187,9 +191,13 @@ pub(super) fn render_local_proposal_banner(
         .px(px(14.0))
         .py(px(10.0))
         .rounded(px(14.0))
-        .bg(hex_alpha(0x141311, 0.96))
+        .bg(if tokens.is_light() {
+            tokens.tint(tokens.ai_amber, 0.12)
+        } else {
+            tokens.tint(tokens.bg_elevated, 0.96)
+        })
         .border_1()
-        .border_color(hex_alpha(0xC2995E, 0.36))
+        .border_color(tokens.tint(tokens.ai_amber, 0.36))
         .flex_shrink_0()
         .child(
             div()
@@ -264,7 +272,7 @@ pub(super) fn render_local_proposal_banner(
                         .rounded_full()
                         .bg(tokens.tint(tokens.ai_amber, 0.10))
                         .border_1()
-                        .border_color(hex_alpha(0xC2995E, 0.36))
+                        .border_color(tokens.tint(tokens.ai_amber, 0.36))
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.ai_amber)

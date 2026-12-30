@@ -10,7 +10,7 @@
 mod import_step;
 mod steps;
 
-use gpui::{AnyElement, Context, FontWeight, div, img, prelude::*, px};
+use gpui::{AnyElement, Context, FontWeight, div, img, prelude::*, px, relative};
 
 use self::import_step::render_step_fleet;
 use self::steps::{render_step_appearance, render_step_workspace};
@@ -258,9 +258,8 @@ pub fn render_onboarding(
         .id("onboarding-studio-card")
         .occlude()
         .w(px(820.0))
-        .max_w(px(900.0))
-        .min_h(px(510.0))
-        .max_h(px(660.0))
+        .max_w(relative(0.94))
+        .max_h(relative(0.88))
         .flex()
         .flex_col()
         .rounded(px(22.0))

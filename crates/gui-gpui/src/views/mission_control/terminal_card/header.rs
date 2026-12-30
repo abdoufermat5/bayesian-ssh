@@ -260,7 +260,7 @@ pub(super) fn render_terminal_header(
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(tokens.text_primary)
-                        .whitespace_nowrap()
+                        .truncate()
                         .child(session_title),
                 )
                 .when_some(foreign_env, |el, env_name| {

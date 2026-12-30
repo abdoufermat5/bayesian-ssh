@@ -22,7 +22,7 @@ pub(super) fn render_panel_footer(
     let ctx_chip = state
         .and_then(|s| s.context_summary.as_ref())
         .map(|c| format_context_chip(c, false))
-        .unwrap_or_else(|| "aucune session".to_string());
+        .unwrap_or_else(|| "no session".to_string());
 
     div()
         .flex()
@@ -56,14 +56,14 @@ pub(super) fn render_panel_footer(
                             .child(status_dot(tokens.ai_amber, 5.5))
                             .child(div().text_size(px(10.5)).text_color(tokens.ai_amber).child(
                                 if paused {
-                                    "En pause (saisie humaine détectée)"
+                                    "Paused (human input detected)"
                                 } else {
-                                    "Agent en cours…"
+                                    "Agent running…"
                                 },
                             )),
                     )
                     .child(if paused {
-                        tinted_button("ai-panel-resume", "Reprendre", tokens.status_ok, tokens)
+                        tinted_button("ai-panel-resume", "Resume", tokens.status_ok, tokens)
                             .on_click(cx.listener(move |this, _ev, window, cx| {
                                 this.submit_ai_turn(
                                     "Continue where we left off.".to_string(),

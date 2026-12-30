@@ -95,12 +95,7 @@ pub(super) fn render_terminal_body(
                 .visual_bell_until
                 .get(&sid)
                 .is_some_and(|until| *until > Instant::now());
-            let display_offset = ws
-                .core
-                .sessions
-                .snapshot_grid_shared(sid, &palette)
-                .map(|snap| snap.display_offset)
-                .unwrap_or(0);
+            let display_offset = ws.core.sessions.display_offset(sid);
             let workspace = cx.entity();
             let options = TerminalRenderOptions {
                 font_family: term_prefs.font_family.clone(),

@@ -8,15 +8,17 @@ use crate::app::BsshWorkspace;
 use crate::components::badges::{ghost_button, primary_cta_button, tinted_button};
 use crate::components::resize_handle::{ResizeTarget, col_resize_handle, row_resize_handle};
 use crate::components::terminal_pane::{TerminalPaneSpec, render_terminal_pane};
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, shadow_card, shadow_island};
+use crate::theme_bridge::{
+    FONT_MONO, PaletteTokens, icon, platform_shortcut, shadow_card, shadow_island,
+};
 
 pub(super) fn render_pane_grid(
     ws: &BsshWorkspace,
+    all_sessions: &[TerminalSessionSummary],
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
     let active_id = ws.core.active_session_id();
-    let all_sessions = ws.core.sessions.list_sessions();
     let count = ws.focus_pane_count.clamp(1, 3);
     let prefixes = ["focus-p1", "focus-p2", "focus-p3"];
 
@@ -28,7 +30,7 @@ pub(super) fn render_pane_grid(
     {
         visible.push(active_session.clone());
     }
-    for s in &all_sessions {
+    for s in all_sessions {
         if visible.len() >= count {
             break;
         }
@@ -82,7 +84,7 @@ pub(super) fn render_pane_grid(
                             .child(
                                 ghost_button(
                                     "empty-open-spotlight",
-                                    "Connect Host (^K)",
+                                    platform_shortcut("Connect Host (⌘K)", "Connect Host (^⇧P)"),
                                     tokens.text_secondary,
                                     tokens,
                                 )

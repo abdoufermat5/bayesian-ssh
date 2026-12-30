@@ -1,6 +1,9 @@
 //! Command Palette (`^K`) overlay for host search, actions, and workspace switching.
 
 mod list;
+mod model;
+
+pub(crate) use self::model::{collect_spotlight_entries, execute_spotlight_entry};
 
 use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px};
 
@@ -17,6 +20,7 @@ pub(super) fn render_spotlight_modal(
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
     let pq_only = ws.spotlight_pq_only;
+    let hover_wash = tokens.hover_wash();
     let list = render_spotlight_list(ws, tokens, cx);
 
     overlay_card(tokens, 620.0)
@@ -65,8 +69,10 @@ pub(super) fn render_spotlight_modal(
                         })
                         .cursor_pointer()
                         .flex_shrink_0()
+                        .hover(move |s| s.bg(hover_wash))
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.spotlight_pq_only = !this.spotlight_pq_only;
+                            this.spotlight_selected_index = 0;
                             cx.notify();
                         }))
                         .child(icon(
@@ -107,7 +113,7 @@ pub(super) fn render_spotlight_modal(
                 .bg(tokens.bg_surface)
                 .text_size(px(10.5))
                 .text_color(tokens.text_muted)
-                .child("Press Enter to connect to top host")
+                .child("↑/↓ navigate · Enter to open selected item")
                 .child("Actions & workspaces follow enabled modules"),
         )
         .into_any_element()

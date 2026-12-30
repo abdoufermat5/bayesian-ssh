@@ -12,6 +12,7 @@ pub(super) fn render_keygen_strip(
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
+    let hover_wash = tokens.hover_wash();
     let mut type_pills = div().flex().flex_row().items_center().gap(px(4.0));
     for (idx, label) in [(0usize, "ed25519"), (1usize, "rsa")] {
         let active = ws.keygen_type_index == idx;
@@ -41,6 +42,7 @@ pub(super) fn render_keygen_strip(
                     tokens.text_secondary
                 })
                 .cursor_pointer()
+                .when(!active, |el| el.hover(move |s| s.bg(hover_wash)))
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     this.keygen_type_index = idx;
                     cx.notify();
@@ -82,10 +84,11 @@ pub(super) fn render_keygen_strip(
                             Some("key"),
                             tokens,
                         )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                        .on_click(cx.listener(|this, _ev, window, cx| {
                             this.keygen_focused = true;
                             this.krb_active_field = None;
                             this.teams_passphrase_focused = false;
+                            window.focus(&this.focus_handle, cx);
                             cx.notify();
                         })),
                     ),

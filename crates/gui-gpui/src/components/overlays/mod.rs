@@ -11,7 +11,7 @@ mod spotlight;
 mod tunnels_drawer;
 
 use bssh_gui_core::events::OverlayKind;
-use gpui::{AnyElement, Context, Div, MouseButton, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, MouseButton, div, prelude::*, px, relative};
 
 use crate::app::BsshWorkspace;
 use crate::components::motion::{ease_out_cubic, lerp};
@@ -19,6 +19,7 @@ use crate::theme_bridge::{PaletteTokens, shadow_island};
 
 pub use confirm_modal::{PendingConfirmAction, render_confirm_modal};
 pub use host_modal::render_add_host_modal;
+pub(crate) use spotlight::{collect_spotlight_entries, execute_spotlight_entry};
 
 /// Renders whichever floating overlay is currently active, or `None`.
 pub fn render_active_overlay(
@@ -66,7 +67,8 @@ pub(super) fn overlay_card(tokens: &PaletteTokens, width_px: f32) -> Div {
         .flex()
         .flex_col()
         .w(px(width_px))
-        .max_h(px(600.0))
+        .max_w(relative(0.94))
+        .max_h(relative(0.88))
         .rounded(px(14.0))
         .bg(tokens.bg_elevated)
         .border_1()

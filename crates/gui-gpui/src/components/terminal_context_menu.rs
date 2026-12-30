@@ -256,7 +256,7 @@ pub fn render_terminal_context_menu(
     let active_bg = tokens.dock_active_bg();
     let active_border = tokens.tint(tokens.accent_sage, 0.28);
     let transparent_border = tokens.tint(tokens.border_subtle, 0.0);
-    let disabled_fg = tokens.tint(tokens.text_muted, 0.55);
+    let disabled_fg = tokens.tint(tokens.text_muted, 0.68);
 
     let mut menu = div()
         .id("terminal-context-menu")

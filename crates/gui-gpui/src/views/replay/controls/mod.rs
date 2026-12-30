@@ -232,6 +232,7 @@ pub(in crate::views::replay) fn render_replay_controls(
                 )
                 .child(
                     div()
+                        .min_w(px(108.0))
                         .px(px(8.0))
                         .py(px(4.0))
                         .rounded(px(6.0))
@@ -242,6 +243,7 @@ pub(in crate::views::replay) fn render_replay_controls(
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.text_secondary)
+                        .text_center()
                         .whitespace_nowrap()
                         .flex_shrink_0()
                         .child(clock_label),

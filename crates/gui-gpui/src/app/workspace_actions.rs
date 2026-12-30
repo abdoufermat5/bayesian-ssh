@@ -134,6 +134,7 @@ impl BsshWorkspace {
             .sessions
             .close_sessions_outside_workspace(&active_ws);
         for sid in &closed_ids {
+            crate::components::terminal_element::evict_terminal_row_cache(*sid);
             self.core.transports.close(*sid);
             if let Some(handle) = self.detached_windows.remove(sid) {
                 let _ = handle.update(cx, |_det, popout_window, _cx| {

@@ -24,6 +24,7 @@ use gpui::{
 use uuid::Uuid;
 
 use self::input::register_input_handlers;
+pub use self::layout::evict_terminal_row_cache;
 use self::layout::{BgQuadList, ShapedLineList, prepaint_terminal};
 use self::paint::paint_terminal;
 use crate::app::BsshWorkspace;

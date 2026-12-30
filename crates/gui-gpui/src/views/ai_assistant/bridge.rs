@@ -38,15 +38,15 @@ impl AgentHostBridge for SessionManagerBridge {
 }
 
 pub(super) const QUICK_ACTIONS: [(QuickAiAction, &str, &str); 5] = [
-    (QuickAiAction::ExplainSelection, "Expliquer", "search"),
+    (QuickAiAction::ExplainSelection, "Explain", "search"),
     (
         QuickAiAction::GenerateCommand,
-        "Générer commande",
+        "Generate command",
         "terminal",
     ),
-    (QuickAiAction::FixLastError, "Corriger erreur", "zap"),
-    (QuickAiAction::SummarizeLogs, "Résumer logs", "clock"),
-    (QuickAiAction::Ask, "Question libre", "cpu"),
+    (QuickAiAction::FixLastError, "Fix error", "zap"),
+    (QuickAiAction::SummarizeLogs, "Summarize logs", "clock"),
+    (QuickAiAction::Ask, "Ask", "cpu"),
 ];
 
 pub(super) fn quick_action_default_prompt(action: QuickAiAction) -> &'static str {
@@ -83,14 +83,14 @@ pub(super) fn format_context_chip(ctx: &AgentContextSummary, has_selection: bool
         parts.push(short);
     }
     if has_selection {
-        parts.push("sélection".to_string());
+        parts.push("selection".to_string());
     } else if !ctx.source.trim().is_empty() {
         parts.push(ctx.source.clone());
     }
     if ctx.redacted_count > 0 {
-        parts.push(format!("{} secrets masqués", ctx.redacted_count));
+        parts.push(format!("{} secrets redacted", ctx.redacted_count));
     } else {
-        parts.push("0 secrets masqués".to_string());
+        parts.push("0 secrets redacted".to_string());
     }
     parts.join(" · ")
 }
@@ -104,14 +104,14 @@ pub(super) fn fallback_context_summary(
             s.title.clone(),
             s.cwd.clone(),
             if has_selection {
-                "sélection".to_string()
+                "selection".to_string()
             } else if s.last_error_block.is_some() {
                 "OSC 133".to_string()
             } else {
                 "tail".to_string()
             },
         ),
-        None => ("aucune session".to_string(), None, "—".to_string()),
+        None => ("no session".to_string(), None, "—".to_string()),
     };
     AgentContextSummary {
         host_label,

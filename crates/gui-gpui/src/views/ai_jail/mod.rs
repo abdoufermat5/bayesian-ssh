@@ -24,7 +24,7 @@ use self::policy::render_mcp_clients_tab;
 use self::queue::render_live_gate_tab;
 use crate::app::BsshWorkspace;
 use crate::components::badges::{ghost_button, pill_chip, status_dot, tinted_button};
-use crate::theme_bridge::{PaletteTokens, hex_alpha, icon};
+use crate::theme_bridge::{PaletteTokens, icon};
 
 /// Renders the Cockpit-Amber AI Jail & MCP Control Plane stage.
 pub fn render_ai_jail(
@@ -144,7 +144,7 @@ pub fn render_ai_jail(
         .px(px(16.0))
         .py(px(11.0))
         .rounded(px(12.0))
-        .bg(hex_alpha(0xC2995E, 0.10))
+        .bg(tokens.tint(tokens.ai_amber, 0.10))
         .border_1()
         .border_color(tokens.tint(tokens.ai_amber, 0.38))
         .flex_shrink_0()

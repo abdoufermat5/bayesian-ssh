@@ -79,11 +79,7 @@ pub(super) fn render_entry(
                                 .items_center()
                                 .gap(px(5.0))
                                 .when(*offline, |el| {
-                                    el.child(pill_chip(
-                                        "Mode hors-ligne",
-                                        tokens.text_muted,
-                                        tokens,
-                                    ))
+                                    el.child(pill_chip("Offline mode", tokens.text_muted, tokens))
                                 })
                                 .when(*streaming, |el| {
                                     el.child(pill_chip("Streaming…", tokens.ai_amber, tokens))
@@ -163,6 +159,7 @@ pub(super) fn render_entry(
                         .when(expanded, |el| {
                             el.child(div().px(px(8.0)).pb(px(6.0)).child(
                                 super::super::markdown::render_markdown(
+                                    entry_id,
                                     reason_text,
                                     idx.saturating_add(500_000),
                                     10.5,
@@ -176,7 +173,7 @@ pub(super) fn render_entry(
             }
 
             card.child(super::super::markdown::render_markdown(
-                text, idx, 11.5, false, tokens, cx,
+                entry_id, text, idx, 11.5, false, tokens, cx,
             ))
             .into_any_element()
         }

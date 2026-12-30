@@ -41,6 +41,7 @@ pub(super) fn render_tab_bar_controls(
                 .child(icon("columns", 11.5, tokens.text_muted)),
         );
 
+    let hover_wash = tokens.hover_wash();
     for count in [1usize, 2, 3] {
         let active = pane_count == count;
         splits = splits.child(
@@ -76,6 +77,7 @@ pub(super) fn render_tab_bar_controls(
                     tokens.text_muted
                 })
                 .cursor_pointer()
+                .when(!active, |el| el.hover(move |s| s.bg(hover_wash)))
                 .on_click(cx.listener(move |this, _ev, window, cx| {
                     this.focus_pane_count = count;
                     window.focus(&this.focus_handle, cx);

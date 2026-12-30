@@ -1,6 +1,7 @@
 //! Stage switcher and global keyboard action handlers for `BsshWorkspace`.
 
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
+use bssh_gui_core::terminal::TerminalSessionSummary;
 use gpui::{AnyElement, Context, Div, Stateful, prelude::*};
 
 use crate::app::{
@@ -24,12 +25,13 @@ use crate::views::trust::render_trust;
 impl BsshWorkspace {
     pub(super) fn render_stage(
         &self,
+        sessions: &[TerminalSessionSummary],
         tokens: &PaletteTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match self.core.mode {
-            WorkspaceMode::Canvas => render_mission_control(self, tokens, cx),
-            WorkspaceMode::Focus => render_terminal_focus(self, tokens, cx),
+            WorkspaceMode::Canvas => render_mission_control(self, sessions, tokens, cx),
+            WorkspaceMode::Focus => render_terminal_focus(self, sessions, tokens, cx),
             WorkspaceMode::Fleet => render_fleet(self, tokens, cx),
             WorkspaceMode::Files => render_files(self, tokens, cx),
             WorkspaceMode::Trust => render_trust(self, tokens, cx),
@@ -94,6 +96,7 @@ pub(super) fn attach_action_handlers(
                     popout_window.remove_window();
                 });
             }
+            crate::components::terminal_element::evict_terminal_row_cache(sid);
             this.core.close_session_and_refocus(sid);
             if this
                 .term_selection

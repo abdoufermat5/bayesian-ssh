@@ -5,7 +5,9 @@ use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, rgb};
 use crate::app::BsshWorkspace;
 use crate::components::badges::{key_cap, pill_chip, section_eyebrow, status_dot};
 use crate::components::text_input::render_text_field;
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, PqcPolicy, THEME_CHOICES, icon, shadow_card};
+use crate::theme_bridge::{
+    FONT_MONO, PaletteTokens, PqcPolicy, THEME_CHOICES, icon, platform_shortcut, shadow_card,
+};
 
 pub(super) fn render_step_workspace(
     ws: &BsshWorkspace,
@@ -363,9 +365,21 @@ pub(super) fn render_step_appearance(
         .bg(tokens.tint(tokens.bg_base, 0.52))
         .border_1()
         .border_color(tokens.border_subtle)
-        .child(shortcut_hint("^K", "Command Spotlight", tokens))
-        .child(shortcut_hint("^B", "Focus Split Mode", tokens))
-        .child(shortcut_hint("^T", "New Local Shell", tokens))
+        .child(shortcut_hint(
+            platform_shortcut("⌘K", "^⇧P"),
+            "Command Spotlight",
+            tokens,
+        ))
+        .child(shortcut_hint(
+            platform_shortcut("⌘B", "^⇧B"),
+            "Focus Split Mode",
+            tokens,
+        ))
+        .child(shortcut_hint(
+            platform_shortcut("⌘T", "^⇧T"),
+            "New Local Shell",
+            tokens,
+        ))
         .child(shortcut_hint("Hover", "Bottom Mode Dock", tokens));
 
     div()

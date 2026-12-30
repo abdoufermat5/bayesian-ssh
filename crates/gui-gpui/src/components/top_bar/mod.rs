@@ -4,6 +4,7 @@ mod nav;
 mod status;
 
 use bssh_gui_core::events::{OverlayKind, WorkspaceMode};
+use bssh_gui_core::terminal::TerminalSessionSummary;
 use gpui::{
     AnyElement, Context, Div, MouseButton, MouseDownEvent, WindowControlArea, div, prelude::*, px,
 };
@@ -16,14 +17,14 @@ use crate::theme_bridge::{PaletteTokens, shadow_island};
 /// Renders the Penpot 3-Island floating top bar (`h: 42px`, `rounded_full`).
 pub fn render_top_bar(
     ws: &BsshWorkspace,
+    sessions: &[TerminalSessionSummary],
     tokens: &PaletteTokens,
     cx: &mut Context<BsshWorkspace>,
 ) -> AnyElement {
-    let sessions = ws.core.sessions.list_sessions();
     let live_count = sessions.len();
 
     let island_brand = render_island_brand(ws, tokens, cx);
-    let island_sessions = render_island_sessions(ws, &sessions, tokens, cx);
+    let island_sessions = render_island_sessions(ws, sessions, tokens, cx);
     let island_telemetry = render_island_telemetry(ws, live_count, tokens, cx);
 
     div()

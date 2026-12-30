@@ -13,13 +13,56 @@ mod host_cards;
 pub(crate) mod sources_panel;
 mod toolbar;
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use bssh_gui_core::app_core::FleetItem;
 use gpui::{AnyElement, Context, div, prelude::*, px};
 
 use crate::app::BsshWorkspace;
 use crate::components::resize_handle::{ResizeTarget, col_resize_handle};
 use crate::theme_bridge::PaletteTokens;
+
+thread_local! {
+    static FLEET_TAGS_CACHE: RefCell<(usize, u64, Arc<Vec<String>>)> =
+        RefCell::new((0, 0, Arc::new(Vec::new())));
+}
+
+fn cached_unique_tags(fleet: &[FleetItem]) -> Arc<Vec<String>> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET ^ (fleet.len() as u64);
+    for item in fleet {
+        hash = (hash ^ (item.tags.len() as u64)).wrapping_mul(FNV_PRIME);
+        for tag in &item.tags {
+            let trimmed = tag.trim();
+            for &b in trimmed.as_bytes() {
+                hash = (hash ^ u64::from(b)).wrapping_mul(FNV_PRIME);
+            }
+            hash = (hash ^ 0x1f).wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    FLEET_TAGS_CACHE.with(|cache| {
+        let mut guard = cache.borrow_mut();
+        if guard.0 == fleet.len() && guard.1 == hash {
+            return Arc::clone(&guard.2);
+        }
+        let mut unique_tags: BTreeSet<&str> = BTreeSet::new();
+        for item in fleet {
+            for tag in &item.tags {
+                let trimmed = tag.trim();
+                if !trimmed.is_empty() {
+                    unique_tags.insert(trimmed);
+                }
+            }
+        }
+        let built = Arc::new(unique_tags.into_iter().map(str::to_owned).collect());
+        *guard = (fleet.len(), hash, Arc::clone(&built));
+        built
+    })
+}
 
 #[inline]
 fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
@@ -55,16 +98,7 @@ pub fn render_fleet(
     let show_onboarding_banner = ws.core.fleet.is_empty() && !ws.fleet_banner_dismissed;
     let search_query = ws.fleet_search_field.value.trim().to_ascii_lowercase();
 
-    let mut unique_tags = BTreeSet::new();
-    for item in &ws.core.fleet {
-        for tag in &item.tags {
-            let trimmed = tag.trim();
-            if !trimmed.is_empty() {
-                unique_tags.insert(trimmed.to_string());
-            }
-        }
-    }
-    let all_tags: Vec<String> = unique_tags.into_iter().collect();
+    let all_tags = cached_unique_tags(&ws.core.fleet);
 
     let filtered: Vec<_> = ws
         .core

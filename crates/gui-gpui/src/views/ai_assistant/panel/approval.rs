@@ -75,9 +75,9 @@ pub(super) fn render_approval_card(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(border_accent)
                                 .child(if destructive {
-                                    "ACTION BLOQUÉE / DESTRUCTIVE"
+                                    "BLOCKED / DESTRUCTIVE"
                                 } else {
-                                    "APPROBATION REQUISE"
+                                    "APPROVAL REQUIRED"
                                 }),
                         ),
                 )
@@ -221,7 +221,7 @@ pub(super) fn render_approval_card(
                 .child(
                     ghost_button(
                         "ai-approval-reframe-send",
-                        "Envoyer",
+                        "Send",
                         tokens.accent_sage,
                         tokens,
                     )
@@ -246,150 +246,152 @@ pub(super) fn render_approval_card(
     }
 
     // Action row:
-    // SECURITY INVARIANT: destructive/denied commands MUST NOT expose an `Exécuter` button.
-    let actions =
-        if destructive {
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    tinted_button(
-                        "ai-approval-insert-only",
-                        "Insérer seulement",
-                        tokens.ai_amber,
-                        tokens,
-                    )
-                    .on_click(cx.listener(move |this, _ev, window, cx| {
+    // SECURITY INVARIANT: destructive/denied commands MUST NOT expose a `Run` button.
+    let actions = if destructive {
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                tinted_button(
+                    "ai-approval-insert-only",
+                    "Insert only",
+                    tokens.ai_amber,
+                    tokens,
+                )
+                .on_click(cx.listener(move |this, _ev, window, cx| {
+                    let safe =
+                        bssh_gui_core::app_core::AppCore::sanitize_shell_prefill(&prefill_cmd);
+                    if !safe.is_empty() && this.core.prefill_command_to_session(sid, &safe) {
+                        this.core.ai_control.reject_pending_command(sid);
+                        this.push_toast("Inserted command into prompt (not executed)");
+                        window.focus(&this.focus_handle, cx);
+                    } else {
+                        this.push_toast_with_level(
+                            ToastLevel::Warning,
+                            "Unable to pre-fill command into active session",
+                        );
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                ghost_button("ai-approval-dismiss", "Dismiss", tokens.text_muted, tokens).on_click(
+                    cx.listener(move |this, _ev, _window, cx| {
+                        this.core.ai_control.reject_pending_command(sid);
+                        cx.notify();
+                    }),
+                ),
+            )
+    } else {
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                tinted_button("ai-approval-run", "Run", tokens.status_ok, tokens).on_click(
+                    cx.listener(move |this, _ev, _window, cx| {
+                        let edited = if this.ai_assistant.approval_edit_open
+                            && this.ai_assistant.approval_edit_id == Some(pending_id)
+                        {
+                            let val = this
+                                .ai_assistant
+                                .approval_edit_field
+                                .value
+                                .trim()
+                                .to_string();
+                            (!val.is_empty()).then_some(val)
+                        } else {
+                            None
+                        };
+                        if let Err(err) = this
+                            .core
+                            .ai_control
+                            .approve_pending_command(sid, edited, true)
+                        {
+                            this.push_toast_with_level(
+                                ToastLevel::Warning,
+                                format!("Command blocked: {err}"),
+                            );
+                        }
+                        this.ai_assistant.approval_edit_open = false;
+                        this.ai_assistant.approval_edit_focused = false;
+                        this.wake_animations();
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                ghost_button("ai-approval-edit", "Edit", tokens.text_secondary, tokens).on_click(
+                    cx.listener(move |this, _ev, window, cx| {
+                        let opening = !(this.ai_assistant.approval_edit_open
+                            && this.ai_assistant.approval_edit_id == Some(pending_id));
+                        this.ai_assistant.approval_edit_open = opening;
+                        this.ai_assistant.approval_edit_id = Some(pending_id);
+                        if opening {
+                            this.ai_assistant
+                                .approval_edit_field
+                                .set_value(initial_edit_cmd.clone());
+                            this.ai_assistant.approval_edit_focused = true;
+                            this.ai_assistant.approval_reframe_focused = false;
+                            this.ai_assistant.composer_focused = false;
+                        } else {
+                            this.ai_assistant.approval_edit_focused = false;
+                        }
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                ghost_button("ai-approval-insert", "Insert", tokens.ai_amber, tokens).on_click(
+                    cx.listener(move |this, _ev, window, cx| {
                         let safe =
                             bssh_gui_core::app_core::AppCore::sanitize_shell_prefill(&prefill_cmd);
                         if !safe.is_empty() && this.core.prefill_command_to_session(sid, &safe) {
                             this.core.ai_control.reject_pending_command(sid);
                             this.push_toast("Inserted command into prompt (not executed)");
                             window.focus(&this.focus_handle, cx);
-                        } else {
-                            this.push_toast_with_level(
-                                ToastLevel::Warning,
-                                "Unable to pre-fill command into active session",
-                            );
                         }
                         cx.notify();
-                    })),
+                    }),
+                ),
+            )
+            .child(
+                ghost_button(
+                    "ai-approval-reframe",
+                    "Reframe",
+                    tokens.accent_steel,
+                    tokens,
                 )
-                .child(
-                    ghost_button("ai-approval-dismiss", "Ignorer", tokens.text_muted, tokens)
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            this.core.ai_control.reject_pending_command(sid);
-                            cx.notify();
-                        })),
-                )
-        } else {
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(5.0))
-                .child(
-                    tinted_button("ai-approval-run", "Exécuter", tokens.status_ok, tokens)
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            let edited = if this.ai_assistant.approval_edit_open
-                                && this.ai_assistant.approval_edit_id == Some(pending_id)
-                            {
-                                let val = this
-                                    .ai_assistant
-                                    .approval_edit_field
-                                    .value
-                                    .trim()
-                                    .to_string();
-                                (!val.is_empty()).then_some(val)
-                            } else {
-                                None
-                            };
-                            if let Err(err) = this
-                                .core
-                                .ai_control
-                                .approve_pending_command(sid, edited, true)
-                            {
-                                this.push_toast_with_level(
-                                    ToastLevel::Warning,
-                                    format!("Command blocked: {err}"),
-                                );
-                            }
-                            this.ai_assistant.approval_edit_open = false;
-                            this.ai_assistant.approval_edit_focused = false;
-                            this.wake_animations();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    ghost_button("ai-approval-edit", "Éditer", tokens.text_secondary, tokens)
-                        .on_click(cx.listener(move |this, _ev, window, cx| {
-                            let opening = !(this.ai_assistant.approval_edit_open
-                                && this.ai_assistant.approval_edit_id == Some(pending_id));
-                            this.ai_assistant.approval_edit_open = opening;
-                            this.ai_assistant.approval_edit_id = Some(pending_id);
-                            if opening {
-                                this.ai_assistant
-                                    .approval_edit_field
-                                    .set_value(initial_edit_cmd.clone());
-                                this.ai_assistant.approval_edit_focused = true;
-                                this.ai_assistant.approval_reframe_focused = false;
-                                this.ai_assistant.composer_focused = false;
-                            } else {
-                                this.ai_assistant.approval_edit_focused = false;
-                            }
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    ghost_button("ai-approval-insert", "Insérer", tokens.ai_amber, tokens)
-                        .on_click(cx.listener(move |this, _ev, window, cx| {
-                            let safe = bssh_gui_core::app_core::AppCore::sanitize_shell_prefill(
-                                &prefill_cmd,
-                            );
-                            if !safe.is_empty() && this.core.prefill_command_to_session(sid, &safe)
-                            {
-                                this.core.ai_control.reject_pending_command(sid);
-                                this.push_toast("Inserted command into prompt (not executed)");
-                                window.focus(&this.focus_handle, cx);
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    ghost_button(
-                        "ai-approval-reframe",
-                        "Recadrer",
-                        tokens.accent_steel,
-                        tokens,
-                    )
-                    .on_click(cx.listener(|this, _ev, window, cx| {
-                        this.ai_assistant.approval_reframe_open =
-                            !this.ai_assistant.approval_reframe_open;
-                        this.ai_assistant.approval_reframe_focused =
-                            this.ai_assistant.approval_reframe_open;
-                        if this.ai_assistant.approval_reframe_focused {
-                            this.ai_assistant.approval_edit_focused = false;
-                            this.ai_assistant.composer_focused = false;
-                        }
-                        window.focus(&this.focus_handle, cx);
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.ai_assistant.approval_reframe_open =
+                        !this.ai_assistant.approval_reframe_open;
+                    this.ai_assistant.approval_reframe_focused =
+                        this.ai_assistant.approval_reframe_open;
+                    if this.ai_assistant.approval_reframe_focused {
+                        this.ai_assistant.approval_edit_focused = false;
+                        this.ai_assistant.composer_focused = false;
+                    }
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                ghost_button("ai-approval-dismiss", "Dismiss", tokens.text_muted, tokens).on_click(
+                    cx.listener(move |this, _ev, _window, cx| {
+                        this.core.ai_control.reject_pending_command(sid);
+                        this.ai_assistant.approval_edit_open = false;
+                        this.ai_assistant.approval_reframe_open = false;
                         cx.notify();
-                    })),
-                )
-                .child(
-                    ghost_button("ai-approval-dismiss", "Ignorer", tokens.text_muted, tokens)
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            this.core.ai_control.reject_pending_command(sid);
-                            this.ai_assistant.approval_edit_open = false;
-                            this.ai_assistant.approval_reframe_open = false;
-                            cx.notify();
-                        })),
-                )
-        };
+                    }),
+                ),
+            )
+    };
 
     div()
         .flex_shrink_0()

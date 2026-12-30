@@ -1,10 +1,12 @@
 //! System tray controller state, snapshot syncing, command dispatch, and shutdown helpers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::pin::pin;
 use std::time::Duration;
 
 use bayesian_ssh_gpui::{BsshWorkspace, TrayCommand, TrayHandle, TraySnapshot};
-use bssh_gui_core::events::WorkspaceMode;
+use bssh_gui_core::events::{CoreEvent, WorkspaceMode};
+use futures_util::future::select;
 use gpui::{
     AnyWindowHandle, App, AsyncApp, Entity, Global, WindowBounds, WindowHandle, prelude::*,
 };
@@ -12,7 +14,7 @@ use gpui::{
 use crate::{ensure_main_window_visible, single_instance};
 
 const MAX_TRAY_RECENT_HOSTS: usize = 6;
-const TRAY_SNAPSHOT_SYNC_INTERVAL: Duration = Duration::from_millis(1500);
+const TRAY_SNAPSHOT_FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Application-wide system tray & main-window lifecycle state.
 pub(crate) struct AppTrayState {
@@ -44,19 +46,25 @@ pub(crate) fn compute_tray_snapshot(ws: &BsshWorkspace, window_visible: bool) ->
 
     let mut recent_hosts = Vec::with_capacity(MAX_TRAY_RECENT_HOSTS);
     let mut seen = HashSet::with_capacity(MAX_TRAY_RECENT_HOSTS);
+    let mut fleet_lookup: HashMap<&str, (uuid::Uuid, &str)> =
+        HashMap::with_capacity(ws.core.fleet.len().saturating_mul(2));
+    for item in &ws.core.fleet {
+        fleet_lookup
+            .entry(item.name.as_str())
+            .or_insert((item.id, item.name.as_str()));
+        fleet_lookup
+            .entry(item.host_uri.as_str())
+            .or_insert((item.id, item.name.as_str()));
+    }
 
     for entry in &ws.core.session_history {
         if recent_hosts.len() >= MAX_TRAY_RECENT_HOSTS {
             break;
         }
-        if let Some(item) = ws
-            .core
-            .fleet
-            .iter()
-            .find(|f| f.name == entry.host || f.host_uri == entry.host)
-            && seen.insert(item.id)
+        if let Some(&(id, name)) = fleet_lookup.get(entry.host.as_str())
+            && seen.insert(id)
         {
-            recent_hosts.push((item.id, item.name.clone()));
+            recent_hosts.push((id, name.to_string()));
         }
     }
 
@@ -282,11 +290,52 @@ pub(crate) fn start_tray_tasks(
     })
     .detach();
 
+    let mut bus_rx = cx
+        .try_global::<AppTrayState>()
+        .map(|state| state.workspace.read(cx).core.bus.subscribe());
+
     cx.spawn(async move |cx: &mut AsyncApp| {
         loop {
-            cx.background_executor()
-                .timer(TRAY_SNAPSHOT_SYNC_INTERVAL)
-                .await;
+            let mut bus_closed = false;
+            let should_sync = if let Some(rx) = bus_rx.as_mut() {
+                let mut sync_now = false;
+                let timer_fut = pin!(
+                    cx.background_executor()
+                        .timer(TRAY_SNAPSHOT_FALLBACK_INTERVAL)
+                );
+                let recv_fut = pin!(rx.recv());
+                match select(recv_fut, timer_fut).await {
+                    futures_util::future::Either::Left((res, _)) => match res {
+                        Ok(
+                            CoreEvent::SessionExited { .. }
+                            | CoreEvent::AiControlUpdated
+                            | CoreEvent::ModeChanged(_),
+                        )
+                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            sync_now = true;
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            bus_closed = true;
+                        }
+                    },
+                    futures_util::future::Either::Right(((), _)) => {
+                        sync_now = true;
+                    }
+                }
+                sync_now
+            } else {
+                cx.background_executor()
+                    .timer(TRAY_SNAPSHOT_FALLBACK_INTERVAL)
+                    .await;
+                true
+            };
+            if bus_closed {
+                bus_rx = None;
+            }
+            if !should_sync {
+                continue;
+            }
             let keep_running = cx.update(|cx| {
                 let alive = cx
                     .try_global::<AppTrayState>()

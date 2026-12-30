@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use bssh_gui_core::events::{CoreEvent, ToastLevel, WorkspaceMode};
 use bssh_gui_core::settings_store::Osc52Policy;
-use bssh_gui_core::sftp::TransferStatus;
 use futures_util::future::select;
 use gpui::{ClipboardItem, Context, Task};
 use tokio::sync::{Notify, broadcast};
@@ -21,11 +20,14 @@ use crate::components::overlays::PendingConfirmAction;
 pub(super) fn spawn_event_loop(
     mut rx: broadcast::Receiver<CoreEvent>,
     loop_wake: Arc<AtomicBool>,
+    loop_slow_wake: Arc<AtomicBool>,
     loop_notify: Arc<Notify>,
     cx: &mut Context<BsshWorkspace>,
 ) -> Task<()> {
     cx.spawn(async move |this, cx| {
         let mut last_event_paint = Instant::now() - Duration::from_secs(1);
+        let mut last_ai_synth_rev = 0u64;
+        let mut last_replay_clock_sec: i64 = -1;
         let handle_event = |ev: CoreEvent,
                             needs_repaint: &mut bool,
                             toast_updates: &mut Vec<(ToastLevel, String)>,
@@ -91,8 +93,33 @@ pub(super) fn spawn_event_loop(
                 notified.as_mut().enable();
                 if !loop_wake.load(Ordering::Acquire) {
                     let recv_fut = pin!(rx.recv());
-                    match select(recv_fut, notified).await {
-                        futures_util::future::Either::Left((res, _)) => match res {
+                    let event_or_notify = select(recv_fut, notified);
+                    if loop_slow_wake.load(Ordering::Acquire) {
+                        let slow_timer =
+                            pin!(cx.background_executor().timer(Duration::from_millis(100)));
+                        if let futures_util::future::Either::Left((ev_res, _)) =
+                            select(event_or_notify, slow_timer).await
+                            && let futures_util::future::Either::Left((res, _)) = ev_res
+                        {
+                            match res {
+                                Ok(ev) => handle_event(
+                                    ev,
+                                    &mut needs_repaint,
+                                    &mut toast_updates,
+                                    &mut clipboard_writes,
+                                    &mut clipboard_reads,
+                                    &mut bell_sessions,
+                                ),
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    needs_repaint = true;
+                                }
+                                Err(broadcast::error::RecvError::Closed) => return,
+                            }
+                        }
+                    } else if let futures_util::future::Either::Left((res, _)) =
+                        event_or_notify.await
+                    {
+                        match res {
                             Ok(ev) => handle_event(
                                 ev,
                                 &mut needs_repaint,
@@ -105,8 +132,7 @@ pub(super) fn spawn_event_loop(
                                 needs_repaint = true;
                             }
                             Err(broadcast::error::RecvError::Closed) => return,
-                        },
-                        futures_util::future::Either::Right(((), _)) => {}
+                        }
                     }
                     let elapsed = last_event_paint.elapsed();
                     if needs_repaint && elapsed < Duration::from_millis(8) {
@@ -135,7 +161,8 @@ pub(super) fn spawn_event_loop(
                 }
             }
 
-            let ui_animating = loop_wake.load(Ordering::Acquire);
+            let ui_animating =
+                loop_wake.load(Ordering::Acquire) || loop_slow_wake.load(Ordering::Acquire);
             if !needs_repaint
                 && toast_updates.is_empty()
                 && clipboard_writes.is_empty()
@@ -162,12 +189,21 @@ pub(super) fn spawn_event_loop(
 
                     // Step asciicast v2 replay playback when playing.
                     if ws.replay_playing {
+                        let gen_before = ws.core.replay_player.generation();
                         let more = ws.core.replay_player.step(dt);
+                        let gen_after = ws.core.replay_player.generation();
+                        let clock_sec = ws.core.replay_player.current_time_secs().floor() as i64;
                         ws.replay_progress = ws.core.replay_player.progress_fraction();
                         if !more {
                             ws.replay_playing = false;
+                            last_replay_clock_sec = -1;
+                            dirty = true;
+                        } else if gen_after != gen_before || clock_sec != last_replay_clock_sec {
+                            last_replay_clock_sec = clock_sec;
+                            dirty = true;
                         }
-                        dirty = true;
+                    } else {
+                        last_replay_clock_sec = -1;
                     }
 
                     // Drain completed PQC fleet scans, tunnel statuses, source sync/tests, and Pair Ops peers.
@@ -192,18 +228,15 @@ pub(super) fn spawn_event_loop(
                         dirty = true;
                     }
 
-                    // Detect live Trust Workbench revision bumps and PQC scan progress changes.
+                    // Detect live Trust Workbench revision bumps and PQC scan progress changes without cloning on idle ticks.
                     let trust_rev = ws.core.trust.revision();
-                    if trust_rev != ws.last_trust_rev {
-                        ws.last_trust_rev = trust_rev;
-                        dirty = true;
-                    }
-                    let trust_snap = ws.core.trust.snapshot();
-                    if trust_snap.scan.running != ws.last_trust_scan_running
-                        || trust_snap.scan.completed != ws.last_trust_scan_completed
+                    let trust_scan_running = ws.core.trust.is_scan_running();
+                    if trust_rev != ws.last_trust_rev
+                        || trust_scan_running != ws.last_trust_scan_running
                     {
-                        ws.last_trust_scan_running = trust_snap.scan.running;
-                        ws.last_trust_scan_completed = trust_snap.scan.completed;
+                        ws.last_trust_rev = trust_rev;
+                        ws.last_trust_scan_running = trust_scan_running;
+                        ws.last_trust_scan_completed = ws.core.trust.snapshot().scan.completed;
                         dirty = true;
                     }
 
@@ -214,18 +247,22 @@ pub(super) fn spawn_event_loop(
                         dirty = true;
                     }
 
-                    let synth_state = ws.core.ai_control.synthesis_state();
-                    if synth_state.latest_diagnosis != ws.last_diagnosis
-                        && synth_state.latest_diagnosis.is_some()
-                    {
-                        ws.last_diagnosis = synth_state.latest_diagnosis;
-                        dirty = true;
-                    }
-                    if synth_state.synth_revision > ws.ai_synth_applied_rev
-                        && synth_state.latest_synth.is_some()
-                    {
-                        ws.ai_synth_applied_rev = synth_state.synth_revision;
-                        dirty = true;
+                    let synth_rev = ws.core.ai_control.synthesis_revision();
+                    if synth_rev != last_ai_synth_rev {
+                        last_ai_synth_rev = synth_rev;
+                        let synth_state = ws.core.ai_control.synthesis_state();
+                        if synth_state.latest_diagnosis != ws.last_diagnosis
+                            && synth_state.latest_diagnosis.is_some()
+                        {
+                            ws.last_diagnosis = synth_state.latest_diagnosis;
+                            dirty = true;
+                        }
+                        if synth_state.synth_revision > ws.ai_synth_applied_rev
+                            && synth_state.latest_synth.is_some()
+                        {
+                            ws.ai_synth_applied_rev = synth_state.synth_revision;
+                            dirty = true;
+                        }
                     }
 
                     for (level, msg) in toast_updates.drain(..) {
@@ -247,9 +284,7 @@ pub(super) fn spawn_event_loop(
                             let session_title = ws
                                 .core
                                 .sessions
-                                .list_sessions()
-                                .into_iter()
-                                .find(|s| s.id == sid)
+                                .session_summary(sid)
                                 .map(|s| s.title)
                                 .unwrap_or_else(|| "terminal".to_string());
                             ws.request_confirm(PendingConfirmAction::Osc52ClipboardRead {
@@ -289,37 +324,37 @@ pub(super) fn spawn_event_loop(
                         })
                         .detach();
                     }
-                    if ws.toasts.tick() {
-                        dirty = true;
-                    }
-                    ws.motion.dock_expand.set_target(
-                        if ws.dock_hovered || ws.core.settings.dock_always_expanded {
-                            1.0
-                        } else {
-                            0.0
-                        },
-                    );
-                    if ws.motion.tick(ws.core.effects.reduced_motion) {
-                        dirty = true;
-                    }
+                    let reduced_motion = ws.core.effects.reduced_motion;
+                    if ws.window_visible {
+                        if ws.toasts.tick(reduced_motion) {
+                            dirty = true;
+                        }
+                        ws.motion.dock_expand.set_target(
+                            if ws.dock_hovered || ws.core.settings.dock_always_expanded {
+                                1.0
+                            } else {
+                                0.0
+                            },
+                        );
+                        if ws.motion.tick(reduced_motion) {
+                            dirty = true;
+                        }
 
-                    let sftp_active = ws.core.mode == WorkspaceMode::Files && {
-                        let s = ws.core.remote_sftp.snapshot();
-                        s.loading
-                            || s.transfers.iter().any(|t| {
-                                matches!(
-                                    t.status,
-                                    TransferStatus::Pending | TransferStatus::Running
-                                )
-                            })
-                    };
-                    let still_active = !ws.toasts.is_empty()
-                        || !ws.motion.is_idle()
-                        || ws.replay_playing
-                        || trust_snap.scan.running
-                        || sftp_active;
-                    ws.animation_wake.store(still_active, Ordering::Release);
-                    if dirty {
+                        let sftp_active =
+                            ws.core.mode == WorkspaceMode::Files && ws.core.remote_sftp.is_active();
+                        let fast_active = ws.toasts.needs_fast_animation(reduced_motion)
+                            || !ws.motion.is_idle()
+                            || ws.replay_playing
+                            || trust_scan_running
+                            || sftp_active;
+                        let slow_active = !fast_active && ws.toasts.has_active_countdown();
+                        ws.animation_wake.store(fast_active, Ordering::Release);
+                        ws.animation_slow_wake.store(slow_active, Ordering::Release);
+                    } else {
+                        ws.animation_wake.store(false, Ordering::Release);
+                        ws.animation_slow_wake.store(false, Ordering::Release);
+                    }
+                    if dirty && (ws.window_visible || !ws.detached_windows.is_empty()) {
                         cx.notify();
                     }
                 })

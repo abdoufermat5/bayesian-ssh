@@ -60,6 +60,7 @@ pub(super) fn render_tunnels_drawer(
                     div()
                         .text_size(px(11.0))
                         .text_color(tokens.text_muted)
+                        .text_center()
                         .child(
                             "Use + New Tunnel above to create a Local, Remote, or Dynamic forward.",
                         ),

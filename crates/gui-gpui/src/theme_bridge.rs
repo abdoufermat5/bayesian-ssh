@@ -6,8 +6,14 @@
 //! - Muted Mineral Sage-Teal (`#67A89E`), Forest Sage (`#61A082`), Steel (`#7C9BB8`),
 //!   Warm Sand-Ochre (`#C2995E`), Clay-Rose (`#C47070`). Zero violet/pink.
 
+use std::cell::Cell;
+
 use bssh_gui_core::theme::{RgbaColor, ThemeId, ThemePalette};
-use gpui::{BoxShadow, Hsla, Rgba, Styled, Svg, point, px, svg};
+use gpui::{BoxShadow, Hsla, Rgba, SharedString, Styled, Svg, point, px, svg};
+
+thread_local! {
+    static ACTIVE_THEME_IS_LIGHT: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Default UI sans font family (matches bundled `NotoSans-*.ttf`).
 pub const FONT_UI: &str = "Noto Sans";
@@ -15,11 +21,73 @@ pub const FONT_UI: &str = "Noto Sans";
 /// Default GPU terminal monospace font family (matches bundled `JetBrainsMono-*.ttf`).
 pub const FONT_MONO: &str = "JetBrains Mono";
 
+/// Returns the platform-appropriate keyboard shortcut label (macOS vs Linux/Windows).
+#[inline]
+pub const fn platform_shortcut(macos: &'static str, non_macos: &'static str) -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = non_macos;
+        macos
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = macos;
+        non_macos
+    }
+}
+
+/// Resolves bundled icon names to static asset paths without heap allocation.
+#[inline]
+pub fn icon_asset_path(name: &'static str) -> SharedString {
+    match name {
+        "terminal" => SharedString::new_static("icons/terminal.svg"),
+        "network" => SharedString::new_static("icons/network.svg"),
+        "server" => SharedString::new_static("icons/server.svg"),
+        "folder" => SharedString::new_static("icons/folder.svg"),
+        "folder-open" => SharedString::new_static("icons/folder-open.svg"),
+        "file" => SharedString::new_static("icons/file.svg"),
+        "shield" => SharedString::new_static("icons/shield.svg"),
+        "cpu" => SharedString::new_static("icons/cpu.svg"),
+        "play" => SharedString::new_static("icons/play.svg"),
+        "settings" => SharedString::new_static("icons/settings.svg"),
+        "search" => SharedString::new_static("icons/search.svg"),
+        "plus" => SharedString::new_static("icons/plus.svg"),
+        "x" => SharedString::new_static("icons/x.svg"),
+        "columns" => SharedString::new_static("icons/columns.svg"),
+        "radio" => SharedString::new_static("icons/radio.svg"),
+        "users" => SharedString::new_static("icons/users.svg"),
+        "copy" => SharedString::new_static("icons/copy.svg"),
+        "check" => SharedString::new_static("icons/check.svg"),
+        "lock" => SharedString::new_static("icons/lock.svg"),
+        "unlock" => SharedString::new_static("icons/unlock.svg"),
+        "refresh" => SharedString::new_static("icons/refresh.svg"),
+        "trash" => SharedString::new_static("icons/trash.svg"),
+        "edit" => SharedString::new_static("icons/edit.svg"),
+        "upload" => SharedString::new_static("icons/upload.svg"),
+        "download" => SharedString::new_static("icons/download.svg"),
+        "chevron-right" => SharedString::new_static("icons/chevron-right.svg"),
+        "chevron-left" => SharedString::new_static("icons/chevron-left.svg"),
+        "chevron-up" => SharedString::new_static("icons/chevron-up.svg"),
+        "chevron-down" => SharedString::new_static("icons/chevron-down.svg"),
+        "key" => SharedString::new_static("icons/key.svg"),
+        "globe" => SharedString::new_static("icons/globe.svg"),
+        "sidebar" => SharedString::new_static("icons/sidebar.svg"),
+        "alert" => SharedString::new_static("icons/alert.svg"),
+        "sliders" => SharedString::new_static("icons/sliders.svg"),
+        "zap" => SharedString::new_static("icons/zap.svg"),
+        "arrow-up" => SharedString::new_static("icons/arrow-up.svg"),
+        "external-link" => SharedString::new_static("icons/external-link.svg"),
+        "dock-in" => SharedString::new_static("icons/dock-in.svg"),
+        "clock" => SharedString::new_static("icons/clock.svg"),
+        other => SharedString::from(format!("icons/{other}.svg")),
+    }
+}
+
 /// Renders an embedded 24x24 Lucide-style stroke SVG icon tinted to `color`.
 #[inline]
 pub fn icon(name: &'static str, size_px: f32, color: Rgba) -> Svg {
     svg()
-        .path(format!("icons/{name}.svg"))
+        .path(icon_asset_path(name))
         .size(px(size_px))
         .text_color(color)
         .flex_shrink_0()
@@ -85,7 +153,7 @@ pub struct PaletteTokens {
 impl PaletteTokens {
     /// Builds GPU-ready color tokens from a `bssh_gui_core::theme::ThemePalette`.
     pub fn from_palette(p: ThemePalette) -> Self {
-        Self {
+        let tokens = Self {
             bg_base: to_gpui(p.bg_base),
             bg_surface: to_gpui(p.bg_surface),
             bg_elevated: to_gpui(p.bg_elevated),
@@ -105,7 +173,9 @@ impl PaletteTokens {
             ai_amber: to_gpui(p.ai_amber),
             aurora_tint: to_gpui(p.aurora_tint),
             aurora_opacity: p.aurora_opacity,
-        }
+        };
+        ACTIVE_THEME_IS_LIGHT.with(|flag| flag.set(tokens.is_light()));
+        tokens
     }
 
     /// Subtle translucent hover background matching the active surface family.
@@ -123,7 +193,11 @@ impl PaletteTokens {
     /// Translucent overlay scrim used behind Spotlight, Tunnels, Snippets, and Pair Ops.
     #[inline]
     pub fn scrim(&self) -> Rgba {
-        hex_alpha(0x05070A, 0.62)
+        if self.is_light() {
+            hex_alpha(0x0F172A, 0.38)
+        } else {
+            hex_alpha(0x05070A, 0.62)
+        }
     }
 
     /// Soft tinted fill for semantic badges (sage, ok, warn, err, amber, steel).
@@ -227,33 +301,68 @@ impl PaletteTokens {
 
 /// Elevation shadow for sculpted floating top islands and the adaptive dock.
 pub fn shadow_island() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow {
-            color: hex_alpha(0x000000, 0.42).into(),
-            offset: point(px(0.0), px(12.0)),
-            blur_radius: px(32.0),
-            spread_radius: px(-8.0),
-            inset: false,
-        },
-        BoxShadow {
-            color: hex_alpha(0xFFFFFF, 0.05).into(),
-            offset: point(px(0.0), px(1.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(0.0),
-            inset: true,
-        },
-    ]
+    let is_light = ACTIVE_THEME_IS_LIGHT.with(Cell::get);
+    if is_light {
+        vec![
+            BoxShadow {
+                color: hex_alpha(0x0F172A, 0.16).into(),
+                offset: point(px(0.0), px(10.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(-8.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: hex_alpha(0xFFFFFF, 0.60).into(),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+        ]
+    } else {
+        vec![
+            BoxShadow {
+                color: hex_alpha(0x000000, 0.42).into(),
+                offset: point(px(0.0), px(12.0)),
+                blur_radius: px(32.0),
+                spread_radius: px(-8.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: hex_alpha(0xFFFFFF, 0.05).into(),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(0.0),
+                inset: true,
+            },
+        ]
+    }
 }
 
 /// Elevation shadow for cards seated on the Spatial Canvas.
 pub fn shadow_card() -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: hex_alpha(0x000000, 0.28).into(),
-        offset: point(px(0.0), px(6.0)),
-        blur_radius: px(18.0),
-        spread_radius: px(-6.0),
-        inset: false,
-    }]
+    shadow_card_for_light(ACTIVE_THEME_IS_LIGHT.with(Cell::get))
+}
+
+/// Elevation shadow for cards with explicit light/dark surface selection.
+pub fn shadow_card_for_light(is_light: bool) -> Vec<BoxShadow> {
+    if is_light {
+        vec![BoxShadow {
+            color: hex_alpha(0x0F172A, 0.14).into(),
+            offset: point(px(0.0), px(4.0)),
+            blur_radius: px(16.0),
+            spread_radius: px(-6.0),
+            inset: false,
+        }]
+    } else {
+        vec![BoxShadow {
+            color: hex_alpha(0x000000, 0.28).into(),
+            offset: point(px(0.0), px(6.0)),
+            blur_radius: px(18.0),
+            spread_radius: px(-6.0),
+            inset: false,
+        }]
+    }
 }
 
 /// Display metadata and swatch preview colors for the 5 curated architectural themes.

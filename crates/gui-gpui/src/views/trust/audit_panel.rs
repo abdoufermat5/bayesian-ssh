@@ -1,7 +1,9 @@
 //! Security Audit KPI score/grade card, permission fixer, and severity-ranked findings list.
 
+use std::sync::Arc;
+
 use bssh_gui_core::trust_live::SecurityAuditSnapshot;
-use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, relative};
+use gpui::{AnyElement, Context, FontWeight, div, prelude::*, px, relative, uniform_list};
 
 use crate::app::BsshWorkspace;
 use crate::components::badges::{
@@ -226,6 +228,7 @@ pub(super) fn render_audit_panel(
                 div()
                     .text_size(px(11.5))
                     .text_color(tokens.text_muted)
+                    .text_center()
                     .child("Click Run Security Audit to inspect SSH key permissions, config hygiene, and host-key checks."),
             )
             .into_any_element()
@@ -249,97 +252,121 @@ pub(super) fn render_audit_panel(
                 div()
                     .text_size(px(11.5))
                     .text_color(tokens.text_muted)
+                    .text_center()
                     .child("Your local SSH configuration and key permissions passed all checks."),
             )
             .into_any_element()
     } else {
-        let mut list = div().flex().flex_col().w_full().gap(px(8.0));
+        let findings = Arc::new(audit.findings.clone());
+        let count = findings.len();
+        let list_h = (count as f32 * 110.0).min(460.0);
+        let tokens_copy = *tokens;
+        uniform_list(
+            "trust-audit-findings-list",
+            count,
+            cx.processor(move |_ws, range: std::ops::Range<usize>, _window, _cx| {
+                let mut out = Vec::with_capacity(range.len());
+                for idx in range {
+                    let Some(finding) = findings.get(idx) else {
+                        continue;
+                    };
+                    let sev_lower = finding.severity.to_ascii_lowercase();
+                    let (sev_label, sev_color) =
+                        if sev_lower.contains("crit") || sev_lower.contains("err") {
+                            ("CRITICAL", tokens_copy.status_err)
+                        } else if sev_lower.contains("warn") {
+                            ("WARNING", tokens_copy.ai_amber)
+                        } else {
+                            ("INFO", tokens_copy.accent_steel)
+                        };
 
-        for (idx, finding) in audit.findings.iter().enumerate() {
-            let sev_lower = finding.severity.to_ascii_lowercase();
-            let (sev_label, sev_color) = if sev_lower.contains("crit") || sev_lower.contains("err")
-            {
-                ("CRITICAL", tokens.status_err)
-            } else if sev_lower.contains("warn") {
-                ("WARNING", tokens.ai_amber)
-            } else {
-                ("INFO", tokens.accent_steel)
-            };
-
-            list = list.child(
-                div()
-                    .id(("trust-audit-finding", idx))
-                    .flex()
-                    .flex_col()
-                    .flex_shrink_0()
-                    .w_full()
-                    .min_w_0()
-                    .p(px(11.0))
-                    .gap(px(6.0))
-                    .rounded(px(9.0))
-                    .bg(tokens.tint(tokens.bg_base, 0.52))
-                    .border_1()
-                    .border_color(tokens.tint(sev_color, 0.28))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .w_full()
-                            .min_w_0()
-                            .gap(px(8.0))
-                            .child(pill_chip(sev_label, sev_color, tokens).flex_shrink_0())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(tokens.text_primary)
-                                    .child(finding.title.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_size(px(11.0))
-                            .text_color(tokens.text_secondary)
-                            .child(finding.description.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .w_full()
-                            .min_w_0()
-                            .gap(px(6.0))
-                            .px(px(9.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(tokens.bg_base)
-                            .border_1()
-                            .border_color(tokens.border_subtle)
-                            .child(div().flex_shrink_0().mt(px(2.0)).child(icon(
-                                "check",
-                                11.5,
-                                tokens.accent_sage,
-                            )))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(10.5))
-                                    .text_color(tokens.accent_sage)
-                                    .child(finding.remediation.clone()),
-                            ),
-                    ),
-            );
-        }
-        list.into_any_element()
+                    out.push(
+                        div().h(px(110.0)).pb(px(8.0)).w_full().child(
+                            div()
+                                .id(("trust-audit-finding", idx))
+                                .flex()
+                                .flex_col()
+                                .h_full()
+                                .w_full()
+                                .min_w_0()
+                                .p(px(11.0))
+                                .gap(px(5.0))
+                                .rounded(px(9.0))
+                                .overflow_hidden()
+                                .bg(tokens_copy.tint(tokens_copy.bg_base, 0.52))
+                                .border_1()
+                                .border_color(tokens_copy.tint(sev_color, 0.28))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap(px(8.0))
+                                        .child(
+                                            pill_chip(sev_label, sev_color, &tokens_copy)
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(tokens_copy.text_primary)
+                                                .truncate()
+                                                .child(finding.title.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .text_color(tokens_copy.text_secondary)
+                                        .truncate()
+                                        .child(finding.description.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap(px(6.0))
+                                        .px(px(9.0))
+                                        .py(px(5.0))
+                                        .rounded(px(6.0))
+                                        .bg(tokens_copy.bg_base)
+                                        .border_1()
+                                        .border_color(tokens_copy.border_subtle)
+                                        .child(div().flex_shrink_0().child(icon(
+                                            "check",
+                                            11.5,
+                                            tokens_copy.accent_sage,
+                                        )))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .font_family(FONT_MONO)
+                                                .text_size(px(10.5))
+                                                .text_color(tokens_copy.accent_sage)
+                                                .truncate()
+                                                .child(finding.remediation.clone()),
+                                        ),
+                                ),
+                        ),
+                    );
+                }
+                out
+            }),
+        )
+        .h(px(list_h))
+        .w_full()
+        .into_any_element()
     };
 
     let findings_card = sculpted_card(tokens)

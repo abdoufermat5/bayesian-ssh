@@ -8,7 +8,8 @@ use uuid::Uuid;
 use super::TerminalPaneSpec;
 use crate::app::BsshWorkspace;
 use crate::components::badges::{pqc_badge, status_dot, tinted_button};
-use crate::theme_bridge::{FONT_MONO, PaletteTokens, hex_alpha, icon};
+use crate::components::tooltip::text_tooltip;
+use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
 pub(super) fn render_pane_header(
     spec: &TerminalPaneSpec,
@@ -45,6 +46,7 @@ pub(super) fn render_pane_header(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(tokens.accent_sage)
                 .cursor_pointer()
+                .tooltip(text_tooltip("Reset terminal zoom", tokens))
                 .hover(move |s| s.bg(hover_wash))
                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                     cx.stop_propagation();
@@ -72,6 +74,7 @@ pub(super) fn render_pane_header(
                 .rounded(px(4.0))
                 .bg(tokens.tint(tokens.accent_sage, 0.14))
                 .cursor_pointer()
+                .tooltip(text_tooltip("Copy terminal selection", tokens))
                 .hover(move |s| s.bg(hover_wash))
                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                     cx.stop_propagation();
@@ -96,6 +99,14 @@ pub(super) fn render_pane_header(
                 .h(px(20.0))
                 .rounded(px(4.0))
                 .cursor_pointer()
+                .tooltip(text_tooltip(
+                    if is_detached {
+                        "Reattach terminal window"
+                    } else {
+                        "Detach terminal to floating window"
+                    },
+                    tokens,
+                ))
                 .hover(move |s| s.bg(hover_wash))
                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                     cx.stop_propagation();
@@ -132,6 +143,7 @@ pub(super) fn render_pane_header(
                 .h(px(20.0))
                 .rounded(px(4.0))
                 .cursor_pointer()
+                .tooltip(text_tooltip("Close terminal session", tokens))
                 .hover(move |s| s.bg(hover_wash))
                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                     cx.stop_propagation();
@@ -154,6 +166,7 @@ pub(super) fn render_pane_header(
                     if this.hovered_link.as_ref().is_some_and(|(s, _)| *s == sid) {
                         this.hovered_link = None;
                     }
+                    crate::components::terminal_element::evict_terminal_row_cache(sid);
                     this.core.close_session_and_refocus(sid);
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
@@ -295,7 +308,7 @@ pub(super) fn render_osc_command_banner(
         .py(px(6.0))
         .gap(px(8.0))
         .bg(if failed {
-            hex_alpha(0xC47070, 0.10)
+            tokens.tint(tokens.status_err, 0.10)
         } else {
             tokens.bg_surface
         })

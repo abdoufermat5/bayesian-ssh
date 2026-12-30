@@ -123,12 +123,28 @@ impl BsshWorkspace {
 
     /// Closes a terminal session (including any external transport) and refocuses.
     pub fn close_terminal(&mut self, session_id: Uuid) {
+        crate::components::terminal_element::evict_terminal_row_cache(session_id);
         self.core.close_session_and_refocus(session_id);
     }
 
-    /// Wakes the 60fps animation/toast ticker whenever a UI transition or toast begins.
+    /// Updates whether the main GPUI window is open/visible (false when minimized to tray).
+    pub fn set_window_visible(&mut self, visible: bool) {
+        self.window_visible = visible;
+        if visible {
+            self.toasts.reset_tick_clock();
+            self.wake_animations();
+        } else {
+            self.animation_wake.store(false, Ordering::Release);
+            self.animation_slow_wake.store(false, Ordering::Release);
+        }
+    }
+
+    /// Wakes the animation/toast ticker whenever a UI transition or toast begins.
     #[inline]
     pub fn wake_animations(&self) {
+        if !self.window_visible {
+            return;
+        }
         self.animation_wake.store(true, Ordering::Release);
         self.animation_notify.notify_one();
     }
@@ -217,6 +233,7 @@ impl BsshWorkspace {
     pub fn toggle_overlay(&mut self, kind: OverlayKind) {
         self.close_workspace_switcher();
         self.dock_hovered = false;
+        self.spotlight_selected_index = 0;
         if self.core.overlay == kind {
             self.core.set_overlay(OverlayKind::None);
         } else {

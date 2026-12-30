@@ -2,7 +2,7 @@
 //! and selection normalization helpers for `TerminalElement`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 
 use bssh_gui_core::settings_store::CursorStyleSetting;
 use bssh_gui_core::terminal::{GridPoint, TerminalCursorShape};
@@ -15,8 +15,8 @@ const SCROLLBAR_PAD_Y: f32 = 4.0;
 const SCROLLBAR_MIN_THUMB: f32 = 18.0;
 
 thread_local! {
-    static CELL_WIDTH_CACHE: RefCell<HashMap<(String, u32), Pixels>> =
-        RefCell::new(HashMap::new());
+    static CELL_WIDTH_CACHE: RefCell<VecDeque<((String, u32), Pixels)>> =
+        const { RefCell::new(VecDeque::new()) };
 }
 
 /// Measures exact monospace advance width once per `(font_family, font_size)` on the UI thread.
@@ -30,12 +30,12 @@ pub(super) fn measure_cell_width(
     let font_size = px(clamped_font_size);
     let font_size_bits = clamped_font_size.to_bits();
     CELL_WIDTH_CACHE.with(|cache| {
-        let mut map = cache.borrow_mut();
-        if let Some((_, &cached)) = map
+        let mut entries = cache.borrow_mut();
+        if let Some((_, cached)) = entries
             .iter()
             .find(|((fam, sz), _)| fam == font_family && *sz == font_size_bits)
         {
-            return cached;
+            return *cached;
         }
         let probe_run = TextRun {
             len: 1,
@@ -57,10 +57,10 @@ pub(super) fn measure_cell_width(
         } else {
             px((clamped_font_size * 0.6).max(6.0))
         };
-        if map.len() >= MAX_CELL_WIDTH_ENTRIES {
-            map.clear();
+        if entries.len() >= MAX_CELL_WIDTH_ENTRIES {
+            entries.pop_front();
         }
-        map.insert((font_family.to_owned(), font_size_bits), width);
+        entries.push_back(((font_family.to_owned(), font_size_bits), width));
         width
     })
 }

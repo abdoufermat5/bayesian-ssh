@@ -7,6 +7,7 @@ use gpui::{Context, Div, FontWeight, Rgba, Stateful, div, prelude::*, px};
 use super::{island_divider, island_shell, reset_to_mode};
 use crate::app::BsshWorkspace;
 use crate::components::badges::icon_button;
+use crate::components::tooltip::text_tooltip;
 use crate::components::window_chrome::render_window_controls;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
@@ -99,6 +100,7 @@ pub(super) fn render_island_telemetry(
                 el.bg(tokens.dock_active_bg())
                     .border_color(tokens.island_border())
             })
+            .tooltip(text_tooltip("New SSH host", tokens))
             .on_click(cx.listener(|this, _ev, window, cx| {
                 this.open_add_host_modal();
                 window.focus(&this.focus_handle, cx);
@@ -149,6 +151,7 @@ pub(super) fn render_island_telemetry(
                 el.bg(tokens.dock_active_bg())
                     .border_color(tokens.island_border())
             })
+            .tooltip(text_tooltip("Settings (Ctrl+,)", tokens))
             .on_click(cx.listener(|this, _ev, window, cx| {
                 reset_to_mode(this, WorkspaceMode::Settings);
                 window.focus(&this.focus_handle, cx);

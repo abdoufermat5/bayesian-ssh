@@ -8,6 +8,7 @@ use crate::components::badges::{
     status_dot,
 };
 use crate::components::text_input::render_text_field;
+use crate::components::tooltip::text_tooltip;
 use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon};
 
 const SOURCE_FILTERS: [&str; 8] = [
@@ -126,6 +127,7 @@ pub(super) fn render_fleet_toolbar(
                     tokens.text_muted
                 })
                 .cursor_pointer()
+                .when(!clear_active, |el| el.hover(move |s| s.bg(hover_wash)))
                 .on_click(cx.listener(|this, _ev, _window, cx| {
                     this.fleet_tag_filter = None;
                     cx.notify();
@@ -314,6 +316,7 @@ pub(super) fn render_fleet_toolbar(
                                 tokens.text_secondary,
                                 tokens,
                             )
+                            .tooltip(text_tooltip("Reload hosts from local database", tokens))
                             .on_click(cx.listener(
                                 |this, _ev, _window, cx| {
                                     this.core.reload_from_db();
@@ -370,6 +373,7 @@ pub(super) fn render_fleet_toolbar(
                                     tokens.border_subtle
                                 })
                                 .cursor_pointer()
+                                .when(!pq_only, |el| el.hover(move |s| s.bg(hover_wash)))
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.fleet_pq_only = !this.fleet_pq_only;
                                     cx.notify();

@@ -19,6 +19,11 @@ use crate::theme_bridge::{FONT_MONO, PaletteTokens, icon, shadow_island};
 /// Maximum number of notifications visible simultaneously.
 const MAX_VISIBLE_TOASTS: usize = 3;
 
+/// Cadence for steady-state toast countdown bar repaints (~10Hz instead of 60Hz).
+const TOAST_PROGRESS_STEP: Duration = Duration::from_millis(100);
+const TOAST_ENTER_MS: u128 = 220;
+const TOAST_EXIT_MS: u128 = 250;
+
 /// Default auto-dismiss durations per severity level.
 fn ttl_for_level(level: ToastLevel) -> Duration {
     match level {
@@ -67,6 +72,16 @@ impl ToastItem {
         (opacity, offset_y)
     }
 
+    /// Returns `true` when this toast is actively sliding/fading in or out.
+    pub fn is_transitioning(&self, reduced_motion: bool) -> bool {
+        if reduced_motion || self.hovered {
+            return false;
+        }
+        let elapsed_ms = self.elapsed.as_millis();
+        let remain_ms = self.duration.saturating_sub(self.elapsed).as_millis();
+        elapsed_ms < TOAST_ENTER_MS || remain_ms < TOAST_EXIT_MS
+    }
+
     /// Returns `true` when the toast has expired and is not currently hovered.
     pub fn is_expired(&self) -> bool {
         !self.hovered && self.elapsed >= self.duration
@@ -79,6 +94,7 @@ pub struct ToastStack {
     next_id: u64,
     items: Vec<ToastItem>,
     last_tick: Instant,
+    since_last_paint: Duration,
 }
 
 impl Default for ToastStack {
@@ -94,6 +110,7 @@ impl ToastStack {
             next_id: 1,
             items: Vec::new(),
             last_tick: Instant::now(),
+            since_last_paint: Duration::ZERO,
         }
     }
 
@@ -140,6 +157,7 @@ impl ToastStack {
             existing.elapsed = Duration::ZERO;
             existing.duration = ttl_for_level(level);
             self.last_tick = Instant::now();
+            self.since_last_paint = Duration::ZERO;
             return;
         }
 
@@ -159,6 +177,7 @@ impl ToastStack {
             self.items.remove(0);
         }
         self.last_tick = Instant::now();
+        self.since_last_paint = Duration::ZERO;
     }
 
     /// Infers severity from a legacy string message and pushes it cleanly.
@@ -168,28 +187,63 @@ impl ToastStack {
         self.push(level, msg);
     }
 
+    /// Returns `true` when any active toast is non-hovered and requires periodic ticking.
+    pub fn has_active_countdown(&self) -> bool {
+        self.items.iter().any(|item| !item.hovered)
+    }
+
+    /// Returns `true` when any active toast needs 60fps enter/exit animation frames.
+    pub fn needs_fast_animation(&self, reduced_motion: bool) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.is_transitioning(reduced_motion))
+    }
+
+    /// Resets the internal tick baseline without advancing timers (used when waking from hidden).
+    pub fn reset_tick_clock(&mut self) {
+        self.last_tick = Instant::now();
+    }
+
     /// Advances non-hovered toast timers and removes expired items.
     ///
-    /// Returns `true` if any visible toast progressed or expired (so the caller repaints).
-    pub fn tick(&mut self) -> bool {
+    /// Returns `true` only when a toast enters/exits, expires, or the throttled
+    /// countdown progress interval (~100ms) elapses.
+    pub fn tick(&mut self, reduced_motion: bool) -> bool {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_tick);
         self.last_tick = now;
 
         if self.items.is_empty() {
+            self.since_last_paint = Duration::ZERO;
             return false;
         }
 
-        let mut changed = false;
+        let mut any_progressed = false;
+        let mut any_transitioning = false;
         for item in &mut self.items {
             if !item.hovered {
                 item.elapsed = item.elapsed.saturating_add(dt);
-                changed = true;
+                any_progressed = true;
+                if item.is_transitioning(reduced_motion) {
+                    any_transitioning = true;
+                }
             }
         }
         let before = self.items.len();
         self.items.retain(|item| !item.is_expired());
-        changed || self.items.len() != before
+        let expired = self.items.len() != before;
+
+        if !any_progressed && !expired {
+            return false;
+        }
+
+        self.since_last_paint = self.since_last_paint.saturating_add(dt);
+        if expired || any_transitioning || self.since_last_paint >= TOAST_PROGRESS_STEP {
+            self.since_last_paint = Duration::ZERO;
+            true
+        } else {
+            false
+        }
     }
 
     /// Sets the hover-pause flag for a specific toast by ID.
@@ -220,10 +274,16 @@ pub fn render_toast_stack(
         return None;
     }
 
+    let bottom_offset = if ws.core.settings.dock_always_expanded {
+        82.0
+    } else {
+        46.0
+    };
+
     let mut stack = div()
         .id("workspace-toast-stack")
         .absolute()
-        .bottom(px(46.0))
+        .bottom(px(bottom_offset))
         .right(px(20.0))
         .flex()
         .flex_col()
@@ -376,125 +436,10 @@ fn toast_style(level: ToastLevel, tokens: &PaletteTokens) -> (Rgba, &'static str
     }
 }
 
-fn infer_toast_level(msg: &str) -> ToastLevel {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("failed")
-        || lower.contains("error")
-        || lower.contains("denied")
-        || lower.contains("cannot")
-        || lower.contains("unable")
-        || lower.contains("must be")
-        || lower.contains("is required")
-    {
-        ToastLevel::Error
-    } else if lower.contains("exited")
-        || lower.contains("warn")
-        || lower.contains("not currently")
-        || lower.contains("no matching")
-        || lower.contains("locked")
-    {
-        ToastLevel::Warning
-    } else if lower.starts_with("connected")
-        || lower.starts_with("saved")
-        || lower.starts_with("copied")
-        || lower.starts_with("approved")
-        || lower.contains("approved")
-        || lower.starts_with("reloaded")
-        || lower.starts_with("opened")
-        || lower.starts_with("injected")
-        || lower.starts_with("exported")
-    {
-        ToastLevel::Success
-    } else {
-        ToastLevel::Info
-    }
-}
-
-fn split_title_detail(raw: &str) -> (String, Option<String>) {
-    if let Some((head, tail)) = raw.split_once(": ") {
-        let head = head.trim();
-        let tail = tail.trim();
-        if !head.is_empty() && !tail.is_empty() && head.len() <= 56 {
-            return (head.to_string(), Some(truncate_detail(tail, 140)));
-        }
-    }
-    if let Some((head, tail)) = raw.split_once(" · ") {
-        let head = head.trim();
-        let tail = tail.trim();
-        if !head.is_empty() && !tail.is_empty() && head.len() <= 48 {
-            return (head.to_string(), Some(truncate_detail(tail, 140)));
-        }
-    }
-    (truncate_detail(raw, 120), None)
-}
-
-fn truncate_detail(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        text.to_string()
-    } else {
-        let clipped: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{clipped}…")
-    }
-}
+#[path = "toast_format.rs"]
+mod format;
+use self::format::{infer_toast_level, split_title_detail};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn toast_stack_caps_visible_count_and_deduplicates() {
-        let mut stack = ToastStack::new();
-        stack.push(ToastLevel::Success, "Connected to prod-api-01");
-        stack.push(ToastLevel::Success, "Connected to prod-api-01");
-        assert_eq!(stack.items().len(), 1);
-
-        stack.push(ToastLevel::Info, "Switched theme");
-        stack.push(ToastLevel::Warning, "Shell exited");
-        stack.push(ToastLevel::Error, "Connect failed: timeout");
-        assert_eq!(stack.items().len(), MAX_VISIBLE_TOASTS);
-        assert_eq!(stack.items().last().unwrap().level, ToastLevel::Error);
-        assert_eq!(stack.items().last().unwrap().title, "Connect failed");
-        assert_eq!(
-            stack.items().last().unwrap().detail.as_deref(),
-            Some("timeout")
-        );
-    }
-
-    #[test]
-    fn infer_level_classifies_errors_warnings_and_successes() {
-        assert_eq!(
-            infer_toast_level("Connect failed (api-01): permission denied"),
-            ToastLevel::Error
-        );
-        assert_eq!(
-            infer_toast_level("Host / IP is required"),
-            ToastLevel::Error
-        );
-        assert_eq!(
-            infer_toast_level("Shell session exited (status 1)"),
-            ToastLevel::Warning
-        );
-        assert_eq!(
-            infer_toast_level("Connected to prod-api-01"),
-            ToastLevel::Success
-        );
-        assert_eq!(
-            infer_toast_level("Switched live theme to Aether Night"),
-            ToastLevel::Info
-        );
-    }
-
-    #[test]
-    fn hovered_toast_does_not_expire() {
-        let mut stack = ToastStack::new();
-        stack.push(ToastLevel::Info, "Copied selection");
-        let id = stack.items()[0].id;
-        stack.set_hovered(id, true);
-        stack.items[0].elapsed = Duration::from_secs(10);
-        assert!(!stack.items[0].is_expired());
-
-        stack.set_hovered(id, false);
-        assert!(stack.items[0].is_expired());
-    }
-}
+#[path = "toast_tests.rs"]
+mod tests;
