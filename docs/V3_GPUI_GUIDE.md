@@ -7,7 +7,7 @@ Bayesian SSH v3 replaces the fixed-sidebar desktop shell with a native GPU-accel
 | `bssh-gui-core` | `crates/gui-core` | Framework-agnostic core engine (`AppCore`, terminal session manager, themes, topology graph, broadcast controller, Pair Ops E2E framing, OSC parser, Extended Bayesian engine) |
 | `bayesian-ssh-gpui` | `crates/gui-gpui` | Native GPUI window shell, Spatial Canvas views, floating chrome, keybindings, and platform integration (`gpui_platform`) |
 
-Both crates ship in lockstep with `bayesian-ssh` (`3.0.0-rc.1`) under the MIT license.
+Both crates ship in lockstep with `bayesian-ssh` (`3.0.0`) under the MIT license.
 
 ---
 
@@ -24,7 +24,7 @@ The workstation removes persistent sidebars so the terminal and topology stage o
 ### Customizable Floating Dock (`crates/gui-gpui/src/components/dock.rs`)
 
 - **Hover-to-Expand with Pin Toggle**: By default the dock stays compact and expands smoothly on hover (`dock_always_expanded = false`); click the inline pin button (or toggle it in **Settings → Workspace & Deck**) to keep it permanently expanded.
-- **Modular Presets & Reordering**: Choose from 3 presets (`MinimalSsh`, `Operator` default, `FullEnterprise`) or independently enable/disable 11 components and pin/reorder items in the dock (`Canvas`, `Fleet`, `Files`, `Tunnels`, `Snippets`, `Pair Ops`, `AI Jail`, `Trust`, `Replay`, `Focus`, `Settings`).
+- **Modular Presets & Reordering**: Choose from 3 presets (`MinimalSsh`, `Operator` default, `FullEnterprise`) or independently enable/disable 12 components and pin/reorder items in the dock (`Canvas`, `Fleet`, `Files`, `Tunnels`, `Snippets`, `Pair Ops`, `AI Jail`, `Trust`, `Replay`, `Scheduler`, `Focus`, `Settings`).
 - **Focus Mode (`WorkspaceMode::Focus`)**: Collapses into a minimal **Focus Pill** showing active session title, `PQ`/`CL` badge, and pane count. Clicking **Expand Dock** returns to the Spatial Canvas.
 
 ---
@@ -52,20 +52,23 @@ Visual effects (`window_blur`, `aurora_opacity`, `reduced_motion`, `font_size_px
 
 ## 3. Keyboard Shortcuts
 
-All global shortcuts are registered in `bind_workspace_keys` (`crates/gui-gpui/src/app/mod.rs`) under the `BsshWorkspace` key context:
+All global shortcuts are registered in `bind_workspace_keys` (`crates/gui-gpui/src/app/keymap.rs`) under the `BsshWorkspace` key context:
 
 | Shortcut | Action | Behavior |
 | --- | --- | --- |
-| `cmd-k` / `ctrl-k` | `ToggleSpotlight` | Toggle the floating Spotlight command/host overlay |
+| `cmd-k` / `ctrl-shift-p` | `ToggleSpotlight` | Toggle the floating Spotlight command/host overlay |
+| `cmd-shift-i` / `ctrl-shift-i` | `ToggleAiAssistant` | Toggle the in-session AI assistant quick palette |
 | `escape` | `CloseOverlay` | Close active overlay and dismiss status toast |
-| `ctrl-1` | `ModeCanvas` | Switch to **Canvas** (Mission Control) |
-| `ctrl-2` | `ModeFleet` | Switch to **Fleet** (multi-source inventory) |
-| `ctrl-3` | `ModeFiles` | Switch to **Files** (SFTP / transfer stage) |
-| `ctrl-4` | `ModeAiJail` | Switch to **AI Jail** (policy-gated proposals & approvals) |
-| `ctrl-5` | `ModeTrust` | Switch to **Trust** (PQC posture, CA, audit verification) |
-| `ctrl-6` | `ModeReplay` | Switch to **Replay** (signed asciicast player & runbooks) |
-| `ctrl-7` | `ModeSettings` | Switch to **Settings** (themes, effects, PQC policy) |
-| `ctrl-shift-f` | `ModeFocus` | Enter **Focus** (multi-split terminal & collapsed dock) |
+| `ctrl-1` | `ModeFocus` | Switch to **Focus** (multi-split GPU terminal & collapsed dock) |
+| `ctrl-2` | `ModeCanvas` | Switch to **Canvas** (Mission Control topology & Bayesian Radar) |
+| `ctrl-3` | `ModeFleet` | Switch to **Fleet** (multi-source inventory & Batch Exec) |
+| `ctrl-4` | `ModeFiles` | Switch to **Files** (SFTP browser & transfer queue) |
+| `ctrl-5` | `ModeTrust` | Switch to **Trust** (PQC posture, keys/agent/Kerberos, audit, Teams vault) |
+| `ctrl-6` | `ModeAiJail` | Switch to **AI Jail** (live gate, MCP clients, signed audit) |
+| `ctrl-7` | `ModeReplay` | Switch to **Replay** (signed asciicast player, connection history & runbooks) |
+| `ctrl-8` | `ModeScheduler` | Switch to **Scheduler** (unattended cron/preset jobs, templates & target logs) |
+| `ctrl-,` | `ModeSettings` | Switch to **Settings** (workspace/deck, themes, terminal, vault, backups, AI/LLM) |
+| `cmd-f` / `ctrl-shift-f` | `FindInTerminal` | Open inline scrollback search inside the active terminal pane |
 
 ---
 
@@ -115,8 +118,16 @@ Host-side collaborative terminal sharing encrypted with a **zeroized 256-bit `AE
 
 Failed command blocks expose a 1-click diagnosis trigger backed by the redacted AI synthesis engine (see [V3_PQC_AND_INFRA.md](./V3_PQC_AND_INFRA.md)).
 
-### Signed Replay → Markdown Runbook (`views/replay.rs`)
+### Signed Replay → Markdown Runbook (`views/replay/`)
 Browse recorded sessions with a timeline scrubber, clickable command markers, and PQC signature verification status badge (`status_ok` for hybrid-signed recordings). The **Export Runbook (MD)** action converts the recording into a structured Markdown runbook.
+
+### Scheduled Jobs & Unattended Automation (`views/scheduler/`)
+Manage unattended fleet automation (`Ctrl+8`) backed by SQLite, an in-app background runner, and optional `systemd --user` / `launchd` OS timers (`Install OS Timer`):
+
+- **One-click Starter Templates**: Launch pre-configured drafts for *Nightly PQC Audit*, *Daily Vault Backup*, *Hourly Disk & Uptime*, and *Tunnel Watchdog*.
+- **Interactive Target Pickers**: Select Fleet hosts, tags, or groups directly from workspace inventory with production safety guards (`Allow production hosts`, `Allow destructive commands`).
+- **Mode-Aware Scheduling & Live Preview**: Choose *Quick Preset*, *Cron Expression*, or *One-Time* schedules with instant next-5-runs preview, collapsible timeout/retry policies, desktop notifications, and vault-stored webhooks (with masked bearer tokens).
+- **Split Run History & AI Diagnosis**: Inspect execution timelines, auto-loaded per-target stdout/stderr logs with copy buttons, and redacted AI root-cause diagnosis.
 
 ---
 

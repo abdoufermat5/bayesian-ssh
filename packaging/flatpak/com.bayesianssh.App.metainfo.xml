@@ -22,6 +22,7 @@
     <category>System</category>
   </categories>
   <releases>
+    <release version="3.0.0" date="2026-12-31" />
     <release version="3.0.0-rc.1" date="2026-12-27" type="development" />
     <release version="2.4.0" date="2026-08-15" />
     <release version="2.3.0" date="2026-07-25" />

@@ -6,7 +6,7 @@
 # SHA256SUMS, and writes this file with __VERSION__ replaced next to them
 # (target/snap by default). Build from that directory, never from here:
 #
-#   scripts/snap-stage.sh v3.0.0-rc.1 amd64 && cd target/snap && snapcraft pack
+#   scripts/snap-stage.sh v3.0.0 amd64 && cd target/snap && snapcraft pack
 #
 # core24 matches the release runners (glibc >= 2.35), so both architectures run
 # on this base.

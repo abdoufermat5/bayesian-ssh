@@ -8,7 +8,7 @@
 [![CI](https://github.com/abdoufermat5/bayesian-ssh/workflows/CI/badge.svg)](https://github.com/abdoufermat5/bayesian-ssh/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-bssh.abdoufermat.dev-blue.svg)](https://bssh.abdoufermat.dev)
 
-A native Rust SSH session manager and GPU-accelerated Spatial Workstation for people and AI agents. Type part of a name and it connects: Bayesian search ranks your hosts by usage and context, while handling bastions, cloud transports, Kerberos, post-quantum readiness, managed tunnels, snippets, encrypted vaults, and session replay. **bssh AI** lets MCP agents operate servers under explicit policies and Landlock jails with live terminal handoff, and **bssh Teams** shares connections and Pair Ops sessions end-to-end encrypted.
+A native Rust SSH session manager and GPU-accelerated Spatial Workstation for people and AI agents. Type part of a name and it connects: Bayesian search ranks your hosts by usage and context, while handling bastions, cloud transports, Kerberos, post-quantum readiness, managed tunnels, snippets, scheduled fleet automation, encrypted vaults, and session replay. **bssh AI** lets MCP agents operate servers under explicit policies and Landlock jails with live terminal handoff, and **bssh Teams** shares connections and Pair Ops sessions end-to-end encrypted.
 
 **Documentation: [bssh.abdoufermat.dev](https://bssh.abdoufermat.dev)**
 
@@ -19,12 +19,12 @@ A native Rust SSH session manager and GPU-accelerated Spatial Workstation for pe
     <td width="50%" valign="top">
       <img src="assets/icon-terminal.svg" width="28" height="28" align="left" alt="">
       &nbsp;<strong>Native GPUI Spatial Workstation</strong><br>
-      &nbsp;Pure Rust GPU-accelerated workstation (<code>bayesian-ssh-gpui</code>) with Spatial Canvas topology, multi-split Terminal Focus, customizable Floating Dock, modular components, <code>^K</code> Command Palette, SFTP, and 5 WCAG 2.2 AA themes.
+      &nbsp;Pure Rust GPU-accelerated workstation (<code>bayesian-ssh-gpui</code>) with Spatial Canvas topology, multi-split Terminal Focus, customizable Floating Dock, 12 toggleable modules (including Scheduler &amp; In-Session AI), Command Palette (<code>⌘K</code> / <code>^⇧P</code>), SFTP, and 5 WCAG 2.2 AA themes.
     </td>
     <td width="50%" valign="top">
       <img src="assets/icon-search.svg" width="28" height="28" align="left" alt="">
       &nbsp;<strong>bssh AI and terminal handoff</strong><br>
-      &nbsp;MCP server (22 tools) for Claude Code, Codex, Cursor, VS Code, omp and Antigravity. Commands are parsed, enforced with policies and Landlock jails, approved out of band, recorded and handed off live to your workstation.
+      &nbsp;MCP server (28 tools, including Scheduler automation) for Claude Code, Codex, Cursor, VS Code, omp and Antigravity. Commands are parsed, enforced with policies and Landlock jails, approved out of band, recorded and handed off live to your workstation.
     </td>
   </tr>
   <tr>
@@ -73,6 +73,7 @@ bssh add web-prod web.example.com -u deploy
 bssh connect webprod                              # fuzzy: finds web-prod
 bssh tunnel add pg db-prod -L 5432:localhost:5432
 bssh snippet add disk "df -h" --tag ops
+bssh schedule add nightly-pqc --preset daily_0200 --pqc-audit --all-hosts
 bssh ai install claude-code                       # configure an MCP client
 bssh desktop                                      # launch bayesian-ssh-gpui
 ```
