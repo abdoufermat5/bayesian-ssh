@@ -30,6 +30,10 @@ pub enum PendingConfirmAction {
         id: Uuid,
         name: String,
     },
+    DeleteScheduledJob {
+        id: Uuid,
+        name: String,
+    },
     MultilinePaste {
         session_id: Uuid,
         text: String,
@@ -70,6 +74,13 @@ impl PendingConfirmAction {
                 format!("Delete tunnel '{name}'?"),
                 "If this tunnel is currently active, it will be stopped and removed from storage.".to_string(),
                 "Delete Tunnel",
+                true,
+            ),
+            Self::DeleteScheduledJob { name, .. } => (
+                "DELETE SCHEDULED JOB",
+                format!("Delete scheduled job '{name}'?"),
+                "This permanently removes the job schedule and its saved webhook credentials from this workspace.".to_string(),
+                "Delete Job",
                 true,
             ),
             Self::MultilinePaste { line_count, .. } => (

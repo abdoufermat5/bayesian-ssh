@@ -56,7 +56,8 @@ impl BsshWorkspace {
             PendingConfirmAction::DeleteHost { .. }
             | PendingConfirmAction::DeleteRemotePath { .. }
             | PendingConfirmAction::DeleteSnippet { .. }
-            | PendingConfirmAction::DeleteTunnel { .. } => {
+            | PendingConfirmAction::DeleteTunnel { .. }
+            | PendingConfirmAction::DeleteScheduledJob { .. } => {
                 self.core.settings.terminal.confirm_destructive_actions
             }
         };
@@ -151,6 +152,22 @@ impl BsshWorkspace {
                     format!("Delete tunnel failed: {err}"),
                 ),
             },
+            PendingConfirmAction::DeleteScheduledJob { id, name } => {
+                match self.core.delete_scheduled_job(id) {
+                    Ok(_) => {
+                        if self.scheduler.selected_job_id == Some(id)
+                            || self.scheduler.editing_job_id == Some(id)
+                        {
+                            self.scheduler.reset_to_idle();
+                        }
+                        self.push_toast(format!("Deleted scheduled job '{name}'"));
+                    }
+                    Err(err) => self.push_toast_with_level(
+                        ToastLevel::Error,
+                        format!("Delete job failed ({name}): {err}"),
+                    ),
+                }
+            }
             PendingConfirmAction::MultilinePaste {
                 session_id,
                 text,

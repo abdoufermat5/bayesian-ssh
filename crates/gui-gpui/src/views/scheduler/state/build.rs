@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use bayesian_ssh::models::{ActionKind, JobAction, NotifyPolicy, ScheduledJob, TargetSelector};
+use bayesian_ssh::models::{
+    ActionKind, ConcurrencyPolicy, JobAction, MissedRunPolicy, NotifyPolicy, ScheduledJob,
+    TargetSelector,
+};
 use bayesian_ssh::services::scheduler::cron::{next_run_after, normalize_schedule_input};
 use chrono::Utc;
 use uuid::Uuid;
@@ -31,6 +34,10 @@ impl SchedulerViewState {
             .set_value(job.timeout_secs.to_string());
         self.max_retries_field
             .set_value(job.max_retries.to_string());
+        self.advanced_execution_open = job.timeout_secs != 300
+            || job.max_retries != 0
+            || job.concurrency_policy != ConcurrencyPolicy::Skip
+            || job.missed_run_policy != MissedRunPolicy::Skip;
         self.ai_analysis_mode = job.ai_analysis_mode;
         self.notify_enabled = job.notify.enabled;
         self.notify_on_failure = job.notify.on_failure;
@@ -65,27 +72,27 @@ impl SchedulerViewState {
             TargetSelector::AllHosts => {
                 self.target_kind = TargetKind::AllHosts;
                 self.target_value_field.clear();
+                self.selected_host_ids.clear();
             }
             TargetSelector::WorkspaceLocal => {
                 self.target_kind = TargetKind::WorkspaceLocal;
                 self.target_value_field.clear();
+                self.selected_host_ids.clear();
             }
             TargetSelector::Tag(tag) => {
                 self.target_kind = TargetKind::Tag;
                 self.target_value_field.set_value(tag.clone());
+                self.selected_host_ids.clear();
             }
             TargetSelector::Group(group) => {
                 self.target_kind = TargetKind::Group;
                 self.target_value_field.set_value(group.clone());
+                self.selected_host_ids.clear();
             }
             TargetSelector::Hosts(ids) => {
                 self.target_kind = TargetKind::Host;
-                self.target_value_field.set_value(
-                    ids.iter()
-                        .map(Uuid::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                );
+                self.selected_host_ids = ids.clone();
+                self.target_value_field.clear();
             }
         }
     }
@@ -181,13 +188,13 @@ impl SchedulerViewState {
             ActionKind::Snippet => Ok(JobAction::Snippet {
                 snippet_id: self
                     .selected_snippet_id
-                    .ok_or_else(|| "Select a snippet for this job.".to_string())?,
+                    .ok_or_else(|| "Select a saved snippet for this job.".to_string())?,
                 params: HashMap::new(),
             }),
             ActionKind::Command => {
                 let command = self.command_field.value.trim().to_string();
                 if command.is_empty() {
-                    return Err("Command cannot be empty.".to_string());
+                    return Err("Enter a shell command to execute.".to_string());
                 }
                 Ok(JobAction::Command {
                     command,
@@ -225,21 +232,15 @@ impl SchedulerViewState {
             TargetKind::WorkspaceLocal => Ok(TargetSelector::WorkspaceLocal),
             TargetKind::Tag => non_empty_opt(&self.target_value_field.value)
                 .map(TargetSelector::Tag)
-                .ok_or_else(|| "Enter a target tag name.".to_string()),
+                .ok_or_else(|| "Select or enter a target tag name.".to_string()),
             TargetKind::Group => non_empty_opt(&self.target_value_field.value)
                 .map(TargetSelector::Group)
-                .ok_or_else(|| "Enter a target group name.".to_string()),
+                .ok_or_else(|| "Select or enter a target group or source name.".to_string()),
             TargetKind::Host => {
-                let raw = self.target_value_field.value.trim();
-                if raw.is_empty() {
-                    return Err("Enter at least one host UUID.".to_string());
+                if self.selected_host_ids.is_empty() {
+                    return Err("Select at least one host from your fleet.".to_string());
                 }
-                raw.split(',')
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .map(|p| Uuid::parse_str(p).map_err(|_| format!("Invalid host UUID: '{p}'.")))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(TargetSelector::Hosts)
+                Ok(TargetSelector::Hosts(self.selected_host_ids.clone()))
             }
         }
     }
