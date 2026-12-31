@@ -1,6 +1,6 @@
 [package]
 name = "bayesian-ssh-gpui"
-version = "3.0.0-rc.3"
+version = "3.0.0"
 edition = "2024"
 authors = ["Abdoufermat5"]
 description = "Bayesian SSH v3 native GPU-accelerated Spatial Canvas workstation (GPUI + alacritty_terminal)"

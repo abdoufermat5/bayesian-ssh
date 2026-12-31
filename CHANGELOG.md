@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-31
+
+General availability release of **Bayesian SSH v3.0.0**, graduating the native pure-Rust GPUI workstation, in-session AI assistant, unattended Scheduler automation, Post-Quantum Cryptography (PQC) posture & Pair Ops E2E, `bssh-mux` persistence, and all `3.0.0-rc.1`–`rc.3` performance, security, and UX improvements to stable.
+
+### Highlights since v2.19.1
+- **Native GPUI Spatial Workstation (`bayesian-ssh-gpui`).** Pure-Rust GPU-accelerated desktop app (`gpui` + `alacritty_terminal`) replacing the legacy Tauri/WebView shell, with Spatial Canvas topology, multi-split Terminal Focus, Smart Broadcast with prod lock, customizable Floating Dock, 12 independently toggleable modules, Linux `ksni` system tray with close-to-tray, 5 WCAG 2.2 AA themes, SFTP browser, and GPU-painted Replay player.
+- **In-Session AI Assistant & 28-Tool MCP Server.** Built-in multi-provider BYOK assistant (`genai 0.7`, SSE streaming, dual-session execution, secret redaction, AST/policy approval cards) alongside a 28-tool policy-governed MCP server with Landlock V6 sandboxing and live terminal handoff.
+- **Unattended Scheduler Workbench (`Ctrl+8`, `bssh schedule`).** SQLite-backed cron/preset/one-time automation with one-click starter templates, interactive Fleet host/tag/group target pickers, `systemd --user` / `launchd` OS timers, encrypted webhook alerts, split run history with auto-loaded per-target logs, and AI failure diagnosis.
+- **Post-Quantum Cryptography, Universal Consoles & `bssh-mux`.** Hybrid `ML-KEM-768 + X25519` key wrapping, `Ed25519 + ML-DSA-65` signed audits, live PQC handshake scanner, E2E Pair Ops rooms, universal `pve://`/`vsphere://`/`k8s://`/`docker://`/`ssm://` consoles, and persistent remote sessions via `bssh-mux`.
+- **Documentation & packaging alignment.** Updated `README.md`, `docs/V3_GPUI_GUIDE.md`, Flatpak AppStream metadata (`com.bayesianssh.App.metainfo.xml`), and Snap packaging comments for `3.0.0` GA.
+
 ## [3.0.0-rc.3] - 2026-12-31
 
 ### Changed
