@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0-rc.3] - 2026-12-31
+
+### Changed
+- **Scheduler workbench UI/UX overhaul (`bayesian-ssh-gpui`).** Replaced the raw chip wall and manual UUID entry with a quiet-luxury master-detail workbench featuring a streamlined header, embedded sidebar search and segmented status filters, visual toggle switches with hover tooltips, a one-click Starter Template studio (*Nightly PQC Audit*, *Daily Vault Backup*, *Hourly Disk & Uptime*, *Tunnel Watchdog*), visual action cards, interactive Fleet host/tag/group target pickers, mode-aware schedule configuration (*Quick Preset*, *Cron Expression*, *One-Time*) with live next-5-runs preview, collapsible advanced execution limits, progressive-disclosure webhook configuration with masked bearer tokens and desktop notification toggles, sticky save footer, context-aware `Tab` cycling, confirmation modal protection before deleting jobs (`PendingConfirmAction::DeleteScheduledJob`), and a split Run History timeline with auto-loaded per-target logs and copy-to-clipboard buttons for stdout, stderr, and AI diagnosis fixes.
+
 ## [3.0.0-rc.2] - 2026-12-30
 
 ### Changed
